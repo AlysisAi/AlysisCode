@@ -48,6 +48,13 @@ class Guest:
         self.inputs = []
         self.viewers = {}
         self.receivers = {}
+        # How many of the person's gestures the computer takes before it refuses the next one,
+        # and how long each takes it (a slower image types one key per request).
+        self.inputs_taken_before_refusal = None
+        self.input_seconds = 0
+        # How the computer answers a paste nothing on its screen took: a newer image says so, an
+        # older one refuses the gesture (its own words for it). None while a paste is taken.
+        self.paste_answer = None
         # A newer image's stream reads and writes at once; the published one answers each
         # request (``exchange``) with what it has.
         self.duplex_stream = True
@@ -181,8 +188,15 @@ class Guest:
             result = {"public_key": receiver.public_key}
         elif operation == "human_input":
             opened = self.receivers[ref.resource_id].open(request["id"], arguments)
+            time.sleep(self.input_seconds)
+            if self.inputs_taken_before_refusal == len(self.inputs):
+                reply = {"id": request["id"], "session": session, "error": "refused"}
+                return CommandReceipt(0, json.dumps(reply), "")
             self.inputs.append((ref.identity.bot_id, opened["event"]))
             result = {"done": True}
+            if opened["event"]["kind"] == "text" and self.paste_answer is not None:
+                reply = {"id": request["id"], "session": session, **self.paste_answer}
+                return CommandReceipt(0, json.dumps(reply), "")
         elif operation == "rfb":
             result = self._rfb(arguments)
         elif operation == "browser_start":

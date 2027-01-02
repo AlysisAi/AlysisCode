@@ -501,11 +501,10 @@ def _normalize_repo_relative_hint_path(*, root: Path, raw: str) -> str | None:
     if normalized_sep == ".." or normalized_sep.startswith("../"):
         return None
 
-    root_abs = root.resolve()
     if os.path.isabs(candidate):
         try:
             absolute_path = Path(candidate).resolve()
-            rel = absolute_path.relative_to(root_abs)
+            rel = absolute_path.relative_to(root.resolve())
         except (OSError, ValueError):
             return None
         rel_text = rel.as_posix()
@@ -793,8 +792,8 @@ def _workspace_hint_from_top_level_metadata(
 # An owl that read only that no files were found told its person that it had none, though they were on its
 # own computer. Every owl's session has this, also one of an owl that has no computer.
 _EMPTY_OWL_FOLDER = (
-    "Repo summary: this session's own folder is empty. It says nothing of the files on a computer "
-    "of your own: they aren't listed here.\n"
+    "Repo summary: this session's own folder is empty. It doesn't list files on a computer of "
+    "your own.\n"
 )
 
 
@@ -1120,8 +1119,11 @@ def _shell_execution_context_line(
         # it had, and told its person that it couldn't open its files.
         return (
             "shell_run: not offered, so no program runs beside this workspace's files. A computer "
-            "of your own is apart from it: if you have a tool that runs commands there, it works, "
-            "so use it for the files and programs you have there."
+            "of your own is apart from it: if you have a tool that runs commands there, it works. It is "
+            'the one the person means by "your computer", in any language, and the place for work '
+            "that names no computer. "
+            "The person's own computer is another one, for what they ask for on theirs: when no tool "
+            "for it is shown, find it with tool_search before you use yours or answer."
         )
     if mode == "readonly":
         return "shell_run: disabled in this session."
@@ -1209,7 +1211,10 @@ def _shell_execution_context_line(
             )
             line += (
                 "This is Windows PowerShell 5.1: && and || do not exist, so chain with ; or "
-                "if ($?) { ... }. In a PowerShell error, line 2 is the first line of your "
+                "if ($?) { ... }. Get-Content (cat, type) garbles letters outside ASCII in a "
+                "UTF-8 file without a byte order mark, and reports no error: give it "
+                "-Encoding UTF8 or use fs_read, and never save garbled text. "
+                "In a PowerShell error, line 2 is the first line of your "
                 "command. Git Bash, sh and WSL do not start in this sandbox. "
                 "Programs on the user's PATH are available, with what they keep in the "
                 "user's home folder, in APPDATA and in Program Files: those are the user's "

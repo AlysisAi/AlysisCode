@@ -5,12 +5,15 @@ import ipaddress
 import json
 import re
 from bisect import bisect_left
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import regex
+
+from .hidden_words import masked
 
 # Brackets can be legitimate URL path/query characters, such as ?foo[bar]=1.
 # Surrounding wrapper brackets are removed later by context-aware cleanup.
@@ -361,6 +364,11 @@ def same_web_address(first: str, second: str) -> bool:
     return first == second or _address_identity(first) == _address_identity(second)
 
 
+def _query_parts(normalized_url: str) -> Counter[str]:
+    query = urlsplit(_address_identity(normalized_url)).query
+    return Counter(part for part in query.split("&") if part)
+
+
 def _same_origin_bounded_derivative(source_url: str, requested_url: str) -> bool:
     source = normalize_web_url(source_url)
     requested = normalize_web_url(requested_url)
@@ -375,6 +383,10 @@ def _same_origin_bounded_derivative(source_url: str, requested_url: str) -> bool
         requested_split.scheme,
         requested_split.netloc,
     ):
+        return False
+    # What stands in a query is sent to the site. The address may lose parts of the query the
+    # search returned it with, but never gain one: that would be text the search didn't return.
+    if _query_parts(requested) - _query_parts(source):
         return False
     source_path = source_split.path.rstrip("/")
     requested_path = requested_split.path.rstrip("/")
@@ -912,6 +924,20 @@ def _read_public_web_urls(text: Any) -> list[list[dict[str, str]]]:
     return extracted
 
 
+def _without_words(entry: dict[str, Any], forms: Sequence[str]) -> dict[str, Any]:
+    """An entry of the tracker with the words masked, in a link the person gave as in their own
+    words. A query is also kept in small letters to compare it by, which no longer spells them."""
+    out = masked(
+        entry, forms, persons_words=entry.get("provenance_classification") == _USER_PROVIDED
+    )
+    if out is not entry and "query" in entry and "normalized_query" in entry:
+        out["normalized_query"] = normalize_web_query(out["query"])
+        out["normalized_queries"] = _dedupe_ordered(
+            [normalize_web_query(query) for query in list(out.get("queries") or [])]
+        )
+    return out
+
+
 class SessionWebResearchTracker:
     def __init__(self) -> None:
         self._trusted_domains: tuple[str, ...] = ()
@@ -1025,6 +1051,22 @@ class SessionWebResearchTracker:
                 event_id=event_id,
             )
         return False
+
+    def hide_words(self, forms: Sequence[str]) -> None:
+        """Masks words the person's host hid for good (``hidden_words``) in what is kept so far."""
+        for known in (
+            self._user_urls,
+            self._returned_source_urls,
+            self._canonical_redirect_urls,
+            self._search_mediated_urls,
+            self._provenance_nodes,
+        ):
+            entries = [_without_words(entry, forms) for entry in known.values()]
+            known.clear()
+            for entry in entries:
+                known.setdefault(entry["normalized_url"], entry)
+        self._searches[:] = [_without_words(entry, forms) for entry in self._searches]
+        self._fetches[:] = [_without_words(entry, forms) for entry in self._fetches]
 
     def artifact_payload(self) -> dict[str, Any]:
         searches = [copy.deepcopy(entry) for entry in self._searches]

@@ -898,6 +898,31 @@ def test_a_plugin_schema_with_misplaced_values_still_loads() -> None:
     assert portable_tool_schema(schema)["properties"] == {"q": _TEXT}
 
 
+def test_a_plugin_call_needs_only_what_the_server_does_not_fill_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # zod writes an argument with a default as required, and still takes a call without it.
+    schema = {
+        "type": "object",
+        "properties": {
+            "título": _TEXT,
+            "limit": {"type": "number", "default": 10},
+            "sort": {"$ref": "#/$defs/sort"},
+            "page": {"allOf": [{"$ref": "#/$defs/loop"}, {"$ref": "#/$defs/sort"}]},
+            "folder": {"$ref": "#/$defs/loop"},
+            "note": _TEXT,
+        },
+        "required": ["título", "limit", "sort", "page", "folder", "undescribed"],
+        "$defs": {
+            "sort": {"type": "string", "default": "date"},
+            "loop": {"anyOf": [_TEXT, {"$ref": "#/$defs/loop"}]},
+        },
+    }
+    server = _stdio_server(tmp_path, "plugin", f'TOOLS[0]["inputSchema"] = {schema!r}')
+    with _manager(tmp_path, monkeypatch, plugin=server) as manager:
+        assert _tool(manager).needed_arguments == ("título", "folder")
+
+
 def test_an_empty_cursor_ends_a_plugin_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

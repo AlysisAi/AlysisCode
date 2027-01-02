@@ -24,7 +24,8 @@ The protocol adds a scope the agent did not choose:
 
 Design invariants (identical in spirit to steps 2-5):
 
-* The index uses one bounded filesystem walk. A narrow lifecycle probe also
+* The index uses one bounded filesystem walk, taken when a program file changes and
+  read beside the turn, which never ends before it has used it. A narrow lifecycle probe also
   checks indexed tests known to have been created during this turn; only
   confirmed absence retires one from the current scope. Neither probe raises.
 * The host never runs anything. It selects the scope, tells the agent the scope,
@@ -50,14 +51,19 @@ import math
 import os
 import re
 import shlex
+import threading
 import tomllib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from concurrent.futures import Future
+from concurrent.futures import wait as wait_futures
+from dataclasses import dataclass, field, replace
 from enum import IntEnum, StrEnum
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from typing import Any
 
 from ..branding import env_get
+from ..cancellation import raise_if_cancelled
 from ..config import normalize_verify_module_invocation
 from ..verification_command_analysis import analyze_verification_command
 from .regression_baseline import TestReport, failing_before, node_id_file_path
@@ -220,6 +226,17 @@ def normalize_repo_path(path: str) -> str:
 def path_language(path: str) -> ScopeLanguage | None:
     suffix = PurePosixPath(normalize_repo_path(path)).suffix.casefold()
     return _EXTENSION_LANGUAGES.get(suffix)
+
+
+def source_paths(paths: Iterable[str]) -> tuple[str, ...]:
+    """The paths that are source files in a language whose tests can be found."""
+    return tuple(
+        dict.fromkeys(
+            normalized
+            for normalized in (normalize_repo_path(item) for item in paths)
+            if normalized and path_language(normalized) is not None
+        )
+    )
 
 
 def is_test_file(path: str) -> bool:
@@ -575,6 +592,49 @@ def build_repo_test_index(
     )
 
 
+def with_tests(index: RepoTestIndex, paths: Iterable[str]) -> RepoTestIndex:
+    """The index with the test files among ``paths`` in it, also where the walk missed them."""
+    known = set(index.test_files)
+    missed = [path for path in source_paths(paths) if is_test_file(path) and path not in known]
+    return replace(index, test_files=(*index.test_files, *missed)) if missed else index
+
+
+#: How long the step that first changed a program file waits for the index. It is read at once
+#: nearly everywhere; on a busy computer the walk goes on beside the turn instead.
+INDEX_WAIT_SECONDS = 3.0
+
+
+class RepoTestIndexReader:
+    """Reads a repo's test index beside the turn, once, and hands it over when it is there."""
+
+    def __init__(self, root: Path) -> None:
+        self._index: Future[RepoTestIndex] = Future()
+        threading.Thread(target=self._read, args=(root,), name="test-index", daemon=True).start()
+
+    def _read(self, root: Path) -> None:
+        try:
+            self._index.set_result(build_repo_test_index(root))
+        except Exception as exc:  # noqa: BLE001 - raised again where the index is asked for
+            self._index.set_exception(exc)
+
+    def index(
+        self, *, wait_seconds: float | None, cancellation_token: Any | None = None
+    ) -> RepoTestIndex | None:
+        """The index, or ``None`` while it is still being read after ``wait_seconds``.
+
+        ``wait_seconds=None`` waits until it is there. A cancellation ends the wait at once.
+        """
+        deadline = None if wait_seconds is None else monotonic() + wait_seconds
+        while not self._index.done():
+            left = 0.1 if deadline is None else min(0.1, deadline - monotonic())
+            if left <= 0:
+                return None
+            if cancellation_token is not None:
+                raise_if_cancelled(cancellation_token)
+            wait_futures([self._index], timeout=left)
+        return self._index.result()
+
+
 # ---------------------------------------------------------------------------
 # Scope selection (pure)
 # ---------------------------------------------------------------------------
@@ -789,13 +849,7 @@ def select_blast_radius_scope(
     # Only source files in a language we understand have a blast radius we can
     # reason about. A README or a data fixture would otherwise drag in every test
     # sharing its directory on proximity alone, which is noise, not evidence.
-    touched = tuple(
-        dict.fromkeys(
-            normalized
-            for normalized in (normalize_repo_path(item) for item in touched_paths)
-            if normalized and path_language(normalized) is not None
-        )
-    )
+    touched = source_paths(touched_paths)
     if not touched or index.empty:
         return BlastRadiusScope(touched_paths=touched, index_truncated=index.truncated)
 

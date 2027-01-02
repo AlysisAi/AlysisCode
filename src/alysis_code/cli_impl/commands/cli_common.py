@@ -24,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 
 import typer
 from click import get_current_context
-from click.core import ParameterSource
 from platformdirs import user_data_dir
 
 from ... import __version__

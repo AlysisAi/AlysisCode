@@ -1738,6 +1738,12 @@ function formatCodeReviewResult(result: Record<string, unknown>): string {
   if (summary.overview) {
     lines.push(`Summary: ${displayValue(summary.overview, 2_000)}`);
   }
+  if (isRecord(result.reviewer)) {
+    const why = Array.isArray(summary.warnings) && summary.warnings.includes("chosen_reviewer_failed")
+      ? "the chosen one failed"
+      : displayValue(result.reviewer.reason, 500);
+    lines.push(`Reviewer: ${[displayValue(result.reviewer.name, 240), why].filter(Boolean).join(" · ")}`);
+  }
   lines.push(`Findings: ${findings.length}`);
   for (const finding of findings) {
     lines.push("");
@@ -1755,6 +1761,10 @@ function formatCodeReviewResult(result: Record<string, unknown>): string {
     if (finding.confidence) {
       lines.push(`Confidence: ${displayValue(finding.confidence, 40)}`);
     }
+  }
+  const warnings = Array.isArray(summary.warnings) ? summary.warnings : [];
+  if (warnings.length) {
+    lines.push("", ...warnings.map((warning) => `Warning: ${displayValue(warning, 500)}`));
   }
   if (summary.truncated === true) {
     lines.push("", "The backend bounded this review result; some details were omitted.");

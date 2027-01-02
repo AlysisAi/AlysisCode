@@ -13,11 +13,12 @@ import math
 import re
 import statistics
 from collections.abc import Callable, Mapping
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, ROUND_UP, Decimal
 from typing import Any
 
 MAX_CELLS = 200_000
+LAST_COLUMN, LAST_ROW = 16_384, 1_048_576
 # How many times cells are looked up for one workbook: running totals over long columns add up.
 _MAX_READS = 2_000_000
 _MAX_TEXT = 32_767
@@ -40,7 +41,8 @@ def _fails(value: Any) -> bool:
 
 
 class _Day(int):
-    """A date, as the number of days Excel keeps it as. It is no plain number in a sum here."""
+    """A date, as the number of days Excel keeps it as. It is no plain number in a sum here.
+    A time, a length of time and a date with a time are plain numbers with a part of a day."""
 
 
 # Excel counts days from here; before March 1900 it counts one that never was.
@@ -50,7 +52,8 @@ _FIRST_DAY = 61
 
 class FormulaResults:
     """``read`` gives the value of a cell: None, text, a number, a yes/no or, for one that holds a
-    formula, ``(formula,)``. ``last_cell`` gives the last row and column a sheet uses, for ranges
+    formula, ``(formula,)``. A date can also be given as one; a time is given as its number.
+    ``last_cell`` gives the last row and column a sheet uses, for ranges
     of whole columns or rows."""
 
     def __init__(
@@ -88,9 +91,11 @@ class FormulaResults:
                 raise self._known[cell]
             return self._known[cell]
         value = self._read(*cell)
-        if isinstance(value, date) and not isinstance(value, datetime):
+        if isinstance(value, date):
             days = (value - _DAY_ZERO).days
-            return _Day(days) if days >= _FIRST_DAY else value
+            if days < _FIRST_DAY:
+                raise _NoResult
+            return _Day(days)
         if not isinstance(value, tuple):
             return value
         if cell in self._open or len(self._open) >= _MAX_DEPTH:
@@ -119,7 +124,7 @@ def misplaced_reference(
     otherwise shows as a wrong total, not as an error.
     """
     from openpyxl.formula import Tokenizer
-    from openpyxl.utils.cell import get_column_letter, range_boundaries
+    from openpyxl.utils.cell import get_column_letter
 
     own_sheet, own_row, own_column = cell[0].casefold(), *cell[1:]
     functions: list[str] = []
@@ -130,8 +135,8 @@ def misplaced_reference(
             continue
         sheet, reference = sheet_and_cells(token.value, own_sheet)
         try:
-            left, top, right, bottom = range_boundaries(reference)
-        except (ValueError, TypeError):
+            left, top, right, bottom = area_of(reference)
+        except ValueError:
             continue
         # These say where or what a cell is, or start from it, without counting what is in it.
         counted = not functions or functions[-1].upper() not in {
@@ -168,6 +173,20 @@ def sheet_and_cells(reference: str, own_sheet: str) -> tuple[str, str]:
     if sheet.startswith("'"):
         sheet = sheet[1:-1].replace("''", "'")
     return sheet.casefold(), cells
+
+
+def area_of(reference: str) -> tuple[int | None, int | None, int | None, int | None]:
+    """The first column and row and the last ones of a reference written as cells: A1, $A$1:B2,
+    A:C or 1:3, which leaves out its rows or columns. A name raises ValueError, also one that
+    openpyxl takes for a column (Qty, VAT) or for a cell no sheet has (XYZ1)."""
+    from openpyxl.utils.cell import range_boundaries
+
+    area = left, top, right, bottom = range_boundaries(reference)
+    if ":" not in reference and None in area:
+        raise ValueError(f"{reference} is a name")
+    if 0 in area or (right or 0) > LAST_COLUMN or (bottom or 0) > LAST_ROW:
+        raise ValueError(f"{reference} is outside of a sheet")
+    return area
 
 
 class _Range(list):
@@ -273,12 +292,10 @@ class _Expression:
         raise _NoResult
 
     def _named(self, reference: str) -> _Range:
-        from openpyxl.utils.cell import range_boundaries
-
         sheet, reference = sheet_and_cells(reference, self._sheet)
         try:
-            left, top, right, bottom = range_boundaries(reference)
-        except (ValueError, TypeError):
+            left, top, right, bottom = area_of(reference)
+        except ValueError:
             raise _NoResult from None
         goes_on = None in (left, top, right, bottom)
         if goes_on:
@@ -653,17 +670,16 @@ def _apply(operator: str, left: Any, right: Any) -> Any:
 
 
 def _with_days(operator: str, left: Any, right: Any) -> Any:
-    """Two dates compared or apart, or a date some whole days earlier or later."""
-    both = isinstance(left, _Day) and isinstance(right, _Day)
-    if operator == "-" and both:
-        return int(left) - int(right)
+    """Two dates or a date and a time compared, added or apart, or a date some whole days
+    earlier or later."""
     if operator in ("+", "-") and type(right) is int or operator == "+" and type(left) is int:
         day = int(left) + (int(right) if operator == "+" else -int(right))
         if day < _FIRST_DAY:
             raise _NoResult
         return _Day(day)
-    if operator in _BINARY[0] and both:
-        return _compare(operator, left, right)
+    numbers = [int(side) if isinstance(side, _Day) else side for side in (left, right)]
+    if operator in ("+", "-", *_BINARY[0]) and all(type(side) in (int, float) for side in numbers):
+        return _apply(operator, *numbers)
     raise _NoResult
 
 
@@ -678,4 +694,4 @@ def _compare(operator: str, left: Any, right: Any) -> bool:
     }[operator]
 
 
-__all__ = ["FormulaResults", "misplaced_reference"]
+__all__ = ["FormulaResults", "area_of", "misplaced_reference", "sheet_and_cells"]

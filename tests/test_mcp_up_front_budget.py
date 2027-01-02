@@ -272,6 +272,7 @@ def _owl_tools():
         "session_search",
         "trigger",
         "trigger_info",
+        "request_sign_in",
     ):
         full = f"mcp__agents__{name}"
         tools[full] = ToolDef(
@@ -300,7 +301,7 @@ def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
     before = dict(tools)
     report = install_tool_discovery(tools, compact_owl_catalog=True)
     assert report == [
-        {"server": "agents", "tools": 47, "up_front": 16},
+        {"server": "agents", "tools": 48, "up_front": 16},
         {"server": "data", "tools": 5, "up_front": 5},
     ]
     assert all(tools[name] is tool for name, tool in before.items())
@@ -313,6 +314,9 @@ def test_default_owl_discovers_optional_tools_and_keeps_team_actions_up_front():
             "mcp__agents__memory_update",
             "mcp__agents__session_search",
             "mcp__agents__trigger",
+            # A site that needs the person's own sign-in is handed to them on its card: an owl
+            # that had to search for the step told them it couldn't sign in instead.
+            "mcp__agents__request_sign_in",
             "web_search",
             "web_fetch",
             "asset_view",

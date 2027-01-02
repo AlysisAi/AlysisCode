@@ -11,6 +11,8 @@ from typing import Any
 
 from .llm.types import LLMUsage, UsageConfidence, UsageSource
 from .session_store import read_session_events
+from .taken_out_files import without_files_taken_out
+from .usage_tracker import RequestContextMeasurement, usage_context_from_client_response
 
 _COUNTS = (
     "input_tokens",
@@ -169,16 +171,110 @@ def session_provider_usage(session: Any) -> dict[str, Any] | None:
     return {key: value for key, value in reading.items() if key != "route_id"}
 
 
-def restore_provider_usage(session: Any, path: Path) -> None:
-    """Restore the recorded reading, never recount a reconstructed conversation."""
-    latest = None
+def restore_provider_usage(
+    session: Any, path: Path, history: list[dict[str, Any]] | None = None
+) -> None:
+    """Restore the recorded reading, never recount a reconstructed conversation.
+
+    ``history`` holds the events the chat was rebuilt from, where these aren't the log as it is."""
     try:
-        for event in read_session_events(path, kind="llm_usage"):
-            payload = event.get("payload", {})
-            if isinstance(payload, dict):
-                reading = validate_provider_usage(payload.get("provider_context"))
-                if reading is not None:
-                    latest = reading
+        events = list(read_session_events(path))
     except OSError:
         return
-    session.last_provider_usage = latest
+    session.last_provider_usage, _ = _last_reading(events)
+    # What left the chat took the readings of its requests along: they counted it.
+    history = without_files_taken_out(events if history is None else history)
+    session.request_context_measurement = _reopened_measurement(session, history)
+
+
+def _last_reading(
+    events: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The last reading in a log, and the events after it."""
+    for at in range(len(events) - 1, -1, -1):
+        payload = events[at].get("payload")
+        if events[at].get("type") == "llm_usage" and isinstance(payload, dict):
+            reading = validate_provider_usage(payload.get("provider_context"))
+            if reading is not None:
+                return reading, events[at + 1 :]
+    return None, []
+
+
+def _uncounted_messages(history: list[dict[str, Any]], since: list[dict[str, Any]]) -> int | None:
+    """How many messages the chat got after the last reading and its answer: results of tools, a
+    message of the person, an answer that was broken off. None when the chat was shortened or
+    cleared since, so that the reading is about another history."""
+    from .cli_impl.commands.chat_resume_helpers import (
+        _CHAT_MODEL_HISTORY_BOUNDARY_EVENTS,
+        _load_chat_resume_messages,
+    )
+    from .memory_evidence import HISTORY_KEY
+
+    def replayed(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        messages = _load_chat_resume_messages(None, event_records=events, turn_context=True)
+        # The receipts of what the answers remembered stand before the chat and are never sent.
+        return [message for message in messages if HISTORY_KEY not in message]
+
+    if any(event.get("type") in _CHAT_MODEL_HISTORY_BOUNDARY_EVENTS for event in since):
+        return None
+    snapshots = {
+        id(event) for event in since if event.get("type") == "conversation_summary_updated"
+    }
+    noted = 0
+    if snapshots:
+        # A chat that is only opened again is written down whole as well (session.resume), with
+        # what the engine notes at its end. Then the messages before are all still there.
+        since = [event for event in since if id(event) not in snapshots]
+        said = replayed([event for event in history if id(event) not in snapshots])
+        now = replayed(history)
+        if [*map(_said, now[: len(said)])] != [*map(_said, said)]:
+            return None
+        noted = len(now) - len(said)
+    added = replayed(since)
+    # The answer itself is in the reading, and is written down first.
+    answered = bool(added) and added[0].get("role") == "assistant"
+    return len(added) - answered + noted
+
+
+def _said(message: dict[str, Any]) -> list[Any]:
+    return [message.get(key) for key in ("role", "content", "tool_calls", "tool_call_id")]
+
+
+def _reopened_measurement(
+    session: Any, history: list[dict[str, Any]]
+) -> RequestContextMeasurement | None:
+    """What the provider counted for the chat before it was opened again: its last request and the
+    answer to it. Without it the first request goes by the local count alone, which can be so far
+    above that a chat is shortened long before it has to be."""
+    reading, since = _last_reading(history)
+    client = getattr(session, "client", None)
+    messages = list(getattr(session, "messages", None) or [])
+    if (
+        reading is None
+        or not messages
+        or reading["input_scope"] != "request"
+        or not reading["input_tokens"]
+        or reading["route_id"] != usage_route(client)
+    ):
+        return None
+    uncounted = _uncounted_messages(history, since)
+    if uncounted is None or uncounted >= len(messages):
+        return None
+    messages = messages[: len(messages) - uncounted]
+    generated = reading["output_tokens"] or 0
+    context = usage_context_from_client_response(client=client, response=None, operation="main_llm")
+    return RequestContextMeasurement(
+        input_tokens=reading["input_tokens"],
+        generated_tokens=generated,
+        # The history as it was counted is gone, so what comes is taken at its local estimate.
+        anchor_estimate_tokens=reading["input_tokens"],
+        source=UsageSource.PROVIDER_RESPONSE.value,
+        confidence=UsageConfidence.ESTIMATED.value,
+        requested_model=client.model,
+        provider_key=context["provider_key"],
+        protocol=context["protocol"],
+        base_url_host=context["base_url_host"],
+        persistent_message_signatures=RequestContextMeasurement.history_signatures(
+            messages, len(messages) - 1 if generated else None
+        ),
+    )

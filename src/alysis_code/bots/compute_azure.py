@@ -39,6 +39,8 @@ from .compute import (
 )
 
 API_VERSION = "2026-02-01-preview"
+# The label that keeps what a computer was made from (ComputerSpec.version).
+VERSION_LABEL = "alysis-version"
 TOKEN_SCOPE = "https://dynamicsessions.io/.default"
 # Azure returns a command's output as a string inside its JSON reply, and JSON escaping can turn
 # one byte of output into six (`<` becomes `\u003c`): the complete receipt for the largest reply a
@@ -381,7 +383,10 @@ class AzureComputers:
             body={
                 "sourcesRef": {"diskImage": {"id": disk_id}},
                 "resources": {"cpu": f"{spec.cpu * 1000}m", "memory": f"{spec.memory_mib}Mi"},
-                "labels": identity.labels,
+                "labels": {
+                    **identity.labels,
+                    **({VERSION_LABEL: spec.version} if spec.version else {}),
+                },
                 "lifecycle": {
                     "autoSuspendPolicy": {
                         "enabled": True,
@@ -428,15 +433,21 @@ class AzureComputers:
             state = "transitioning"
         else:
             state = "unknown"
-        return ComputerStatus(state, raw if isinstance(raw, str) else "unknown")
+        version = (detail.get("labels") or {}).get(VERSION_LABEL)
+        return ComputerStatus(
+            state,
+            raw if isinstance(raw, str) else "unknown",
+            version=version if isinstance(version, str) else None,
+        )
 
-    def _change(self, ref, operation, target, required):
-        status = self.status(ref)
-        if status.state == target:
+    def _change(self, ref, operation, target, required, observed=None, body=None):
+        status = observed or self.status(ref)
+        # One that is gone is answered as gone: there is nothing to dispatch to.
+        if status.state in (target, "missing"):
             return status
         if status.state != required:
             raise ComputeError("Computer is not in the required lifecycle state.")
-        self._request("POST", self._resource_path(ref) + "/" + operation)
+        self._request("POST", self._resource_path(ref) + "/" + operation, body=body)
         # Accepted/204 is not a completed transition. Return observed state.
         return self._after_change(ref)
 
@@ -448,8 +459,9 @@ class AzureComputers:
                 "Azure operation was dispatched but its resulting state is unconfirmed."
             ) from None
 
-    def start(self, ref):
-        return self._change(ref, "resume", "running", "stopped")
+    def start(self, ref, *, observed=None):
+        """``observed``: the state the caller has just read (``status``), which is not read again."""
+        return self._change(ref, "resume", "running", "stopped", observed)
 
     def keep_current_egress(self, ref) -> bool:
         """Brings a computer made under an older egress policy to today's (``egress_policy``), in
@@ -470,8 +482,29 @@ class AzureComputers:
         self._request("POST", self._resource_path(ref) + "/egresspolicy", body=wanted)
         return True
 
-    def stop(self, ref):
-        return self._change(ref, "stop", "stopped", "running")
+    def keep_current_idle(self, ref, seconds) -> bool:
+        """Has a computer made under another idle time sleep after this many seconds without use from now on. Everything else
+        about it stays. Says whether that changed."""
+        detail = self._get(ref)
+        if detail is None:
+            return False
+        lifecycle = detail.get("lifecycle")
+        suspend = lifecycle.get("autoSuspendPolicy") if isinstance(lifecycle, dict) else None
+        if not isinstance(suspend, dict) or suspend.get("enabled") is not True:
+            raise ComputeError("Azure did not say when this computer sleeps.")
+        if suspend.get("interval") == seconds:
+            return False
+        wanted = {**lifecycle, "autoSuspendPolicy": {**suspend, "interval": seconds}}
+        self._request("POST", self._resource_path(ref) + "/lifecycle", body=wanted)
+        return True
+
+    def stop(self, ref, *, mode=None):
+        """``mode``: how the computer is to sleep, said to Azure in so many words: "Memory" keeps
+        its memory, so that it goes on where it was; "Disk" its disk only, and it starts afresh.
+        Without one Azure chooses, and its documentation does not say which."""
+        return self._change(
+            ref, "stop", "stopped", "running", body={"mode": mode} if mode else None
+        )
 
     def delete(self, ref):
         status = self.status(ref)
@@ -528,11 +561,14 @@ class AzureComputers:
                 link.close()
             raise ComputeUncertain("Azure computer stream could not be established.") from None
 
-    def run(self, ref, argv, *, timeout=30):
+    def run(self, ref, argv, *, timeout=30, running=False):
+        """``running``: the caller knows that this computer of its own runs now, because it woke
+        it or ran a command in it a moment ago and nothing but its idle time puts it to sleep.
+        Its state is then not read first."""
         validate_command(argv, timeout)
         if self.expires_at is not None and time.time() >= self.expires_at:
             raise ComputeError("The approved computer window has ended.")
-        if self.status(ref).state != "running":
+        if not running and self.status(ref).state != "running":
             raise ComputeError("Start the computer explicitly before execution.")
         value = self._request(
             "POST",

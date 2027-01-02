@@ -9,6 +9,7 @@ from typing import Any
 
 from ..ide.protocol import redact_secrets
 from ..kept_output import start_and_end
+from ..message_redaction import HIDDEN_IN_COPY, redact_json_text
 from ..private_artifact_io import _atomic_private_write_text
 from ..session_artifacts import SessionArtifactLayout
 from ..tools.artifacts import DEFAULT_SESSION_ARTIFACT_READ_BYTES
@@ -231,19 +232,21 @@ class ToolOutputOffloader:
         fs_read_path: str | None,
         artifact_readable_via_fs: bool,
         artifact_location: str | None,
+        secrets_hidden: bool,
     ) -> str:
         readable_path = str(fs_read_path or artifact_locator or "").strip()
+        hidden = f" {HIDDEN_IN_COPY}" if secrets_hidden else ""
         if artifact_locator:
             return (
                 f"Truncated to {preview_chars} of {original_chars} chars. "
                 f"Full output saved as {artifact_locator}; use session_artifact_read "
-                "with that locator."
+                f"with that locator.{hidden}"
             )
         if artifact_readable_via_fs and readable_path:
             return (
                 f"Truncated to {preview_chars} of {original_chars} chars. "
                 f"Full output saved to {artifact_location or 'workspace_root'} at "
-                f"{readable_path} - use fs_read on that path to view all of it."
+                f"{readable_path} - use fs_read on that path to view all of it.{hidden}"
             )
         return (
             f"Truncated to {preview_chars} of {original_chars} chars; the rest is not "
@@ -269,6 +272,7 @@ class ToolOutputOffloader:
         artifact_readable_via_fs: bool = False,
         artifact_location: str | None = None,
         fs_read_path: str | None = None,
+        secrets_hidden: bool = False,
         error: str | None = None,
         continuation_metadata: dict[str, Any] | None = None,
     ) -> str:
@@ -323,6 +327,7 @@ class ToolOutputOffloader:
                 fs_read_path=fs_read_path,
                 artifact_readable_via_fs=artifact_readable_via_fs,
                 artifact_location=artifact_location,
+                secrets_hidden=secrets_hidden,
             )
         if error:
             payload["error"] = str(redact_secrets(error))
@@ -559,12 +564,16 @@ class ToolOutputOffloader:
                 step=step,
             )
             artifact_abs.parent.mkdir(parents=True, exist_ok=True)
+            # Read again only through tools that hide secrets, or, in a project that holds the
+            # chat's folder, as an ordinary file. Hidden here, a page that begins in the middle
+            # of a key has no rest of it to show.
+            stored_json = redact_json_text(content_json, by_name=True)
             payload = {
                 "schema_version": 1,
                 "tool_name": tool_name,
                 "tool_call_id": tool_call_id,
                 "step": step,
-                "content_json": content_json,
+                "content_json": stored_json,
             }
             _atomic_private_write_text(
                 artifact_abs,
@@ -602,6 +611,7 @@ class ToolOutputOffloader:
                 artifact_readable_via_fs=artifact_ref.artifact_readable_via_fs,
                 artifact_location=artifact_ref.artifact_location,
                 fs_read_path=fs_read_path,
+                secrets_hidden=stored_json != content_json,
                 continuation_metadata=continuation_metadata,
             )
             return OffloadResult(

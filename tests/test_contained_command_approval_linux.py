@@ -50,7 +50,7 @@ from alysis_code.sandbox_runner import (
     SeatbeltShellRunner,
     contained_backend,
 )
-from alysis_code.sandbox_settings import ShellSandboxSettings
+from alysis_code.sandbox_settings import NETWORK_ENDS_HERE_ENV, ShellSandboxSettings
 from alysis_code.sandbox_workspace_linux import protected_names
 from alysis_code.surface import ApprovalDecision
 from alysis_code.terminal_manager import TerminalManager
@@ -226,6 +226,15 @@ def test_remote_write_and_writable_git_metadata_keep_the_person(harness, backend
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
+def test_a_chat_that_asks_before_each_command_says_what_matters_in_it(harness, backend):
+    for command in ("cat 'ρυθμίσεις/.env'", "python3 test.py"):
+        harness.run(command, backend=backend, approvals="review")
+    named, ordinary = (request.reason for request in harness.surface.requests)
+    assert named == "This command needs a check: uses a credential file (ρυθμίσεις/.env)"
+    assert ordinary == "review mode requires confirmation for shell commands"
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("command", ["git push", "git commit -m x"])
 def test_those_are_refused_where_nobody_can_be_asked(harness, backend, command):
     outcome = harness.run(command, backend=backend, attended=False)
@@ -253,6 +262,41 @@ def test_command_that_outlives_its_call_keeps_the_person(harness, backend):
 )
 def test_launcher_settings_that_open_a_route_keep_the_person(harness, backend, change):
     _assert_a_person_was_asked(harness, harness.run("touch a.txt", backend=backend, **change))
+
+
+@pytest.mark.parametrize("command", [*ORDINARY, "npm ci && npm test", "pip install σύνολο"])
+@pytest.mark.parametrize("attended", [True, False])
+def test_network_that_ends_in_the_machine_counts_as_none(harness, monkeypatch, command, attended):
+    monkeypatch.setenv(NETWORK_ENDS_HERE_ENV, "1")
+    closed = {"runner": BwrapShellRunner(network="on"), "network": "on", "attended": attended}
+    assert harness.run(command, backend="bwrap", **closed) is None
+    assert harness.ran == [command] and not harness.surface.requests
+
+
+@pytest.mark.parametrize("command", STATED_REMOTE_WRITES + GIT_WITH_METADATA)
+def test_stated_remote_write_keeps_the_person_there_too(harness, monkeypatch, command):
+    monkeypatch.setenv(NETWORK_ENDS_HERE_ENV, "1")
+    runner = BwrapShellRunner(network="on")
+    _assert_a_person_was_asked(
+        harness, harness.run(command, backend="bwrap", runner=runner, network="on")
+    )
+
+
+@pytest.mark.parametrize("said", ["", "0", "true"])
+def test_only_a_launcher_that_says_so_closes_the_network(harness, monkeypatch, said):
+    monkeypatch.setenv(NETWORK_ENDS_HERE_ENV, said)
+    runner = BwrapShellRunner(network="on")
+    _assert_a_person_was_asked(
+        harness, harness.run("touch a.txt", backend="bwrap", runner=runner, network="on")
+    )
+
+
+@pytest.mark.parametrize("change", [{"clear_env": False}, {"protect_repo_meta": False}])
+def test_closed_network_makes_up_for_nothing_else(harness, monkeypatch, change):
+    monkeypatch.setenv(NETWORK_ENDS_HERE_ENV, "1")
+    runner = BwrapShellRunner(network="on")
+    outcome = harness.run("touch a.txt", backend="bwrap", runner=runner, network="on", **change)
+    _assert_a_person_was_asked(harness, outcome)
 
 
 @pytest.mark.parametrize(
@@ -817,6 +861,14 @@ def test_bubblewrap_gets_the_filter_and_hides_outside_sockets(launched, change):
     if not change:
         described = [call.args[call.args.index(flag) + 1] for flag in ("--seccomp", "--info-fd")]
         assert [str(fd) for fd in call.options["pass_fds"]] == described
+
+
+def test_command_keeps_a_network_that_ends_in_the_machine_and_gets_the_filter(
+    launched, monkeypatch
+):
+    monkeypatch.setenv(NETWORK_ENDS_HERE_ENV, "1")
+    call = launched(BwrapShellRunner(network="on"))
+    assert "--seccomp" in call.args and "--unshare-net" not in call.args
 
 
 @pytest.fixture

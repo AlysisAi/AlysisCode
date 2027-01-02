@@ -272,14 +272,20 @@ def serve(session, *, memory_sleep=False, language=None):
                 from .linux_display import PrivateLinuxDisplay
 
                 display = PrivateLinuxDisplay()
-                desktop = OfflineLinuxDesktop(
-                    session,
-                    workspace,
-                    shared_display=display.name,
-                    launchers=launchers,
-                    packages=guard,
-                    language=language,
-                )
+                try:
+                    desktop = OfflineLinuxDesktop(
+                        session,
+                        workspace,
+                        shared_display=display.name,
+                        launchers=launchers,
+                        packages=guard,
+                        language=language,
+                    )
+                except BaseException:
+                    # Asked again, the desktop starts on a display of its own.
+                    display.close()
+                    display = None
+                    raise
             else:
                 desktop = OfflineLinuxDesktop(session, workspace, packages=guard, language=language)
         if shared and display is None:

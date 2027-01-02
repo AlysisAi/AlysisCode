@@ -15,7 +15,7 @@ from uuid import uuid4
 import regex
 
 from ..ide.protocol import redact_secrets
-from ..private_text import holds_private_text
+from ..private_text import holds_private_link, holds_private_text, without_ways_in
 from .owl_operations import OwlDelivery
 
 _BODY_KEYS = ("body", "message_body", "message", "text", "content")
@@ -52,47 +52,57 @@ _DESTINATION_JOIN = regex.compile(
 # What a program sends, whatever stands in it. Nobody writes that to somebody.
 _HEADER = regex.compile(r"\bauthorization\s*[:=]\s*(?:bearer|basic)\s+[a-z0-9._~+/=-]{8}", regex.I)
 
-# What the app's contract refuses in any text (privateText in contracts/owls-turn-events/contract.mjs).
-# It drops a card that holds one, and the owl would wait for an answer nobody can give. A word there
+# What the app's contract refuses in any text (keys in contracts/owls-turn-events/contract.mjs). It
+# drops a card that holds one, and the owl would wait for an answer nobody can give. A word there
 # begins after anything but a Latin letter, so also inside a Chinese sentence.
 _NO_CARD = (
     regex.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----"),
     regex.compile(
-        r"\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)\w{16,}|xox[baprs]-[\w-]{12,}"
-        r"|AKIA[A-Z0-9]{16})\b",
+        r"\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)\w{16,}|xox[baprs]-[\w-]{12,})\b",
         regex.A,
     ),
     regex.compile(r"(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/-]{12,}", regex.I),
     regex.compile(
-        r"(?<![A-Za-z0-9_])(?:api[_ -]?key|access[_ -]?token|password)"
-        r"\s*[:=]\s*[\"']?[A-Za-z0-9._~+/-]{12,}",
+        r"(?<![A-Za-z0-9_])(?:api[_ -]?key|password)\s*[:=]\s*[\"']?[A-Za-z0-9._~+/-]{12,}",
         regex.I,
     ),
     regex.compile(r"://[^/\s:@]+:(?!(?:[•*]+|<redacted>)@)[^/\s@]+@"),
 )
+# What it takes inside a link of a message, from a host whose cards warn of one (waysIn there).
+_WAYS_IN = (
+    regex.compile(r"\bAKIA[A-Z0-9]{16}\b", regex.A),
+    regex.compile(
+        r"(?<![A-Za-z0-9_])access[_ -]?token\s*[:=]\s*[\"']?[A-Za-z0-9._~+/-]{12,}", regex.I
+    ),
+)
 
 
-def _private(value: Any, *, body: bool = False) -> bool:
+def _private(value: Any, *, body: bool = False, links: bool = False) -> bool:
     """Whether it can't go out. A message is written text and may hold a link or speak of a
-    password. Everything beside it is judged as what a program is given."""
+    password. Everything beside it is judged as what a program is given. With ``links`` the host
+    warns of a link that lets its reader in, so the person decides about it."""
     if body:
+        rest = without_ways_in(value) if links else value
         return (
             holds_private_text(value)
             or _HEADER.search(value) is not None
             or any(shape.search(value) for shape in _NO_CARD)
+            or any(shape.search(rest) for shape in _WAYS_IN)
         )
     return redact_secrets(value) != value
 
 
-def _held(args: dict[str, Any], body_key: str) -> bool:
+def _held(args: dict[str, Any], body_key: str, *, links: bool = False) -> bool:
     body = args.get(body_key)
     written = isinstance(body, str)
-    return (written and _private(body, body=True)) or _private(
+    return (written and _private(body, body=True, links=links)) or _private(
         {key: value for key, value in args.items() if not (written and key == body_key)}
     )
 
 
-def _display_value(value: object, *, body: bool = False, sender: bool = False) -> bool:
+def _display_value(
+    value: object, *, body: bool = False, sender: bool = False, links: bool = False
+) -> bool:
     if not isinstance(value, str) or not 1 <= len(value) <= (24_000 if body else 1024):
         return False
     # Inspect a separate copy for concealed secrets or markup. Keep the exact original
@@ -101,7 +111,7 @@ def _display_value(value: object, *, body: bool = False, sender: bool = False) -
     visible = joins.sub("", value)
     if not visible.strip() or (not body and visible != visible.strip()):
         return False
-    if visible != value and _private(visible, body=body):
+    if visible != value and _private(visible, body=body, links=links):
         return False
     if body and "<" in visible:
         markup = _DraftMarkup()
@@ -118,7 +128,9 @@ def _display_value(value: object, *, body: bool = False, sender: bool = False) -
     )
 
 
-def _reviewed_fields(delivery: OwlDelivery, args: dict[str, Any]) -> tuple[list[str], str] | None:
+def _reviewed_fields(
+    delivery: OwlDelivery, args: dict[str, Any], *, links: bool = False
+) -> tuple[list[str], str] | None:
     """Only plain content and explicit, complete destinations fit this card."""
     key = delivery.body_field
     targets = delivery.target_fields
@@ -127,7 +139,7 @@ def _reviewed_fields(delivery: OwlDelivery, args: dict[str, Any]) -> tuple[list[
         or not key
         or not targets
         or args.keys() != {key, *targets}
-        or not _display_value(args[key], body=True)
+        or not _display_value(args[key], body=True, links=links)
     ):
         return None
     to = [args[field] for field in targets]
@@ -147,6 +159,7 @@ class OwlDrafts:
         self._changed = threading.Condition()
         self._publish: Callable[[dict[str, Any]], None] | None = None
         self._show_held = False
+        self._links = False
         self._draft: dict[str, Any] | None = None
         self._decision: str | None = None
         self._typed_args: dict[str, Any] | None = None
@@ -159,11 +172,17 @@ class OwlDrafts:
         self.unshown = False
 
     def begin(
-        self, publish: Callable[[dict[str, Any]], None] | None, *, show_held: bool = False
+        self,
+        publish: Callable[[dict[str, Any]], None] | None,
+        *,
+        show_held: bool = False,
+        private_links: bool = False,
     ) -> None:
+        """``private_links``: the host's card warns of a link that lets its reader in."""
         with self._changed:
             self._publish = publish
             self._show_held = show_held
+            self._links = private_links
             self._draft = None
             self._decision = None
             self._delivery = None
@@ -181,6 +200,13 @@ class OwlDrafts:
             if self._delivery is not None and self._in_flight:
                 return self._delivery[0]["draftId"], "uncertain"
             return self._last_receipt
+
+    def _with_warning(self, draft: dict[str, Any]) -> dict[str, Any]:
+        """``draft`` with what its card warns of, which an edit can add or take away."""
+        draft.pop("warning", None)
+        if self._links and holds_private_link(draft["body"]):
+            draft["warning"] = "privateLink"
+        return draft
 
     def command(self, command: dict[str, Any]) -> bool:
         with self._changed:
@@ -205,19 +231,24 @@ class OwlDrafts:
                     not isinstance(body, str)
                     or not body.strip()
                     or len(body) > 24_000
-                    or (self._typed_args is not None and not _display_value(body, body=True))
+                    or (
+                        self._typed_args is not None
+                        and not _display_value(body, body=True, links=self._links)
+                    )
                     or body == draft["body"]
-                    or _private(body, body=True)
+                    or _private(body, body=True, links=self._links)
                 ):
                     return False
                 publish({"stage": "resolution", "id": draft["draftId"], "status": "replaced"})
-                self._draft = {
-                    **draft,
-                    "version": draft["version"] + 1,
-                    "draftId": uuid4().hex,
-                    "body": body,
-                    "replaces": draft["draftId"],
-                }
+                self._draft = self._with_warning(
+                    {
+                        **draft,
+                        "version": draft["version"] + 1,
+                        "draftId": uuid4().hex,
+                        "body": body,
+                        "replaces": draft["draftId"],
+                    }
+                )
                 publish({"stage": "draft", **self._draft})
             elif action in {"draft.send", "draft.discard"}:
                 if set(command) != {"type", "draftId", "version"}:
@@ -248,10 +279,10 @@ class OwlDrafts:
             args = deepcopy(args)
             if _private(app):
                 return None
-            if _held(args, delivery.body_field or ""):
+            if _held(args, delivery.body_field or "", links=self._links):
                 self.unshown = self._publish is not None
                 return None
-            fields = _reviewed_fields(delivery, args)
+            fields = _reviewed_fields(delivery, args, links=self._links)
             to, body = fields or ([], "")
             return self._review(
                 args,
@@ -270,7 +301,7 @@ class OwlDrafts:
         bodies = [key for key in _BODY_KEYS if key in args]
         targets = [key for key in _TO_KEYS if key in args]
         body_key = bodies[0] if len(bodies) == 1 else ""
-        if _held(args, body_key):
+        if _held(args, body_key, links=self._links):
             return None
         body = args.get(body_key)
         to = _recipients(args[targets[0]]) if len(targets) == 1 else []
@@ -314,12 +345,14 @@ class OwlDrafts:
                 return None
             self._last_receipt = None
             self._typed_args = args if typed and sendable else None
-            self._draft = {
-                "draftId": uuid4().hex,
-                "version": 1,
-                **draft,
-                **({} if sendable else {"sendable": False}),
-            }
+            self._draft = self._with_warning(
+                {
+                    "draftId": uuid4().hex,
+                    "version": 1,
+                    **draft,
+                    **({} if sendable else {"sendable": False}),
+                }
+            )
             publish({"stage": "draft", **self._draft})
             return self._wait_for_send(args, body_key, publish)
 

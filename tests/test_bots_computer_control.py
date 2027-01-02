@@ -736,3 +736,14 @@ def test_input_batch_orders_gestures_and_never_replays_a_partial_batch(study, mo
     with pytest.raises(Conflict):
         request("input", sequence=4, events=events)
     assert inputs == events + events[:2]
+
+
+def test_typed_text_that_nothing_on_the_screen_took_is_not_confirmed(study, monkeypatch):
+    runtime, request, _, _ = setup(study, monkeypatch)
+    _, task, _, _ = study
+    request("take")
+    runtime.computer_controls.park(task, [])
+    view, _, _ = runtime.computer_controls.views.current("owner", task["bot_id"])
+    monkeypatch.setattr(view, "human_input", lambda event: {"dispatched": True, "taken": False})
+    with pytest.raises(Conflict, match="could not be confirmed"):
+        request("input", sequence=1, event={"kind": "text", "text": "Καλημέρα"})

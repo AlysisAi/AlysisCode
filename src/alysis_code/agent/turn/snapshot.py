@@ -17,7 +17,6 @@ from ...sandbox_bookkeeping import (
     command_file_signature,
     is_reservation_file,
 )
-from ..prompt_context import _normalize_repo_relative_hint_path
 
 _SHELL_MUTATION_SNAPSHOT_METADATA_PREFIX = "meta"
 
@@ -81,15 +80,13 @@ def _list_git_workspace_snapshot_paths(
             if isinstance(raw_item, str)
             else raw_item.decode("utf-8", errors="surrogateescape")
         )
-        normalized = _normalize_repo_relative_hint_path(
-            root=root,
-            raw=raw_path,
-        )
-        if not normalized or is_runtime_artifact_path(normalized, root=root):
+        # Git's names are exact. Read as a hint in a text, "[id]/page.tsx" would lose its bracket.
+        path = raw_path.rstrip("/")
+        if is_runtime_artifact_path(path, root=root):
             continue
-        if link_above(root, normalized, linked_folders):
+        if link_above(root, path, linked_folders):
             continue  # Git for Windows enters a junction, and what is behind it is another place.
-        paths.add(normalized)
+        paths.add(path)
     return paths
 
 
@@ -104,35 +101,27 @@ def _walk_workspace_snapshot_paths(root: Path, *, deadline: float | None = None)
         root_resolved, onerror=on_error if deadline is not None else None
     ):
         _remaining(deadline)
-        current_path = Path(current_root)
-        resolved_current = current_path.resolve()
-        rel_dir = (
-            resolved_current.relative_to(root_resolved).as_posix()
-            if resolved_current != root_resolved
-            else ""
-        )
+        rel_dir = Path(current_root).relative_to(root_resolved).as_posix()
         kept_dirnames: list[str] = []
         for dirname in dirnames:
             _remaining(deadline)
-            rel_candidate = dirname if not rel_dir else f"{rel_dir}/{dirname}"
-            normalized = _normalize_repo_relative_hint_path(root=root, raw=rel_candidate)
-            if normalized and is_runtime_artifact_path(normalized, root=root):
+            rel_candidate = dirname if rel_dir == "." else f"{rel_dir}/{dirname}"
+            if is_runtime_artifact_path(rel_candidate, root=root):
                 continue
             kept_dirnames.append(dirname)
         dirnames[:] = kept_dirnames
         for filename in filenames:
             _remaining(deadline)
-            rel_candidate = filename if not rel_dir else f"{rel_dir}/{filename}"
-            normalized = _normalize_repo_relative_hint_path(root=root, raw=rel_candidate)
-            if not normalized or is_runtime_artifact_path(normalized, root=root):
+            rel_candidate = filename if rel_dir == "." else f"{rel_dir}/{filename}"
+            if is_runtime_artifact_path(rel_candidate, root=root):
                 continue
-            paths.add(normalized)
+            paths.add(rel_candidate)
     return paths
 
 
-def _workspace_snapshot_signature(path: Path, *, strict: bool = False) -> str | None:
+def _workspace_snapshot_signature(path: str | Path, *, strict: bool = False) -> str | None:
     try:
-        info = path.stat()
+        info = os.stat(path)
     except FileNotFoundError:
         return None
     except OSError:
@@ -152,16 +141,28 @@ def _snapshot_workspace_for_command_mutation_detection(
     if candidate_paths is None:
         candidate_paths = _walk_workspace_snapshot_paths(root, **options)
     snapshot: dict[str, str] = {}
+    prefix = os.path.join(root, "")  # A path object for each file costs more than the look at it.
     for rel_path in sorted(candidate_paths):
         _remaining(deadline)
         signature = _workspace_snapshot_signature(
-            root / rel_path, **({"strict": True} if deadline is not None else {})
+            prefix + rel_path.replace("/", os.sep),
+            **({"strict": True} if deadline is not None else {}),
         )
         if signature is None:
             continue
         snapshot[rel_path] = signature
     _remaining(deadline)
     return snapshot
+
+
+def _without_ignored(snapshot: dict[str, str], ignored_paths: set[str]) -> dict[str, str]:
+    if not ignored_paths:
+        return dict(snapshot)
+    return {
+        rel_path: signature
+        for rel_path, signature in snapshot.items()
+        if not _path_matches_snapshot_ignore(rel_path, ignored_paths=ignored_paths)
+    }
 
 
 def _path_matches_snapshot_ignore(
@@ -182,9 +183,8 @@ def _normalize_snapshot_ignore_paths(root: Path, paths: Iterable[Path]) -> set[s
             rel_path = path.resolve().relative_to(resolved_root)
         except ValueError:
             continue
-        normalized = _normalize_repo_relative_hint_path(root=root, raw=os.fspath(rel_path))
-        if normalized:
-            ignored.add(normalized)
+        if rel_path.parts:
+            ignored.add(rel_path.as_posix())
     return ignored
 
 
@@ -213,11 +213,9 @@ def _run_with_command_mutation_detection(
     if not enabled:
         return operation(), []
     ignored = _normalize_snapshot_ignore_paths(root, ignored_paths)
-    before_snapshot = {
-        rel_path: signature
-        for rel_path, signature in _snapshot_workspace_for_command_mutation_detection(root).items()
-        if not _path_matches_snapshot_ignore(rel_path, ignored_paths=ignored)
-    }
+    before_snapshot = _without_ignored(
+        _snapshot_workspace_for_command_mutation_detection(root), ignored
+    )
     if pre_snapshot_sink is not None:
         pre_snapshot_sink(before_snapshot)
     with capture_instruction_creations(root) as created:
@@ -228,11 +226,7 @@ def _run_with_command_mutation_detection(
         if not _path_matches_snapshot_ignore(receipt.relative_path, ignored_paths=ignored):
             before_snapshot.setdefault(receipt.relative_path, receipt.signature)
     full_after = _snapshot_workspace_for_command_mutation_detection(root)
-    after_snapshot = {
-        rel_path: signature
-        for rel_path, signature in full_after.items()
-        if not _path_matches_snapshot_ignore(rel_path, ignored_paths=ignored)
-    }
+    after_snapshot = _without_ignored(full_after, ignored)
     if post_snapshot_sink is not None:
         # The sink receives the full unfiltered mapping. Nothing from this
         # private observation is added to the tool result or model context.

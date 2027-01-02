@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import getpass
 import json
 import os
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import AppConfig, default_sessions_dir
+from .hidden_words import log_lines, masked, masked_line, merged_forms, rewrite_file
 from .logging_redaction import redact_log_text
 from .managed_session import ManagedSessionError, ManagedSessionPersistence
 from .session_artifacts import SessionArtifactLayout
@@ -213,6 +215,8 @@ class SessionStore:
         # marker could not be written either. While pending, every append is
         # refused as ``indeterminate`` (see :meth:`reconcile`).
         self._pending_uncommitted: dict[str, Any] | None = None
+        # Words the person's host hid for good (hidden_words.py): masked in every record.
+        self._hidden_forms: tuple[str, ...] = ()
         self._hydrate_existing_state()
 
         self._fh = None
@@ -293,6 +297,8 @@ class SessionStore:
 
         with self._lock:
             event = self._build_event(event_type=event_type, payload=payload)
+            if self._hidden_forms:
+                event = masked(event, self._hidden_forms)
             event_id = f"{self.session_id}:{len(self._events) + 1}"
             event["event_id"] = event_id
             if self.enabled:
@@ -333,6 +339,8 @@ class SessionStore:
         """
 
         line = redact_log_text(json.dumps(event, ensure_ascii=True) + "\n")
+        if self._log_was_replaced():
+            self._close_log_handle()
         fh = self._fh
         if fh is None:
             fh = self._reopen_log()
@@ -365,6 +373,43 @@ class SessionStore:
                 f"{self.path}: {exc}{detail}",
                 outcome=outcome,
             ) from exc
+
+    def hide_words(self, forms: Iterable[str]) -> bool:
+        """Masks the words in every record, in memory and in the log, and in every record written
+        from now on. True when the log on disk holds them no more; a log the store cannot rewrite
+        (an App-managed one, or one with an uncommitted record it still can't mark) keeps the
+        records it already holds."""
+        added = tuple(form for form in forms if form)
+        if not added:
+            return True
+        with self._lock:
+            self._hidden_forms = merged_forms(self._hidden_forms, added)
+            self._events[:] = [masked(event, self._hidden_forms) for event in self._events]
+            self._web_research.hide_words(self._hidden_forms)
+            if not self.enabled:
+                return True
+            if self._managed_session_persistence is not None or not self.reconcile():
+                return False
+            # Every record is on disk once ``append`` returns, and appends wait for the lock: no
+            # write can land between the read and the rename.
+            self._close_log_handle()
+            return hide_words_in_log(self.path, self._hidden_forms)
+
+    @property
+    def hidden_forms(self) -> tuple[str, ...]:
+        """The words hidden in this session so far (:meth:`hide_words`)."""
+        return self._hidden_forms
+
+    def _log_was_replaced(self) -> bool:
+        """Whether another file stands at the log's path now: a second engine on the same chat
+        writes the log anew when it hides words, and this one's file is then read by nobody."""
+
+        if self._fh is None or self._managed_session_persistence is not None:
+            return False
+        try:
+            return not os.path.samestat(os.fstat(self._fh.fileno()), os.stat(self.path))
+        except (OSError, ValueError, AttributeError, TypeError):
+            return False
 
     def _reopen_log(self) -> Any | None:
         try:
@@ -680,7 +725,14 @@ class SessionStore:
             return changed, normalized
 
     def web_research_artifact_payload(self) -> dict[str, Any]:
-        return self._web_research.artifact_payload()
+        with self._lock:
+            if not self._hidden_forms:
+                return self._web_research.artifact_payload()
+            # A page met after a hide keeps its address here, or it could not be read: only what
+            # leaves this session's memory has the words masked.
+            shown = copy.deepcopy(self._web_research)
+            shown.hide_words(self._hidden_forms)
+            return shown.artifact_payload()
 
     def web_research_metrics_payload(self) -> dict[str, int]:
         return self._web_research.metrics_payload()
@@ -696,7 +748,7 @@ class SessionStore:
         path.write_text(
             redact_log_text(
                 json.dumps(
-                    self._web_research.artifact_payload(),
+                    self.web_research_artifact_payload(),
                     indent=2,
                     sort_keys=True,
                     ensure_ascii=True,
@@ -1135,6 +1187,67 @@ def _uncommitted_ranges(path: Path) -> list[_UncommittedRange]:
                     end = sys.maxsize
             ranges.append(_UncommittedRange(start=start, end=end, source="sidecar"))
     return ranges
+
+
+def _is_identified_marker(line: str) -> bool:
+    if SESSION_STORE_UNCOMMITTED_EVENT not in line:
+        return False
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(record, dict) or record.get("type") != SESSION_STORE_UNCOMMITTED_EVENT:
+        return False
+    payload = record.get("payload")
+    return isinstance(payload, dict) and _offset_or_none(payload.get("from_offset")) is not None
+
+
+def hide_words_in_log(path: Path, forms: Iterable[str]) -> bool:
+    """Masks words the person's host hid for good (``hidden_words``) in the log at ``path``, that
+    no store has open for writing. True when the log holds them no more.
+
+    A boundary says in bytes which refused record it disowns, and masking changes how long the
+    records before it are. A log that is written anew therefore leaves the refused records out,
+    with the boundaries that disown them; what a replay reads stays the same.
+    """
+
+    forms = tuple(forms)
+    if not path.exists():
+        return True
+    try:
+        refused = [
+            (item.start, item.end) for item in _uncommitted_ranges(path) if item.start is not None
+        ]
+    except OSError:
+        return False
+    shortened = False
+
+    def change(text: str) -> str:
+        nonlocal shortened
+        lines = log_lines(text)
+        changed = [masked_line(line, forms) for line in lines]
+        if changed == lines or not refused:
+            return "".join(changed)
+        shortened = True
+        kept: list[str] = []
+        offset = 0
+        for line, new in zip(lines, changed, strict=True):
+            start = offset
+            offset += len(line.encode("utf-8", "surrogateescape"))
+            if not any(first <= start < end for first, end in refused):
+                if not _is_identified_marker(line):
+                    kept.append(new)
+        return "".join(kept)
+
+    if not rewrite_file(path, change):
+        return False
+    if shortened:
+        sidecar = path.with_name(path.name + _UNCOMMITTED_SIDECAR_SUFFIX)
+        try:
+            sidecar.unlink(missing_ok=True)
+        except OSError:
+            return False
+    return True
 
 
 def read_session_events(path: Path, *, kind: str | None = None) -> Iterable[dict[str, Any]]:

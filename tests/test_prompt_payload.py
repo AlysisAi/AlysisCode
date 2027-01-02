@@ -475,6 +475,7 @@ def _module_on(module: ModuleType, **facts: str) -> ModuleType:
 def _act_on(monkeypatch: pytest.MonkeyPatch, system: str) -> None:
     """Let a session made on Linux get the instructions and tools of another system."""
     monkeypatch.setattr(tools_assembly, "sys", _module_on(sys, platform=system))
+    monkeypatch.setattr("alysis_code.agent.scoped_access.asks_for_folders", lambda: True)
     if system == "win32":
         monkeypatch.setattr(tools_assembly, "os", _module_on(os, name="nt"))
         monkeypatch.setattr(platform, "system", lambda: "Windows")
@@ -518,10 +519,9 @@ def test_bootstrap_payload_of_other_systems_stays_bounded(
     assert "sandbox_permissions" in names  # only offered on the systems acted here
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="acts the other systems from Linux")
-@pytest.mark.parametrize("system", sorted(_NATIVE_BOOTSTRAP_ALLOWANCE))
-def test_command_tools_say_each_access_rule_once(tmp_path: Path, monkeypatch, system: str) -> None:
-    """The permission field carries these rules, so the tool's description doesn't repeat them."""
+def _command_tools_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, system: str
+) -> dict[str, dict]:
     _act_on(monkeypatch, system)
     session = create_session(
         cfg=AppConfig(model="test-model", web_search_mode="off"),
@@ -533,12 +533,19 @@ def test_command_tools_say_each_access_rule_once(tmp_path: Path, monkeypatch, sy
         api_key_override="override-key",
     )
     try:
-        shown = {
-            tool["function"]["name"]: json.dumps(tool, ensure_ascii=False)
-            for tool in session.tool_list
-        }
+        return {tool["function"]["name"]: tool["function"] for tool in session.tool_list}
     finally:
         session.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="acts the other systems from Linux")
+@pytest.mark.parametrize("system", sorted(_NATIVE_BOOTSTRAP_ALLOWANCE))
+def test_command_tools_say_each_access_rule_once(tmp_path: Path, monkeypatch, system: str) -> None:
+    """The permission field carries these rules, so the tool's description doesn't repeat them."""
+    shown = {
+        name: json.dumps(tool, ensure_ascii=False)
+        for name, tool in _command_tools_on(tmp_path, monkeypatch, system).items()
+    }
     for name in ("shell_run", "shell_background"):
         for rule in (
             "reviewed under the current approval mode",
@@ -553,6 +560,29 @@ def test_command_tools_say_each_access_rule_once(tmp_path: Path, monkeypatch, sy
             assert shown[name].count(rule) == 1, (name, rule)
         # One system's command never has to read about another's certificates.
         assert ("certificate validation" in shown[name]) is (system == "darwin")
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="acts the other systems from Linux")
+@pytest.mark.parametrize("system", sorted(_NATIVE_BOOTSTRAP_ALLOWANCE))
+def test_command_tools_offer_the_access_their_system_can_give(
+    tmp_path: Path, monkeypatch, system: str
+) -> None:
+    """Windows' Git instructions name read_files for an SSH key, and the tool didn't list it."""
+    tools = _command_tools_on(tmp_path, monkeypatch, system)
+    fields = {
+        name: tools[name]["parameters"]["properties"]["permissions"]["properties"]
+        for name in ("shell_run", "shell_background")
+    }
+    for shown in fields.values():
+        assert shown["read_files"]["items"] == {"type": "string"}
+        assert "SSH key" in shown["read_files"]["description"]
+        # Daemons and forwarded variables are refused outside macOS.
+        assert ("unix_sockets" in shown) is ("environment" in shown) is (system == "darwin")
+    if system == "win32":
+        assert "macOS" not in fields["shell_run"]["read_files"]["description"]
+    # A background command with it is refused on every system.
+    assert "github_auth" in fields["shell_run"]
+    assert "github_auth" not in fields["shell_background"]
 
 
 def _assert_bootstrap_bounded(

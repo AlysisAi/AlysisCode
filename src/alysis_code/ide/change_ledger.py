@@ -17,18 +17,33 @@ import time
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import IO, Any, NamedTuple
 
 from ..branding import canonical_user_data_dir, env_get
 from ..file_lock import acquire_file_lock, release_file_lock
-from ..git_safe import build_git_cmd, build_git_process_env
+from ..git_safe import (
+    build_git_cmd,
+    build_git_process_env,
+    check_ignore_input,
+    check_ignore_output,
+)
 from ..patient_wait import PatientLimit, report_progress
-from ..process_reaping import run_patiently
+from ..process_reaping import CommandCancelledError, run_patiently
 from ..tools.fs import _private_name, classify_sensitive_path
+from .known_files import (
+    KnownFile,
+    ProjectRepository,
+    as_known_file,
+    in_batches,
+    read_index,
+    write_index,
+)
 
 _logger = logging.getLogger(__name__)
 _SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -41,6 +56,7 @@ _RECORDED_KINDS = _KINDS | {_TURN_START_KIND}
 _MAX_DIFF_BYTES = 2 * 1024 * 1024
 _DEFAULT_MAX_FILE_BYTES = 25 * 1024 * 1024
 _DEFAULT_MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
+_READ_BYTES = 1024 * 1024
 # One Git process. Reading a batch of large files takes minutes when other programs use the
 # whole processor, and starting Git alone can take one.
 _GIT_WORK = PatientLimit(quiet_s=120, longest_s=1800)
@@ -71,9 +87,20 @@ _EXACT_BYTES_VERSION = "1"
 # spends most of its first restore point on that.
 _BULK_FILES = 2000
 _BATCH_FILES = 128
+# Below this, reading the files is quicker than starting Git to ask about them.
+_WORTH_ASKING_ABOUT = 100
+# A virus scanner looks at each file before it opens. Several can wait for theirs at once.
+_READERS = 8
+_READ_AT_ONCE = 64
+# Larger files, mostly pictures, are opened a second time by Git instead of being held here. Handing
+# their contents over would take longer than that, and memory for all of them at once.
+_HELD_FILE_BYTES = 128 * 1024
+_HELD_BYTES = 32 * 1024 * 1024
+# So many groups of contents are saved at once.
+_STORING = 3
 # A file changed this recently could change again without its time showing it: disks keep times in
 # steps of up to two seconds.
-_SETTLED_NS = 3_000_000_000
+_SETTLED_NS = _FILE_TIME_SLACK_NS
 # Other chats of the project hold the database while they save what changed, and the system frees
 # it when their engine ends, so whoever holds it for long is still working.
 _BUSY_TIMEOUT_SECONDS = 300.0
@@ -638,23 +665,29 @@ class ChangeLedger:
             turn.left_before = self._left_by_turn(open_turn.touched)
             for path in self._own_files(turn, open_turn.touched):
                 if turn.left_before(path):
-                    turn.left.setdefault(path, self._worktree_identity(path))
+                    turn.left.setdefault(path, self._state_now(path))
         return True
 
     def _own_files(self, turn: TurnFiles, paths: Iterable[str]) -> set[str]:
         """The files of the project that a step named. A folder stands for its files."""
         one_spelling = self._one_spelling()
         named: set[str] = set()
+        gone: set[str] = set()
+        folders: set[str] = set()
         for path in _with_own_names(
             self.workspace_root, _normalize_scope_paths(self.workspace_root, paths)
         ):
             path = path if path in turn.saved else turn.names.get(one_spelling(path), path)
             named.add(path)
-            identity = self._worktree_identity(path)
-            if identity is None or identity == _FOLDER:
-                named.update(name for name in turn.saved if name.startswith(f"{path}/"))
-            if identity == _FOLDER:
-                named |= self._present_files((path,))
+            place = _safe_workspace_path(self.workspace_root, path)
+            if not os.path.lexists(place):
+                gone.add(path)
+            elif not place.is_symlink() and not place.is_file():
+                folders.add(path)
+        if inside := gone | folders:
+            named.update(name for name in turn.saved if not inside.isdisjoint(_folders_above(name)))
+        if folders:
+            named |= self._present_files(tuple(sorted(folders)))
         return named
 
     def save_outside_changes(
@@ -741,7 +774,7 @@ class ChangeLedger:
             if path in turn.never_saved:
                 continue
             behind_link = self._is_behind_link(path, linked_folders)
-            identity = None if behind_link else self._worktree_identity(path)
+            identity = None if behind_link else self._state_now(path)
             report_progress()
             if path in turn.left:
                 if identity != turn.left[path]:
@@ -757,7 +790,7 @@ class ChangeLedger:
                 staged = self._stage_outside(turn.before, tuple(found))
             except StaleWorkspaceError:
                 # Someone is writing to a file right now. The others can still be saved.
-                moving = {path for path in found if self._worktree_identity(path) != found[path]}
+                moving = {path for path in found if self._state_now(path) != found[path]}
                 moving = moving or set(found)
                 turn.shared |= moving
                 found = {path: found[path] for path in found if path not in moving}
@@ -784,10 +817,10 @@ class ChangeLedger:
             return set()
         raw = self._git(
             ["check-ignore", "--no-index", "-z", "--stdin"],
-            input_bytes=b"".join(os.fsencode(path) + b"\0" for path in paths),
+            input_bytes=check_ignore_input(paths),
             check=False,
         )
-        return {_decode_git_path(name) for name in raw.stdout.split(b"\0") if name}
+        return check_ignore_output(raw.stdout, paths)
 
     def note_left(self, session_id: str, turn: TurnFiles, paths: Iterable[str]) -> None:
         """Note how a step of Alysis left the files it changed. A folder stands for its files.
@@ -799,7 +832,7 @@ class ChangeLedger:
         left = self._own_files(turn, paths)
         if turn.too_large:
             turn.shared |= left - turn.left.keys() - turn.named.keys()
-        now = {path: self._worktree_identity(path) for path in left}
+        now = {path: self._state_now(path) for path in left}
         named = {
             path: identity
             for path, identity in now.items()
@@ -894,7 +927,7 @@ class ChangeLedger:
             self._reconcile_storage(session_id=session)
         self._begin_telling_apart(session, turn)
         turn.shared.update(
-            path for path, left in turn.left.items() if self._worktree_identity(path) != left
+            path for path, left in turn.left.items() if self._state_now(path) != left
         )
         left_out = turn.shared & turn.left.keys()
         with self._lock, self._connect() as db:
@@ -1465,11 +1498,17 @@ class ChangeLedger:
             )
 
     def _remove_abandoned_scratch(self) -> None:
-        """Remove the index folders of engines that were ended during a checkpoint.
+        """Remove what engines that were ended during a checkpoint left behind.
 
-        A process in another container is not visible here, so a folder also has to be old.
+        A process in another container is not visible here, so a folder also has to be old. Packs
+        that Git had not finished don't name their process: only their age tells.
         """
         import psutil
+
+        for unfinished in (self.git_dir / "objects" / "pack").glob("tmp_*"):
+            with suppress(OSError):
+                if time.time() - unfinished.stat().st_mtime > _ABANDONED_SCRATCH_SECONDS:
+                    _discard(unfinished)
 
         for folder in self.index_dir.glob("*-*"):
             owner = folder.name.partition("-")[0]
@@ -2303,25 +2342,20 @@ class ChangeLedger:
         seen: dict[str, tuple[int, ...]] = {}
         total = 0
         removed = set(deleted)
-        for rel_path in candidates:
-            if rel_path in removed:
-                # Recorded above as a removal: it is part of the checkpoint, not left out of it.
-                continue
-            if junction := self._junction_above(rel_path, junctions):
-                omitted.add(f"{junction}/")
-                continue
+
+        def found_to_save(rel_path: str) -> tuple[os.stat_result, int] | None:
+            """The file and its size, or None where a checkpoint leaves it out whatever it holds."""
             path = self.workspace_root / rel_path
             if (
                 # Git lists a repository inside the project as one folder and never the
                 # files in it. A checkpoint could hold no more than the commit it is on,
                 # which restores nothing, and cannot hold even that before its first one.
                 rel_path.endswith("/")
+                or self._junction_above(rel_path, junctions)
                 or _is_runtime_or_sensitive(rel_path)
                 or _path_is_non_revertible(rel_path, protected)
-                or not os.path.lexists(path)
             ):
-                omitted.add(rel_path)
-                continue
+                return None
             try:
                 found = path.lstat()
                 size = (
@@ -2330,25 +2364,77 @@ class ChangeLedger:
                     else found.st_size
                 )
             except OSError:
-                omitted.add(rel_path)
-                continue
-            if size > self.max_file_bytes or total + size > self.max_snapshot_bytes:
-                omitted.add(rel_path)
-                continue
-            identity = self._worktree_identity(rel_path, folders)
-            if identity is None or identity == ("unstable", "unstable"):
-                if not require_every_path:
-                    omitted.add(rel_path)
+                return None
+            return None if size > self.max_file_bytes else (found, size)
+
+        # Removals are recorded above: they are part of the checkpoint, not left out of it.
+        candidates = [path for path in candidates if path not in removed]
+        known: dict[str, KnownFile] = {}
+        # What goes into the index without Git opening the files for it.
+        entries: dict[str, KnownFile] = {}
+        held: dict[str, bytes] = {}
+        in_one_go = paths is None and not tracked and len(candidates) >= _WORTH_ASKING_ABOUT
+        if in_one_go:
+            # The first restore point of a chat: what others know of the project need not be read
+            # again. Nothing that is left out may be asked about: its content would be stored.
+            wanted: dict[str, os.stat_result] = {}
+            planned = 0
+            for rel_path in candidates:
+                # A backslash in a name stands for a folder everywhere here, also when restoring.
+                entry = None if "\\" in rel_path else found_to_save(rel_path)
+                if entry is not None and planned + entry[1] <= self.max_snapshot_bytes:
+                    wanted[rel_path] = entry[0]
+                    planned += entry[1]
+            known = self._known_unchanged(wanted, env=env)
+        for group in _batches(candidates, _READ_AT_ONCE):
+            to_read: list[tuple[str, os.stat_result, int]] = []
+            planned = total
+            for rel_path in group:
+                entry = found_to_save(rel_path)
+                if entry is None or planned + entry[1] > self.max_snapshot_bytes:
+                    junction = self._junction_above(rel_path, junctions)
+                    omitted.add(f"{junction}/" if junction else rel_path)
                     continue
-                raise StaleWorkspaceError(
-                    "Workspace files changed while the checkpoint was being captured; retry."
-                )
-            report_progress()
-            total += size
-            accepted.append(rel_path)
-            expected_identities[rel_path] = identity
-            if time.time_ns() - max(found.st_mtime_ns, found.st_ctime_ns) > _SETTLED_NS:
-                seen[rel_path] = _stat_fingerprint(found)
+                found, size = entry
+                planned += size
+                file = known.get(rel_path)
+                if file is not None and _stat_fingerprint(found) == _stat_fingerprint(
+                    wanted[rel_path]
+                ):
+                    entries[rel_path] = file
+                    expected_identities[rel_path] = file.mode, file.oid
+                    seen[rel_path] = _stat_fingerprint(found)
+                    total += size
+                else:
+                    to_read.append((rel_path, found, size))
+            # Later, a file saved again while the others were read would count as settled.
+            before = time.time_ns()
+            contents = self._worktree_contents([path for path, _, _ in to_read], folders)
+            for (rel_path, found, size), (identity, data, read) in zip(
+                to_read, contents, strict=True
+            ):
+                if identity is None or identity == ("unstable", "unstable"):
+                    if not require_every_path:
+                        omitted.add(rel_path)
+                        continue
+                    raise StaleWorkspaceError(
+                        "Workspace files changed while the checkpoint was being captured; retry."
+                    )
+                report_progress()
+                total += size
+                expected_identities[rel_path] = identity
+                if _settled(found, before):
+                    seen[rel_path] = _stat_fingerprint(found)
+                if in_one_go and data is not None and _settled(read, before):
+                    held[rel_path] = data
+                    entries[rel_path] = as_known_file(*identity, read)
+                else:
+                    accepted.append(rel_path)
+            if sum(map(len, held.values())) >= _HELD_BYTES:
+                accepted.extend(self._not_stored(held, entries))
+        accepted.extend(self._not_stored(held, entries))
+        if entries and not self._write_checked_index(entries, env=env):
+            accepted = sorted([*accepted, *entries])
         incomplete = False
         for batch in _batches(self._add_many(accepted, expected_identities, env=env)):
             added = self._git(["add", "--", *batch], env=env, check=False)
@@ -2754,39 +2840,289 @@ class ChangeLedger:
             folders[folder] = _safe_workspace_path(self.workspace_root, f"{folder}/_").parent
         return self._path_identity(folders[folder] / name)
 
-    def _blob_oid(self, data: bytes) -> str:
+    def _worktree_contents(
+        self, rel_paths: list[str], folders: dict[str, Path]
+    ) -> list[tuple[tuple[str, str] | None, bytes | None, os.stat_result | None]]:
+        """``_path_content`` of many files, several at a time."""
+
+        places: list[Path] = []
+        for path in rel_paths:
+            folder, _, name = path.replace("\\", "/").strip("/").rpartition("/")
+            if folder not in folders:
+                folders[folder] = _safe_workspace_path(self.workspace_root, f"{folder}/_").parent
+            places.append(folders[folder] / name)
+        if len(places) < 2:
+            return [self._path_content(place) for place in places]
+        with ThreadPoolExecutor(_READERS, thread_name_prefix="alysis-ledger-read") as readers:
+            return list(readers.map(self._path_content, places))
+
+    def _store(self, contents: Iterable[bytes]) -> None:
+        """Save many contents at once. As files of their own, each would be scanned for viruses."""
+
+        stream = b"".join(b"blob\ndata %d\n%b\n" % (len(content), content) for content in contents)
+        settings = ["-c", "pack.compression=1"]
+        if len(stream) >= _HELD_FILE_BYTES:
+            # Git would write fewer than a hundred contents a second time, as files of their own.
+            settings += ["-c", "fastimport.unpackLimit=0"]
+        self._git(
+            [*settings, "fast-import", "--quiet", "--depth=0"],
+            input_bytes=stream,
+            check=True,
+        )
+
+    def _not_stored(self, held: dict[str, bytes], entries: dict[str, KnownFile]) -> list[str]:
+        """Save what is ``held``. Returns the files that Git has to read itself instead."""
+
+        left: list[str] = []
+        try:
+            if held:
+                self._store(held.values())
+        except ChangeLedgerBusyError:
+            raise
+        except ChangeLedgerError:
+            left = list(held)
+            for path in left:
+                del entries[path]
+        held.clear()
+        return left
+
+    def _write_checked_index(self, files: dict[str, KnownFile], *, env: dict[str, str]) -> bool:
+        """Make ``files`` the index, if Git accepts each of their names."""
+
+        lines = b"".join(
+            b"%b %b\t%b\0" % (file.mode.encode(), file.oid.encode(), os.fsencode(path))
+            for path, file in files.items()
+        )
+        index = Path(env["GIT_INDEX_FILE"])
+        # Each index gets a name of its own: on Windows, a virus scanner can still hold the last one,
+        # which then can be neither removed nor written again.
+        checked = self._git(
+            ["update-index", "-z", "--index-info"],
+            env={**env, "GIT_INDEX_FILE": os.fspath(index.with_name("checked"))},
+            input_bytes=lines,
+            check=False,
+        )
+        if checked.returncode != 0 or checked.stderr:
+            return False
+        try:
+            # Git's own entries say nothing about the disk, so its next look would read each file.
+            write_index(index, files, self._object_hash_name)
+        except OSError as exc:
+            _logger.info("Git reads every file itself, because its list can't be written: %s", exc)
+            with suppress(OSError):
+                index.unlink(missing_ok=True)
+            return False
+        return True
+
+    def _known_unchanged(
+        self, files: dict[str, os.stat_result], *, env: dict[str, str]
+    ) -> dict[str, KnownFile]:
+        """Those of ``files`` whose content is known without reading them.
+
+        Contents may be stored here, so ``files`` are only those that the checkpoint takes. Git
+        itself has the last word, by the same look that finds the changed files at each later
+        message of the chat. Any doubt or failure only means that a file is read.
+        """
+        now = time.time_ns()
+        on_disk = {path: found for path, found in files.items() if _settled(found, now)}
+        index = Path(env["GIT_INDEX_FILE"])
+        known: dict[str, KnownFile] = {}
+        for ask in (self._known_to_other_chats, self._known_to_the_repository):
+            wanted = {path: found for path, found in on_disk.items() if path not in known}
+            if len(wanted) < _WORTH_ASKING_ABOUT:
+                break
+            try:
+                known.update(ask(wanted, index.with_name("copy")))
+            except CommandCancelledError:
+                raise
+            except (OSError, ValueError, subprocess.SubprocessError, ChangeLedgerError) as exc:
+                _logger.info("Every file is read, because Git can't tell: %s", exc)
+        if not known:
+            return {}
+        if os.name == "nt":
+            known = {path: file._replace(mode="100644") for path, file in known.items()}
+        # A setting of the person's Git can make it compare size and time only.
+        every_detail = ["-c", "core.checkStat=default", "-c", "core.trustctime=true"]
+        compared = index.with_name("known")
+        try:
+            write_index(compared, known, self._object_hash_name)
+            # Lists what the disk describes in another way. It reads none of the files.
+            changed = self._git(
+                [*every_detail, "diff-files", "--name-only", "-z"],
+                env={**env, "GIT_INDEX_FILE": os.fspath(compared)},
+                check=True,
+            ).stdout
+            for path in changed.split(b"\0"):
+                known.pop(_decode_git_path(path), None)
+        except (OSError, ChangeLedgerError) as exc:
+            _logger.info("Every file is read, because Git can't compare them: %s", exc)
+            return {}
+        return known
+
+    def _known_to_other_chats(
+        self, on_disk: dict[str, os.stat_result], copy: Path
+    ) -> dict[str, KnownFile]:
+        """What the restore points of the chat that saved last in this project know."""
+
+        indexes = sorted(self.index_dir.glob("*.index"), key=lambda path: path.stat().st_mtime_ns)
+        if not indexes:
+            return {}
+
+        def run(args: list[str], env: dict[str, str]) -> bytes:
+            return self._git(args, env={**build_git_process_env(), **env}, check=True).stdout
+
+        listed = read_index(indexes[-1], copy, run)
+        files = {
+            path: file
+            for path, file in listed.items()
+            if path in on_disk and file.is_as_on_disk(on_disk[path])
+        }
+        # Without its content in the store, a file can't be brought back.
+        stored = self._stored(sorted({file.oid for file in files.values()}))
+        return {path: file for path, file in files.items() if file.oid in stored}
+
+    def _known_to_the_repository(
+        self, on_disk: dict[str, os.stat_result], copy: Path
+    ) -> dict[str, KnownFile]:
+        """What the project's own repository knows. The contents are saved here."""
+
+        repository = ProjectRepository(self.workspace_root, limit=self.git_limit)
+        files = {
+            path: file
+            for path, file in repository.files(copy).items()
+            if path in on_disk and file.is_as_on_disk(on_disk[path])
+        }
+        same, changed = repository.kept_as_on_disk(files)
+        taken = self._take_packed(repository, {files[path].oid for path in same})
+        known = {path: files[path] for path in same if files[path].oid in taken}
+        changed += [path for path in same if path not in known]
+
+        def store(paths: list[str]) -> dict[str, KnownFile]:
+            group = repository.exact_contents(paths, files)
+            if group:
+                self._store(content for _path, content in group)
+            return {path: files[path]._replace(oid=self._blob_oid(data)) for path, data in group}
+
+        # Each thread reports progress and can be stopped like this one.
+        with ThreadPoolExecutor(_STORING, thread_name_prefix="alysis-ledger-store") as pool:
+            groups = [
+                pool.submit(copy_context().run, store, paths)
+                for paths in in_batches(changed, files)
+            ]
+            try:
+                for group in groups:
+                    known.update(group.result())
+            except BaseException:
+                for group in groups:
+                    group.cancel()
+                raise
+        return known
+
+    def _take_packed(self, repository: ProjectRepository, names: set[str]) -> set[str]:
+        """Copy contents of the project's repository as they are. Returns those that are now here.
+
+        Git names each content anew while it takes the pack in, so a damaged one isn't among them.
+        """
+        names = {name for name in names if len(name) == len(self._blob_oid(b""))}
+        # A pack is kept whole, also what the store has already.
+        here = self._stored(names) if names else set()
+        names -= here
+        if not names:
+            return here
+        try:
+            # As large as the project. The system removes it, also when the engine is ended.
+            with tempfile.TemporaryFile(dir=self.index_dir) as pack:
+                repository.pack(sorted(names), pack)
+                pack.seek(0)
+                self._git(["index-pack", "--stdin"], stdin=pack, check=True)
+            return here | self._stored(names)
+        except (ChangeLedgerBusyError, CommandCancelledError, subprocess.TimeoutExpired):
+            raise
+        except (OSError, ValueError, subprocess.SubprocessError, ChangeLedgerError) as exc:
+            _logger.info("Contents are copied one by one, because Git can't pack them: %s", exc)
+            return here
+
+    def _stored(self, names: Iterable[str]) -> set[str]:
+        """Those of ``names`` that are contents in the store."""
+        asked = "".join(f"{name}\n" for name in names).encode("ascii")
+        answer = self._git(["cat-file", "--batch-check"], input_bytes=asked, check=True).stdout
+        return {
+            line.split(b" ")[0].decode("ascii")
+            for line in answer.splitlines()
+            if line.split(b" ")[1:2] == [b"blob"]
+        }
+
+    def _state_now(self, rel_path: str) -> tuple[str, str] | None:
+        """What tells whether someone changed a file since: its identity. A file too large for a
+        checkpoint goes by its size and time. No undo touches it, and reading gigabytes would
+        hold up every step."""
+
+        path = _safe_workspace_path(self.workspace_root, rel_path)
+        try:
+            found = path.lstat()
+        except OSError:
+            return self._path_identity(path)
+        if stat.S_ISREG(found.st_mode) and found.st_size > self.max_file_bytes:
+            return "100644", f"{found.st_size}-{found.st_mtime_ns}"
+        return self._path_identity(path)
+
+    def _blob_digest(self, size: int):
         # Equivalent to `git hash-object --stdin` (no path or filters). Baseline
         # capture checks every file twice; spawning Git for each hash adds
         # thousands of process launches in a normal repository, especially costly
         # on Windows. Keep the existing before/after stat and content checks.
         digest = hashlib.new(self._object_hash_name, usedforsecurity=False)
-        digest.update(f"blob {len(data)}\0".encode("ascii"))
+        digest.update(f"blob {size}\0".encode("ascii"))
+        return digest
+
+    def _blob_oid(self, data: bytes) -> str:
+        digest = self._blob_digest(len(data))
         digest.update(data)
         return digest.hexdigest()
 
     def _path_identity(self, path: Path) -> tuple[str, str] | None:
+        return self._path_content(path)[0]
+
+    def _path_content(
+        self, path: Path
+    ) -> tuple[tuple[str, str] | None, bytes | None, os.stat_result | None]:
+        """What is at ``path``; for a file up to ``_HELD_FILE_BYTES`` also its bytes
+        and what the disk says about them.
+
+        Many files are read at once, so the bytes of a larger one are let go here."""
+
+        unstable = ("unstable", "unstable"), None, None
         if not os.path.lexists(path):
-            return None
+            return None, None, None
         if path.is_symlink():
             before = path.lstat()
             data = os.readlink(path).encode("utf-8")
             after = path.lstat()
             if _stat_fingerprint(before) != _stat_fingerprint(after):
-                return "unstable", "unstable"
-            return "120000", self._blob_oid(data)
+                return unstable
+            return ("120000", self._blob_oid(data)), None, None
         if not path.is_file():
-            return _FOLDER
+            return _FOLDER, None, None
         try:
             with path.open("rb") as stream:
                 before = os.fstat(stream.fileno())
-                data = stream.read()
+                digest, read = self._blob_digest(before.st_size), 0
+                held: list[bytes] = []
+                while chunk := stream.read(_READ_BYTES):
+                    digest.update(chunk)
+                    read += len(chunk)
+                    if read <= _HELD_FILE_BYTES:
+                        held.append(chunk)
                 after = os.fstat(stream.fileno())
         except (FileNotFoundError, IsADirectoryError, PermissionError):
-            return "unstable", "unstable"
-        if _stat_fingerprint(before) != _stat_fingerprint(after):
-            return "unstable", "unstable"
+            return unstable
+        if _stat_fingerprint(before) != _stat_fingerprint(after) or read != before.st_size:
+            return unstable
         executable = bool(after.st_mode & stat.S_IXUSR) and os.name != "nt"
-        return ("100755" if executable else "100644"), self._blob_oid(data)
+        identity = "100755" if executable else "100644", digest.hexdigest()
+        if read > _HELD_FILE_BYTES:
+            return identity, None, None
+        return identity, b"".join(held), after
 
     def _session_git_env(self, session_id: str) -> dict[str, str]:
         env = build_git_process_env()
@@ -2815,10 +3151,11 @@ class ChangeLedger:
         *,
         env: dict[str, str] | None = None,
         input_bytes: bytes | None = None,
+        stdin: IO[bytes] | None = None,
         check: bool,
         limit: PatientLimit | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
-        result = self._run_git(args, env=env, input_bytes=input_bytes, limit=limit)
+        result = self._run_git(args, env=env, input_bytes=input_bytes, stdin=stdin, limit=limit)
         report_progress()
         if check and result.returncode != 0:
             raise ChangeLedgerError("Checkpoint Git operation failed.")
@@ -2830,11 +3167,14 @@ class ChangeLedger:
         *,
         env: dict[str, str] | None = None,
         input_bytes: bytes | None = None,
+        stdin: IO[bytes] | None = None,
         limit: PatientLimit | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         process_env = dict(env or build_git_process_env())
-        # A file's name is never a pattern, also when it holds brackets or a star.
-        process_env["GIT_LITERAL_PATHSPECS"] = "1"
+        # A file's name is never a pattern, also when it holds brackets or a star. For check-ignore
+        # it is none anyway, and it gives no answer at all with this set.
+        if args[0] != "check-ignore":
+            process_env["GIT_LITERAL_PATHSPECS"] = "1"
         command = [
             # Index and reference updates run hooks. A relative core.hooksPath in the
             # user's own configuration finds them in the work tree: the project.
@@ -2854,6 +3194,7 @@ class ChangeLedger:
                 command,
                 limit=limit or self.git_limit,
                 input=input_bytes,
+                **({} if stdin is None else {"stdin": stdin}),
                 cwd=self.storage_dir,
                 env=process_env,
             )
@@ -3249,6 +3590,11 @@ def _rename_no_replace(source: Path, target: Path) -> None:
         if claimed and os.path.lexists(source):
             target.unlink(missing_ok=True)
         raise
+
+
+def _settled(found: os.stat_result, looked_at: int) -> bool:
+    """Whether a file described by ``found`` shows by its times each change after ``looked_at``."""
+    return looked_at - max(found.st_mtime_ns, found.st_ctime_ns) > _SETTLED_NS
 
 
 def _stat_fingerprint(value: os.stat_result) -> tuple[int, int, int, int, int, int]:

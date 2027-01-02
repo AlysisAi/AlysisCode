@@ -1102,6 +1102,10 @@ class Computer:
                 display = subprocess.Popen(
                     [
                         "/usr/bin/Xvfb",
+                        # The display must outlive its first clients: without -noreset it
+                        # resets whenever its last client leaves, and drops one that is just
+                        # connecting.
+                        "-noreset",
                         "-displayfd",
                         str(write_fd),
                         "-screen",
@@ -1156,8 +1160,10 @@ class Computer:
         # for its actual EWMH desktop property before admitting applications.
         deadline = time.monotonic() + 5
         while time.monotonic() < deadline:
+            if self.processes[-1].poll() is not None:
+                raise Rejected("Private window manager exited during startup.")
             if any(process.poll() is not None for process in self.processes):
-                raise Rejected("Private desktop infrastructure exited during startup.")
+                raise Rejected("Private display exited during startup.")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -2044,7 +2050,11 @@ def main():
     from desktop_rfb import RfbSessions
     from screen_channel import ScreenServer
 
-    computer = Computer(shared_display=sys.argv[2] if len(sys.argv) == 3 else None)
+    try:
+        computer = Computer(shared_display=sys.argv[2] if len(sys.argv) == 3 else None)
+    except Rejected as exc:
+        refuse_first_request(exc)
+        return
     screen = ScreenServer(Path("/run/alysis-screen"), sys.argv[1])
     screen.bind(computer.capture)
     live = RfbSessions(computer.env["DISPLAY"], computer.env)
@@ -2054,6 +2064,22 @@ def main():
     finally:
         screen.close()
         live.close()
+
+
+def refuse_first_request(reason):
+    """The host already waits for this desktop's first answer: say why there is no desktop, since
+    an exit alone would read as a lost connection."""
+    line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
+    if not line.endswith(b"\n"):
+        return
+    reply = {
+        "id": json.loads(line)["id"],
+        "error": str(reason),
+        "fixed": not isinstance(reason, Quoting),
+        "fatal": True,
+    }
+    sys.stdout.write(json.dumps(reply) + "\n")
+    sys.stdout.flush()
 
 
 def serve(computer):

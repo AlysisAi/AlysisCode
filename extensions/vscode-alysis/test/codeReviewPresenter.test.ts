@@ -114,7 +114,7 @@ test("code review findings are count/text bounded and a later run atomically rep
       finding(index < 70 ? "src/a.ts" : "src/b.ts", "medium", 1, 1, "x".repeat(10_000))
     );
     const bridge = bridgeWithResults([
-      completedResult(first),
+      { ...completedResult(first), reviewer: { name: "strong", reason: "y".repeat(10_000) } },
       completedResult([finding("src/b.ts", "critical", 1, 1, "replacement")])
     ]);
     const presenter = presenterFor(bridge, source, collection, output);
@@ -123,10 +123,13 @@ test("code review findings are count/text bounded and a later run atomically rep
     assert.equal(bounded.findings?.length, 80, "global 100 and per-file 50 limits compose deterministically");
     assert.equal(bounded.summary?.truncated, true);
     assert.ok((bounded.findings?.[0].explanation.length ?? 0) <= 2_000);
+    assert.equal(bounded.reviewer?.name, "strong");
+    assert.match(bounded.reviewer?.reason ?? "", /^y{100,499}…$/);
     assert.ok([...collection.values.values()].flat()[0].message.length <= 4_000);
 
     const replaced = await presenter.run(startParams());
     assert.equal(replaced.findings?.length, 1);
+    assert.equal("reviewer" in replaced, false);
     assert.deepEqual([...collection.values.keys()], [normalized(path.join(root, "src/b.ts"))]);
     assert.equal([...collection.values.values()][0].length, 1);
     assert.ok(collection.clearCount >= 2, "every run clears stale findings before polling");
@@ -194,6 +197,30 @@ test("code review polling has bounded transient retries, timeout failure, and re
     );
     assert.deepEqual(mismatchedBridge.cancelCalls, ["review-owner"]);
     mismatchedPresenter.dispose();
+  });
+});
+
+test("a review is waited for as long as the Engine says that it is running", async () => {
+  await withWorkspace(async ({ root, source, collection, output }) => {
+    await workspaceFile(root, "src/app.ts", "content");
+    const bridge = bridgeWithResults([
+      ...Array.from({ length: 700 }, pendingResult),
+      completedResult([finding("src/app.ts")])
+    ]);
+    const presenter = presenterFor(bridge, source, collection, output, { maxPollAttempts: undefined });
+
+    const result = await presenter.run(startParams());
+
+    assert.equal(result.findings?.length, 1);
+    assert.equal(bridge.resultCalls, 701);
+    assert.deepEqual(bridge.cancelCalls, []);
+
+    const unknownBridge = bridgeWithResults([{ ...pendingResult(), status: "lost", complete: undefined }]);
+    const unknownPresenter = presenterFor(unknownBridge, source, collection, output, { maxPollAttempts: undefined });
+    await assert.rejects(unknownPresenter.run(startParams()), /failed before producing safe findings/);
+    assert.equal(unknownBridge.resultCalls, 1);
+    unknownPresenter.dispose();
+    presenter.dispose();
   });
 });
 

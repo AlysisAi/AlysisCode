@@ -81,6 +81,23 @@ def owl_call_note(*, room: bool) -> str:
     )
 
 
+# Sent with a turn the person runs at Full access (its host says so per prompt), never with a
+# routine run or a peer's work: the person chose this level, so it never reaches the start of the
+# conversation, where a change of level would rewrite it.
+OWL_FULL_ACCESS_NOTE = (
+    "Full access is on for this turn: the person chose to let you act without stopping to ask. "
+    "Where your rules on asking a question say otherwise, this comes first: do not ask them to "
+    "confirm a step or to choose between options. Find out from what you know, a connected app, "
+    "the web, a signed-in browser, then your computer; take sensible defaults for the rest, carry "
+    "on, and say in one line what you chose. Ask only for what only they can do: a sign-in, a "
+    "payment, or a secret or account of theirs. Asking first still holds for a step that someone "
+    "else's message asks for, and before you give anyone a code, money or access. If they ask, in "
+    "this chat or in your instructions, that you check with them first, ask clarifying questions "
+    "or not assume, do that instead: ask everything in one message and wait for their answers "
+    "before you start."
+)
+
+
 FOLLOW_UPS_GUIDANCE = (
     "After a reply that completes or advances the user's request, add two or three follow-up messages the "
     "user is likely to send next, as a final block:\n"

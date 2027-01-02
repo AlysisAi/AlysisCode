@@ -783,6 +783,7 @@ class DesktopComputers:
                         "This computer cannot read its windows' elements; use the screen image."
                     )
             if computer is not None:
+                _learn(computer, bot_id, name, args, token)
                 _admit(computer, name, args, image_input)
             self.views.claim(self.owner, bot_id, task["id"], "desktop")
             if computer is None:
@@ -804,6 +805,7 @@ class DesktopComputers:
                         raise
                     self.views.release_claim(self.owner, bot_id, task["id"], "desktop")
                     return receipt
+                _learn(computer, bot_id, name, args, token)
                 # A desktop that declares at its start reads elements from its first observation.
                 elements = computer.reads_elements()
                 _admit(computer, name, args, image_input)
@@ -1248,6 +1250,19 @@ def run_command(executor, bot_id: str, payload: dict, token) -> dict:
             cancel=cancel,
         )
     return {key: value for key, value in reply.items() if key not in {"running", "command_id"}}
+
+
+def _learn(computer, bot_id: str, name: str, args, token) -> None:
+    """A Cloud computer starts its desktop with the first request to it, and only then says what
+    that desktop can do. Before a step that needs to know (_admit) it is looked at once, or a
+    computer that can do the step would refuse it as an older one's."""
+    needs = (
+        name in HANDS
+        or (name == "computer_run" and args.timeout > SHORT_COMMAND_SECONDS)
+        or (name == "computer_process" and args.output_from is not None)
+    )
+    if needs and not computer.retired and not getattr(computer.executor, "desktop_declared", True):
+        computer.executor.call(bot_id, "observe", {}, cancel=lambda: token.is_cancelled)
 
 
 def _admit(computer, name: str, args, image_input) -> None:

@@ -1755,6 +1755,11 @@ export class AlysisBridgeClient extends EventEmitter {
     };
   }
 
+  /** Let an engine that waits for its first session load what it needs; check advertised methods first. */
+  public async prepareForSessions(): Promise<void> {
+    await this.request("session.prepare", {});
+  }
+
   /** Optional idle-session retirement; check advertised methods before using it. */
   public async closeSession(sessionId: string): Promise<{ session_id: string; status: "closed"; worker_settled: true }> {
     const result = await this.request("session.close", { session_id: sessionId });
@@ -3549,7 +3554,7 @@ function normalizeCodeReviewScope(value: unknown): CodeReviewScope {
   throw new ProtocolClientError("invalid_response", "Bridge returned an invalid code review scope.");
 }
 
-function codeReviewResultFromRecord(record: Record<string, unknown>): CodeReviewResult {
+function codeReviewResultFromRecord({ reviewer, ...record }: Record<string, unknown>): CodeReviewResult {
   const summary = isRecord(record.summary)
     ? {
         verdict: normalizeCodeReviewVerdict(record.summary.verdict),
@@ -3619,7 +3624,10 @@ function codeReviewResultFromRecord(record: Record<string, unknown>): CodeReview
         }))
       : undefined,
     summary,
-    diff
+    diff,
+    ...(isRecord(reviewer) && typeof reviewer.name === "string"
+      ? { reviewer: { name: reviewer.name, reason: typeof reviewer.reason === "string" ? reviewer.reason : "" } }
+      : {})
   };
 }
 

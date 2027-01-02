@@ -7,6 +7,15 @@ import select
 import subprocess
 import time
 
+from .desktop_linux import DesktopError
+
+
+def _not_started(reason):
+    """A refusal like any other of the desktop's: the computer stays and can start one again."""
+    error = DesktopError(reason)
+    error.fixed_reason = True
+    return error
+
 
 class PrivateLinuxDisplay:
     def __init__(self, cancel=lambda: False):
@@ -17,6 +26,9 @@ class PrivateLinuxDisplay:
             server = subprocess.Popen(
                 [
                     "/usr/bin/Xvfb",
+                    # The display must outlive its first clients: without -noreset it resets whenever its last
+                    # client leaves, and drops one that is just connecting.
+                    "-noreset",
                     "-displayfd",
                     str(write_fd),
                     "-screen",
@@ -37,15 +49,15 @@ class PrivateLinuxDisplay:
             deadline, data = time.monotonic() + 10, b""
             while b"\n" not in data:
                 if cancel() or time.monotonic() >= deadline or server.poll() is not None:
-                    raise RuntimeError("Private display startup did not finish.")
+                    raise _not_started("Private display startup did not finish.")
                 if select.select([read_fd], [], [], 0.05)[0]:
                     part = os.read(read_fd, 32)
                     if not part or len(data) + len(part) > 32:
-                        raise RuntimeError("Private display startup was not confirmed.")
+                        raise _not_started("Private display startup was not confirmed.")
                     data += part
             number = data.strip().decode("ascii")
             if not number.isdigit() or len(number) > 5:
-                raise RuntimeError("Invalid private display identity.")
+                raise _not_started("Invalid private display identity.")
             self.name = ":" + number
         except BaseException:
             self.close()

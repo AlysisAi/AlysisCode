@@ -3,6 +3,7 @@
 import functools
 import json
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 from test_bots_action_review import review_response
@@ -172,6 +173,7 @@ def offerable_tool_lists() -> frozenset[tuple[str, ...]]:
     """The tool lists a turn can be offered, over every combination of its kind and features."""
     import itertools
 
+    from alysis_code.bots import owl_toolset
     from alysis_code.bots.owl_images import IMAGE_TOOLS
     from alysis_code.bots.owl_toolset import Turn, offer, tool_names
     from alysis_code.bots.runtime import TOOL_DEFINITIONS, tool_schema
@@ -210,11 +212,14 @@ def offerable_tool_lists() -> frozenset[tuple[str, ...]]:
             offered.add(names)
     assert any(set(IMAGE_TOOLS) <= set(names) for names in offered)
     schemas = {name: tool_schema(name) for name in TOOL_DEFINITIONS}
-    for names in offered:
-        for schema in offer([schemas[name] for name in names], context_window=1).schemas:
-            parameters = schema["function"]["parameters"]
-            assert parameters.get("type") == "object", schema["function"]["name"]
-            assert not {"anyOf", "oneOf", "allOf"} & set(parameters), schema["function"]["name"]
+    # A window of one token gives the small model's list whatever the tools measure, so the
+    # thousands of lists are not measured too: that took over half a minute and decided nothing.
+    with patch.object(owl_toolset, "estimate_tool_schema_tokens", return_value=0):
+        for names in offered:
+            for schema in offer([schemas[name] for name in names], context_window=1).schemas:
+                parameters = schema["function"]["parameters"]
+                assert parameters.get("type") == "object", schema["function"]["name"]
+                assert not {"anyOf", "oneOf", "allOf"} & set(parameters), schema["function"]["name"]
     return frozenset(offered)
 
 

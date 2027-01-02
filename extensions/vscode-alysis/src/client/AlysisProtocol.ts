@@ -157,6 +157,7 @@ export const OPTIONAL_BRIDGE_METHODS = [
   "session.clear",
   "session.cancel",
   "session.close",
+  "session.prepare",
   "approval.respond",
   "host.action.respond",
   "host.action.dispatched",
@@ -586,6 +587,8 @@ export interface CodeReviewResult {
     metadata: Record<string, string>;
     byte_count: number;
   };
+  /** Who reviewed and why, when the settings name several review models. Older engines omit it. */
+  reviewer?: { name: string; reason: string };
   [key: string]: unknown;
 }
 

@@ -31,6 +31,18 @@ value a host may otherwise set at launch as `ALYSIS_DESKTOP_TASK_OUTPUT_DIRECTOR
 value wins). Given per session, one engine started ahead of time can serve any chat. It is checked
 against the task when used, exactly as the environment value is; a location, never a grant.
 
+`session.prepare` (no parameters) is for a host that starts an engine before it is needed: the
+engine loads what its first session needs, so that session opens in a fraction of the time, and on
+Windows it then checks the tools of the command sandbox in the background. It is answered once the
+modules are loaded; requests sent meanwhile are answered after it. It changes nothing and is never
+required.
+
+`session.create` also takes `reasoning_effort` when the engine advertises the
+`session_reasoning_effort` feature: the effort chosen for that session, the value a host may
+otherwise set at launch as `ALYSIS_RUN_REASONING_EFFORT` (the session's value wins). `"auto"` is the
+model's own effort, `null` the saved one. As with the launch value, a session whose model doesn't
+offer the effort is refused, and helpers on another model use that model's own effort.
+
 `session.create` also takes `product` (`"work"` or `"code"`) when the engine advertises the
 `session_product` feature: the product the host opened the session in, which the session names as
 itself ("You are Alysis Work" / "You are Alysis Code"). Without it the session is Alysis Code, as
@@ -641,6 +653,11 @@ is not a guarantee for every provider or response.
 `compactions_applied` counts how many times the session's conversation has been compacted since
 the session started, so a client can tell a summary from a drop in the numbers.
 
+The optional `totals_only: true` leaves `context_categories`, `provider_usage` and `token_breakdown`
+out of the answer. Every other field is the same as without it. Those three take passes over the
+whole conversation, so a client that reads the totals often, such as after each model call, asks
+for the totals alone.
+
 ```json
 {"protocol_version":"1","id":"context-1","method":"session.context","params":{"session_id":"20260519T100000Z_abcd1234"}}
 ```
@@ -885,7 +902,14 @@ Clears the pending image basket without mutating workspace files.
 ### session.setMode
 
 Changes the live bridge session mode to `readonly`, `review`, or `auto` and returns
-`session.status`.
+`session.status`. A running turn returns `session_busy`.
+
+With `during_turn=true` a mode that allows less than the one the turn runs in is taken over by
+the running turn: calls it hasn't started yet are refused, helpers that may do more are stopped,
+and its next step has the tools of the new mode. The result then names that mode in
+`next_step_mode`. A step that already runs is not interrupted. A session created with `yes: true`
+no longer has it once the turn has taken the mode over. A mode that allows more still returns
+`session_busy`. Clients check `session_method_capabilities["session.setMode"].during_turn` first.
 
 ```json
 {"protocol_version":"1","id":"mode-1","method":"session.setMode","params":{"session_id":"20260519T100000Z_abcd1234","mode":"readonly"}}
@@ -1705,9 +1729,14 @@ an approval verdict. The request requires a trusted workspace because it invokes
 ```
 
 For `branch`, provide `base` and optionally `head` (default `HEAD`); for `commit`, provide
-`revision`; for `range`, provide `base` and `head`. Poll `code.review.result` with the returned
+`revision`; for `range`, provide `base` and `head`. `instructions` (optional) says in the person's own
+words what the review should look at and how thorough it should be. Poll `code.review.result` with the returned
 `job_id`. Completion returns bounded structured findings, a verdict summary, and safe diff metadata;
-raw secret-bearing file contents are never returned.
+raw secret-bearing file contents are never returned. With several models in the `review_models`
+setting, the optional `reviewer` holds the `name` of the model that reviewed, with its thinking level
+if the setting gives one, and as `reason` one sentence why it was picked. When the picked model
+failed, the first one of the setting reviews, `summary.warnings` has `chosen_reviewer_failed`, and
+`reason` is empty. Without the setting, and from older peers, `reviewer` is absent.
 
 ```json
 {"protocol_version":"1","id":"review-result","method":"code.review.result","params":{"job_id":"job_20260519T100001Z_1234abcd"}}

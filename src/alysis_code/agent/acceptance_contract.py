@@ -861,7 +861,13 @@ def record_acceptance_tool_effect(
     evidence_allowed: bool | None = None,
     generation: int | None = None,
     task_id: str | None = None,
+    changed_checked_files: bool = True,
 ) -> None:
+    """Record what one tool call showed.
+
+    ``changed_checked_files`` says whether ``touched_paths`` hold files that need
+    checking themselves, as code and declared results do.
+    """
     if contract is None:
         return
     normalized_tool = str(tool_name or "").strip().lower()
@@ -894,6 +900,7 @@ def record_acceptance_tool_effect(
                 evidence_allowed=item.get("verification_evidence_allowed", evidence_allowed),
                 generation=generation,
                 task_id=task_id,
+                changed_checked_files=changed_checked_files,
             )
         return
     observed_generation = contract.generation if generation is None else generation
@@ -917,10 +924,11 @@ def record_acceptance_tool_effect(
     discovered, executed = _observed_test_counts(command=command, result=result, output=output)
     allowed = evidence_allowed
     # Two different questions meet here. "Did the command really run, here and
-    # now, without side effects?" is about execution. "Can this command prove
-    # anything beyond its own exit status?" is about evidentiary capability.
-    # Verification evidence needs both. A command the user named is its own
-    # acceptance check, so that criterion needs only the first.
+    # now?" is about execution. "Can this command prove anything beyond its own
+    # exit status?" is about evidentiary capability. Verification evidence needs
+    # both. A command the user named is its own acceptance check, so that
+    # criterion needs only the first. A log or a report such a command writes is
+    # its work. When it changed the very files it checks, its result is stale.
     capability_verdicts = _evidentiary_capability_verdicts(command) if command else frozenset()
     execution_observed = bool(command)
     if command:
@@ -930,10 +938,12 @@ def record_acceptance_tool_effect(
             or exit_code is None
             or executed == 0
             or discovered == 0
-            or touched_paths
         ):
             allowed = False
             execution_observed = False
+        elif touched_paths:
+            allowed = False
+            execution_observed = not changed_checked_files
         if result.get("real_execution") is False:
             allowed = False
             if str(result.get("non_execution_reason") or "") not in capability_verdicts:
@@ -952,10 +962,15 @@ def record_acceptance_tool_effect(
         and execution_observed
         and (
             evidence_allowed is not False
-            or str(result.get("verification_evidence_reason") or "") in capability_verdicts
+            or str(result.get("verification_evidence_reason") or "")
+            in (
+                {*capability_verdicts, "mutated_material_paths"}
+                if touched_paths
+                else capability_verdicts
+            )
         )
     ):
-        # Every refusal was about capability, none about the run itself. The
+        # Every refusal was about what the run can prove, none about the run itself. The
         # evidence record below still carries ``allowed`` (not verification).
         explicit_command_allowed = True
     host_covered_commands: tuple[str, ...] = ()
@@ -2034,7 +2049,7 @@ def _evidentiary_capability_verdicts(command: str) -> frozenset[str]:
     These are the verdicts the command analysis gives for this exact command
     when it is not an assertive check (unknown, non-assertive, or a shape that
     cannot assert by itself). An assertive command has none, so every refusal
-    of it is about the run. Reasons such as a mutation, another working
+    of it is about the run. Reasons such as changed files, another working
     directory, zero tests, an execution-layer failure, a missing pipeline
     status or an unmatched command are never capability verdicts.
     """

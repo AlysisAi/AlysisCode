@@ -6,7 +6,7 @@ import asyncio
 import re
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .cancellation import CooperativeCancellationError, InteractiveCancellationToken
 from .code_review import (
@@ -20,7 +20,12 @@ from .diff_paths import parse_diff_git_line
 
 
 def make_request(
-    scope: str, *, base: str = "", head: str = "HEAD", revision: str = "HEAD"
+    scope: str,
+    *,
+    base: str = "",
+    head: str = "HEAD",
+    revision: str = "HEAD",
+    instructions: str = "",
 ) -> ReviewRequest:
     mode = ReviewScope(scope)
     request = (
@@ -32,6 +37,7 @@ def make_request(
         if mode == ReviewScope.BRANCH
         else ReviewRequest.revision_range(base=base.strip(), head=head.strip())
     )
+    request = replace(request, instructions=instructions.strip())
     request.validate()
     return request
 
@@ -204,8 +210,10 @@ class ReviewController:
         else:
             if generation == self._generation:
                 self.result = result
+                minor = sum(finding.severity == "low" for finding in result.findings)
                 self.status = (
-                    f"Review complete: {len(result.findings)} findings. {result.summary.overview}"
+                    f"Review complete: {len(result.findings)} findings"
+                    f"{f' ({minor} minor)' if minor else ''}. {result.summary.overview}"
                 )
         finally:
             if generation == self._generation:

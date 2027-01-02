@@ -11,7 +11,7 @@ from typing import Any
 from ..file_classification import CODE_SCAN_SKIP_DIR_NAMES, symbol_search_backend_for_path
 from ..linked_folders import has_second_name, walk_without_links
 from ..project_folders import containing_root, relative_path
-from ..sensitive_paths import in_key_folder
+from ..sensitive_paths import in_key_folder, secret_files_note, sensitive_path_category
 from .errors import SymbolSearchError
 from .path_globs import clean_globs, matches_globs
 
@@ -1230,6 +1230,39 @@ def symbol_search(
     without_links: bool = False,
     without_keys: bool = False,
 ) -> dict[str, Any]:
+    result, _secret_files = search_symbols(
+        root=root,
+        query=query,
+        kind=kind,
+        root_path=root_path,
+        globs=globs,
+        max_results=max_results,
+        exact=exact,
+        include_details=include_details,
+        include_snippet=include_snippet,
+        include_references=include_references,
+        without_links=without_links,
+        without_keys=without_keys,
+    )
+    return result
+
+
+def search_symbols(
+    *,
+    root: Path,
+    query: str,
+    kind: str | None = None,
+    root_path: str = ".",
+    globs: list[str] | None = None,
+    max_results: int = _DEFAULT_MAX_RESULTS,
+    exact: bool = False,
+    include_details: bool = False,
+    include_snippet: bool = False,
+    include_references: bool = False,
+    without_links: bool = False,
+    without_keys: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """The result of ``symbol_search``, and all files left out as they may hold secrets."""
     cleaned_query = str(query or "").strip()
     if not cleaned_query:
         raise SymbolSearchError("query must be a non-empty string")
@@ -1251,6 +1284,16 @@ def symbol_search(
         globs=cleaned_globs or None,
     )
 
+    named = [(path, _rel_path(root, path)) for path in candidate_files]
+    if without_keys:  # the caller names the folders with keys
+        named = [(path, rel) for path, rel in named if not in_key_folder(rel)]
+    secret_files = [
+        rel
+        for _, rel in named
+        if sensitive_path_category(rel) and symbol_search_backend_for_path(rel) is not None
+    ]
+    candidate_files = [(path, rel) for path, rel in named if not sensitive_path_category(rel)]
+
     matches: list[dict[str, Any]] = []
     matched_entries: list[_SymbolEntry] = []
     source_lines_by_path: dict[str, list[str]] = {}
@@ -1267,10 +1310,7 @@ def symbol_search(
     skipped_large: list[str] = []
     skipped_unparsable: list[str] = []
 
-    for path in candidate_files:
-        rel_path = _rel_path(root, path)
-        if without_keys and in_key_folder(rel_path):
-            continue
+    for path, rel_path in candidate_files:
         examined_files += 1
         backend = symbol_search_backend_for_path(rel_path)
         if backend is None:
@@ -1430,6 +1470,7 @@ def symbol_search(
         "matches": matches[:safe_max_results],
         "truncated": truncated,
         "notes": notes,
+        **secret_files_note(secret_files, instead="Open one with fs_read if the task needs it."),
         "backend": backend_name,
         "parsed_files": parsed_files,
         "coverage": {
@@ -1441,4 +1482,4 @@ def symbol_search(
             "unparsable_files": unparsable_files,
             "unexamined_files": len(candidate_files) - examined_files,
         },
-    }
+    }, secret_files

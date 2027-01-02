@@ -12,6 +12,7 @@ from alysis_code.agent_loop import AgentSession, create_session
 from alysis_code.compaction.conversation_compactor import CompactionProfileName
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMError, LLMResponse, ToolCall
+from alysis_code.message_redaction import HIDDEN_IN_COPY
 from alysis_code.request_estimation import estimate_request_tokens
 from alysis_code.session_store import read_session_events
 
@@ -255,6 +256,34 @@ def test_a_model_that_cannot_write_the_summary_does_not_end_the_chat(
         assert reply.startswith("{") or reply in sent
         archived = next((tmp_path / "sessions").rglob("chunk_0001.jsonl"))
         assert "Απάντηση 0" in archived.read_text(encoding="utf-8")
+    finally:
+        session.close()
+
+
+@pytest.mark.parametrize("key", ["ghp_" + "R4nd0mLettersForThisTest0nly1234567", ""])
+@pytest.mark.parametrize("where", ["earlier messages", "the request"])
+def test_a_model_sent_to_the_moved_out_messages_learns_that_keys_are_hidden_there(
+    tmp_path: Path, where: str, key: str
+) -> None:
+    session = _session(tmp_path, window=None)
+    try:
+        window = _fixed_tokens(session) + 14_000
+        main = _Model("Εντάξει.", window)
+        _connect(session, main, _Model("", window))
+        words = "κήπος και λουλούδια " * 300
+        request = "Τι έχουμε πει;"
+        if where == "earlier messages":
+            _chat(session, 12, f"{key} {words}")
+        else:
+            request = f"Διάβασε το: {words * 8}{key} {words * 8}. Τι λέει;"
+        assert session.run_turn(request) == 0
+        sent = json.dumps(main.requests[-1], ensure_ascii=False)
+        assert "history/chunk_0001.jsonl" in sent
+        assert (HIDDEN_IN_COPY in sent) is bool(key)
+        archived = next((tmp_path / "sessions").rglob("chunk_0001.jsonl"))
+        stored = archived.read_text(encoding="utf-8")
+        assert "λουλούδια" in stored and ("<redacted>" in stored) is bool(key)
+        assert not key or key not in stored
     finally:
         session.close()
 

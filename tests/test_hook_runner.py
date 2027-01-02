@@ -147,6 +147,13 @@ def test_a_hook_that_asks_gets_the_persons_answer() -> None:
     assert "nobody answered" in str(_refusal(late))
 
 
+@pytest.mark.parametrize("why", ["cancelled_by_user", "session_closed"])
+def test_a_hooks_card_closed_by_a_stop_is_not_the_persons_no(why: str) -> None:
+    closed = str(_refusal(_Person(ApprovalDecision(allow=False, status=f"cancelled:{why}"))))
+    assert "said no" not in closed and "the turn was stopped" in closed
+    assert "deploys go live" in closed
+
+
 def test_a_hook_that_asks_stops_the_step_where_nobody_can_be_asked() -> None:
     person = _Person(ApprovalDecision(allow=True))
     person.host_managed_approvals = False

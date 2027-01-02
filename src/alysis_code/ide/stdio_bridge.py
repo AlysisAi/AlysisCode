@@ -29,6 +29,7 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 from .. import __version__, feedback_delivery, hub_apps
 from ..agent.action_approval import decide_action_approval
+from ..agent.ended_programs import tell_ended_programs
 from ..agent.plan_wiring import (
     HOST_RENDERS_PLAN,
     PLAN_HOST_OPT_IN,
@@ -43,6 +44,7 @@ from ..agent.prompt_context import (
     set_session_active_workdir,
 )
 from ..agent.steering import MAX_PENDING_STEER_MESSAGES, steer_inbox_for
+from ..agent.stricter_permissions import choose_stricter_permissions, stop_looser_helpers
 from ..agent.task_relation import new_task_instruction
 from ..approval_scope import (
     SCOPE_EXACT_COMMAND_HASH,
@@ -54,12 +56,14 @@ from ..approval_scope import (
     exact_file_set_scope,
     exact_verify_command_set_scope,
 )
+from ..bots.owl_setup import parse_owl_setup
 from ..branding import env_get
 from ..budget_policy import BUDGET_STOP_EXIT_CODE
 from ..cancellation import CooperativeCancellationError, EventCancellationToken
 from ..code_review import (
     ChatReviewerClient,
     CodeReviewEngine,
+    CodeReviewResult,
     InvalidReviewRequest,
     ReviewRequest,
 )
@@ -126,6 +130,7 @@ from ..mcp.google_host import (
     normalize_google_catalogs,
 )
 from ..mcp.manager import McpManager
+from ..message_redaction import redact_message
 from ..owls_failures import exception_facts
 from ..patient_wait import PatientLimit, ProgressWatch, WorkDone, reporting_progress_to
 from ..permission_policy import (
@@ -259,10 +264,8 @@ from .protocol import (
     dumps_message,
     error_message,
     parse_request_line,
-    redact_private_keys,
     redact_secrets,
     response_message,
-    secret_text_redactor,
     unexpected_error,
 )
 from .protocol import (
@@ -342,7 +345,9 @@ CHAT_SEND_ALLOWED_FIELDS = frozenset(
         "person_request",
         "own_computer",
         "host_servers",
+        "owl_setup_request",
         "owl_call",
+        "owl_full_access",
         "skill",
         "explicit_plugin_skill",
         "idempotency_key",
@@ -536,6 +541,9 @@ class BridgeSession:
     turn_files: TurnFiles | None = field(default=None, repr=False)
     structured_state: DurableStructuredState | None = None
     managed_browser: ManagedBrowserService | None = None
+    # Conversations resumed into this one, by session id: their logs hold the person's earlier
+    # words too, so words the person's host hides later leave them as well.
+    resumed_logs: dict[str, Path] = field(default_factory=dict, repr=False)
     managed_browser_enabled: bool = True
     requested_workspace: Path | None = None
     active_job: BridgeJob | None = None
@@ -882,6 +890,8 @@ class StdioBridge(JsonLineBridge):
         self._create_session = create_session_fn
         self._code_review_runner = code_review_runner
         self._sessions: dict[str, BridgeSession] = {}
+        # The logs of the helpers each chat started, by the chat's and the helper's session ids.
+        self._helper_logs: dict[str, dict[str, Path]] = {}
         self._jobs: dict[str, BridgeJob] = {}
         self._event_buffers: dict[str, deque[dict[str, Any]]] = {}
         self._event_dropped_counts: dict[str, int] = {}
@@ -1116,6 +1126,11 @@ class StdioBridge(JsonLineBridge):
             return self._runtime_health_payload(), None
         if method == "getCapabilities":
             return self._runtime_capabilities_payload(), None
+        if method == "session.prepare":
+            from .session_preparation import prepare_for_sessions
+
+            prepare_for_sessions()
+            return {"prepared": True}, None
         if method == "bridge.shutdown":
             return {"status": "shutting_down"}, self.close
         if method == "session.artifactChecks":
@@ -1520,6 +1535,7 @@ class StdioBridge(JsonLineBridge):
             plugin_projection.fail()
         mode = _mode_param(params, request_id=request.id)
         task_output_directory = _task_output_directory_param(params, request_id=request.id)
+        reasoning_effort = _reasoning_effort_param(params, request_id=request.id)
         product = _product_param(params, request_id=request.id)
         managed_browser_enabled = _optional_bool(
             params, "managed_browser_enabled", default=True, request_id=request.id
@@ -1554,6 +1570,7 @@ class StdioBridge(JsonLineBridge):
         _apply_session_profile(cfg, params, request_id=request.id)
         _apply_config_overrides(cfg, params, request_id=request.id)
         _apply_session_sandbox_profile(cfg, params, request_id=request.id)
+        cfg._run_reasoning_effort = reasoning_effort
         if not cfg.model:
             raise ProtocolError("config_error", "Model is not set.", request_id=request.id)
         yes = _optional_bool(params, "yes", default=False, request_id=request.id)
@@ -1972,6 +1989,11 @@ class StdioBridge(JsonLineBridge):
             host_capability_fingerprint=capability_fingerprint,
         )
         session_ref["session"] = bridge_session
+        # Words the person's host hides for good leave this bridge's copies too (hidden_words.py).
+        keepers = list(getattr(agent_session, "hidden_word_keepers", None) or ())
+        keepers.append(self._hidden_word_keeper(bridge_session))
+        with suppress(AttributeError):
+            agent_session.hidden_word_keepers = keepers
         with self._state_lock:
             self._sessions[session_id] = bridge_session
         self._bind_chat_mailbox(bridge_session)
@@ -2390,6 +2412,21 @@ class StdioBridge(JsonLineBridge):
                 own_computer = every_turn.merged(own_computer)
         except PersonRequestError as exc:
             raise ProtocolError("invalid_field", str(exc), request_id=request.id) from exc
+        owl_setup = params.get("owl_setup_request")
+        if owl_setup is not None:
+            steps = parse_owl_setup(
+                {key: value for key, value in owl_setup.items() if key != "chief"}
+                if isinstance(owl_setup, dict)
+                else None
+            )
+            if steps is None or not isinstance(owl_setup.get("chief", False), bool):
+                raise ProtocolError(
+                    "invalid_field",
+                    'owl_setup_request must be {"folder": string, "apps": string, "chief": bool}'
+                    ', with "answering": bool on the reply after a setup request.',
+                    request_id=request.id,
+                )
+            owl_setup = {**steps, "chief": owl_setup.get("chief") is True}
         owl_call = params.get("owl_call")
         if owl_call is not None and not (
             isinstance(owl_call, dict)
@@ -2398,6 +2435,11 @@ class StdioBridge(JsonLineBridge):
         ):
             raise ProtocolError(
                 "invalid_field", 'owl_call must be {"room": true | false}.', request_id=request.id
+            )
+        owl_full_access = params.get("owl_full_access", False)
+        if not isinstance(owl_full_access, bool):
+            raise ProtocolError(
+                "invalid_field", "owl_full_access must be true or false.", request_id=request.id
             )
         raw_idempotency_key = params.get("idempotency_key")
         if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
@@ -2428,8 +2470,12 @@ class StdioBridge(JsonLineBridge):
             queue_payload["host_context_after"] = True
         if own_computer is not None:
             queue_payload["own_computer_grant"] = own_computer.to_payload()
+        if owl_setup is not None:
+            queue_payload["owl_setup_request"] = owl_setup
         if owl_call is not None:
             queue_payload["owl_call"] = {"room": owl_call.get("room") is True}
+        if owl_full_access:
+            queue_payload["owl_full_access"] = True
         if selected is not None:
             queue_payload["explicit_plugin_skill"] = selected
         if task_relation is not None:
@@ -3669,10 +3715,16 @@ class StdioBridge(JsonLineBridge):
                     **({"host_context_after": True} if host_context_after else {}),
                     **({"own_computer_grant": queued_grant} if queued_grant else {}),
                     **(
+                        {"owl_setup_request": payload["owl_setup_request"]}
+                        if isinstance(payload.get("owl_setup_request"), dict)
+                        else {}
+                    ),
+                    **(
                         {"owl_call": payload["owl_call"]}
                         if isinstance(payload.get("owl_call"), dict)
                         else {}
                     ),
+                    **({"owl_full_access": True} if payload.get("owl_full_access") is True else {}),
                     **(
                         {"explicit_plugin_skill": payload["explicit_plugin_skill"]}
                         if "explicit_plugin_skill" in payload
@@ -3717,7 +3769,9 @@ class StdioBridge(JsonLineBridge):
         kept_host_moments: list[str] | None = None,
         host_context_after: bool = False,
         own_computer_grant: OwnComputerGrant | None = None,
+        owl_setup_request: dict[str, Any] | None = None,
         owl_call: dict[str, Any] | None = None,
+        owl_full_access: bool = False,
     ) -> None:
         session.surface.with_job(job.job_id)
         if peer_message_id is None:
@@ -3727,8 +3781,14 @@ class StdioBridge(JsonLineBridge):
         session.agent_session.own_computer_grant = (
             own_computer_grant if peer_message_id is None else None
         )
+        # And for the person's request that the owl set itself up: a peer's turn never is one.
+        session.agent_session.owl_setup_request = (
+            owl_setup_request if peer_message_id is None else None
+        )
         # The same for the live call the turn is on: a peer's turn is never read aloud.
         session.agent_session.owl_call = owl_call if peer_message_id is None else None
+        # And for the person's Full access: a peer's turn never runs on it.
+        session.agent_session.owl_full_access = owl_full_access and peer_message_id is None
         heartbeat_stop = threading.Event()
         heartbeat_lost = threading.Event()
         heartbeat: threading.Thread | None = None
@@ -4132,7 +4192,9 @@ class StdioBridge(JsonLineBridge):
         finally:
             heartbeat_stop.set()
             session.agent_session.own_computer_grant = None
+            session.agent_session.owl_setup_request = None
             session.agent_session.owl_call = None
+            session.agent_session.owl_full_access = False
             with self._state_lock:
                 if explicit_plugin_skill is not None and job.prompt_id is not None:
                     self._p2_retire(prompt_id=job.prompt_id)
@@ -4443,6 +4505,9 @@ class StdioBridge(JsonLineBridge):
             _required_str(request.params, "session_id", request_id=request.id),
             request_id=request.id,
         )
+        totals_only = _optional_bool(
+            request.params, "totals_only", default=False, request_id=request.id
+        )
         cfg = getattr(session.agent_session, "cfg", None)
         model_name = str(getattr(cfg, "model", "") or "")
         messages = _session_messages(session.agent_session)
@@ -4455,20 +4520,32 @@ class StdioBridge(JsonLineBridge):
         client = getattr(session.agent_session, "client", None)
         if client is not None:
             tool_list = effective_tools_for_client(client, tool_list)
-        breakdown = estimate_request_token_breakdown(
-            messages=messages,
-            tool_list=tool_list,
-            pinned_prefix_len=pinned_prefix_len,
-        ).to_payload()
-        categories = context_categories(
-            messages,
-            tool_list,
-            pinned_prefix_len=pinned_prefix_len,
-            registered_tools=getattr(session.agent_session, "tools", {}) or {},
+        # The local estimate and the categories each go over the whole conversation. A
+        # caller that asks for the totals alone gets the same totals without the detail,
+        # and the estimate is then made only when no measured context supplies the total.
+        breakdown = (
+            None
+            if totals_only and context_left is not None
+            else estimate_request_token_breakdown(
+                messages=messages,
+                tool_list=tool_list,
+                pinned_prefix_len=pinned_prefix_len,
+            ).to_payload()
         )
-        from ..provider_usage import session_provider_usage
+        detail: dict[str, Any] = {}
+        if not totals_only:
+            from ..provider_usage import session_provider_usage
 
-        provider_usage = session_provider_usage(session.agent_session)
+            detail = {
+                "context_categories": context_categories(
+                    messages,
+                    tool_list,
+                    pinned_prefix_len=pinned_prefix_len,
+                    registered_tools=getattr(session.agent_session, "tools", {}) or {},
+                ),
+                "provider_usage": session_provider_usage(session.agent_session),
+                "token_breakdown": breakdown,
+            }
         if context_left is not None:
             model_name = str(getattr(context_left, "model_name", "") or model_name)
             max_input_tokens = _non_negative_int_or_none(
@@ -4507,12 +4584,10 @@ class StdioBridge(JsonLineBridge):
                 and confidence not in {"authoritative", "reported"},
                 "count_source": count_source,
                 "count_confidence": confidence,
-                "context_categories": categories,
-                "provider_usage": provider_usage,
+                **detail,
                 "token_usage_available": token_usage_available,
                 "message_count": message_count,
                 "pinned_prefix_len": pinned_prefix_len,
-                "token_breakdown": breakdown,
                 "effective_input_budget": effective_input_budget,
                 **{
                     name: value
@@ -4559,14 +4634,12 @@ class StdioBridge(JsonLineBridge):
             "source": "tokenizer_estimate",
             "count_source": "local_estimate",
             "count_confidence": "estimated",
-            "context_categories": categories,
-            "provider_usage": provider_usage,
+            **detail,
             "provider_metadata_source": None,
             "approximate": True,
             "token_usage_available": True,
             "message_count": message_count,
             "pinned_prefix_len": pinned_prefix_len,
-            "token_breakdown": breakdown,
             "effective_input_budget": None,
             "effective_remaining_tokens": None,
             "effective_percent_left": None,
@@ -4846,6 +4919,63 @@ class StdioBridge(JsonLineBridge):
                     if original_error is None:
                         raise
 
+    def keep_helper(self, session_id: str, helper_id: str) -> None:
+        """A helper works in a session of its own on what the chat told it: words hidden in the
+        chat leave that session too, also once it is closed."""
+        with self._state_lock:
+            helper = self._sessions.get(helper_id)
+            store = getattr(getattr(helper, "agent_session", None), "store", None)
+            path = getattr(store, "path", None)
+            if path is not None:
+                self._helper_logs.setdefault(session_id, {})[helper_id] = Path(path)
+
+    def without_hidden_words(self, session_id: str, text: str) -> str:
+        """What a chat tells a helper, without the words hidden in it before the helper began."""
+        from ..hidden_words import mask_text
+
+        with self._state_lock:
+            chat = self._sessions.get(session_id)
+        store = getattr(getattr(chat, "agent_session", None), "store", None)
+        return mask_text(text, getattr(store, "hidden_forms", ()))
+
+    def _hidden_word_keeper(self, session: BridgeSession) -> Callable[[tuple[str, ...]], bool]:
+        """What this bridge keeps of a session's words, cleared when the person's host hides some
+        of them for good: its queued prompts, the logs of conversations resumed into it, and the
+        same of the helpers it told them."""
+
+        def keep(forms: tuple[str, ...]) -> bool:
+            from ..hidden_words import hide_in_files, hide_when_turn_ends
+            from ..session_store import hide_words_in_log, sanitize_session_id
+
+            with self._state_lock:
+                helpers = dict(self._helper_logs.get(session.session_id, {}))
+                logs = {**session.resumed_logs, **helpers}
+                live = {
+                    target: self._sessions[target]
+                    for target in logs
+                    if target in self._sessions and not self._sessions[target].closed
+                }
+            cleared = self._prompt_queue.hide_words(
+                session_ids=[session.session_id, *logs], forms=forms
+            )
+            for target, log in logs.items():
+                agent_session = getattr(live.get(target), "agent_session", None)
+                if agent_session is not None and target in helpers:
+                    hide_when_turn_ends(agent_session, forms)
+                store = getattr(agent_session, "store", None)
+                if store is not None and hasattr(store, "hide_words"):
+                    # A live session writes its own log; it masks it under its own lock.
+                    cleared = store.hide_words(forms) is True and cleared
+                else:
+                    cleared = hide_words_in_log(log, forms) and cleared
+                cleared = (
+                    hide_in_files(log.parent / sanitize_session_id(target), forms, skip=[log])
+                    and cleared
+                )
+            return cleared
+
+        return keep
+
     def _session_resume(self, request: ProtocolRequest) -> dict[str, Any]:
         session = self._require_session(
             _required_str(request.params, "session_id", request_id=request.id),
@@ -4910,6 +5040,8 @@ class StdioBridge(JsonLineBridge):
             # Adoption/warning and all later history/store/evidence/queue changes
             # are effectful. An error from here is not a no-effect refusal.
             session.mutation_effects_started = True
+            if normalized_target != session.session_id:
+                session.resumed_logs[normalized_target] = target_path
         try:
             checkpoint_lineage = None
             if shutil.which("git") is None and not checkpoint_storage_exists(session.root):
@@ -4939,7 +5071,7 @@ class StdioBridge(JsonLineBridge):
             if not full_history and total_history_messages > max_messages
             else messages
         )
-        replay_messages = _redact_resume_message(replay_messages)
+        replay_messages = redact_message(replay_messages)
         # The bound is what the host shows. The model keeps the conversation's memory (pins,
         # summary, receipts) in front of the newest whole turns, within the same bound; those
         # turns are among the messages shown, already redacted.
@@ -4950,7 +5082,7 @@ class StdioBridge(JsonLineBridge):
             )
             shown_from = total_history_messages - len(replay_messages)
             model_messages = [
-                *_redact_resume_message(messages[:head]),
+                *redact_message(messages[:head]),
                 *replay_messages[start - shown_from :],
             ]
         target_messages = getattr(session.agent_session, "messages", None)
@@ -4977,14 +5109,20 @@ class StdioBridge(JsonLineBridge):
         adopt_memory = getattr(compactor, "adopt_context_messages", None)
         if callable(adopt_memory):
             adopt_memory(model_messages[: memory_head[0]])
-        plan_resume(
-            session.agent_session,
-            read_session_events(target_path),
-            other_log=normalized_target != session.session_id,
-        )
         from ..provider_usage import restore_provider_usage
 
+        # Before the plan and what ended join the end of the chat: the provider hasn't counted them.
         restore_provider_usage(session.agent_session, target_path)
+        if bounded:
+            # It counted messages this chat no longer has.
+            session.agent_session.request_context_measurement = None
+        saved_events = list(read_session_events(target_path))
+        plan_resume(
+            session.agent_session,
+            saved_events,
+            other_log=normalized_target != session.session_id,
+        )
+        tell_ended_programs(session.agent_session, saved_events)
         after_count = len(target_messages)
         store = getattr(session.agent_session, "store", None)
         if (
@@ -5134,17 +5272,39 @@ class StdioBridge(JsonLineBridge):
         mode = _mode_param(request.params, request_id=request.id)
         # The stdio protocol has no next-message staging handshake. Keep its
         # contract explicit: an idle session may switch immediately; an active
-        # turn is rejected instead of rebuilding the tools underneath it.
+        # turn is rejected instead of rebuilding the tools underneath it. The
+        # exception is a host that asks for a stricter mode during the turn: the
+        # turn takes it over itself, before its next step.
+        during_turn = _optional_bool(
+            request.params, "during_turn", default=False, request_id=request.id
+        )
+
+        def _apply(agent_session: Any, stricter: str) -> None:
+            _apply_agent_session_mode(agent_session, stricter)
+            session.mode = str(getattr(agent_session, "mode", stricter) or stricter)
+
         with self._state_lock:
             _reconcile_session_job_state(session)
-            if _session_busy(session):
+            job = session.active_job
+            taken_over = (
+                during_turn
+                and job is not None
+                and job.kind == "session_turn"
+                and _job_is_active(job)
+                and choose_stricter_permissions(session.agent_session, mode, _apply)
+            )
+            if not taken_over and _session_busy(session):
                 raise ProtocolError(
                     "session_busy",
                     "Cancel or wait for the active turn before changing Permissions.",
                     request_id=request.id,
                 )
-            _apply_agent_session_mode(session.agent_session, mode)
-            session.mode = str(getattr(session.agent_session, "mode", mode) or mode)
+            if not taken_over:
+                _apply(session.agent_session, mode)
+                session.agent_session.stricter_permissions = None
+        if taken_over:
+            stop_looser_helpers(session.agent_session, mode)
+            return {**_session_status_payload(session), "next_step_mode": mode}
         session.surface.emit_status_update(
             mode=session.mode,
             model=str(getattr(getattr(session.agent_session, "cfg", None), "model", "") or ""),
@@ -6918,17 +7078,9 @@ class StdioBridge(JsonLineBridge):
                     review_request,
                 )
             else:
-                client = getattr(session.agent_session, "client", None)
-                if client is None:
-                    raise RuntimeError("Active session has no provider client for code review.")
-                review_payload = (
-                    CodeReviewEngine(
-                        session.root,
-                        ChatReviewerClient(client),
-                    )
-                    .review(review_request)
-                    .to_dict()
-                )
+                review_payload = _review_code(
+                    session, review_request, BridgeCancellationToken(job)
+                ).to_dict()
             _check_job_cancelled(job)
             result = {
                 "session_id": session.session_id,
@@ -7680,6 +7832,11 @@ class StdioBridge(JsonLineBridge):
             return StandingApproval("ask_person", "you chose to be asked before this")
         if evaluation.decision is PolicyEffect.ASK and evaluation.matched_rule_id is not None:
             return StandingApproval("ask_person", "a permission rule asks every time")
+        lets_read = getattr(session.agent_session, "owl_routine_reads", None)
+        if callable(lets_read) and (answer := lets_read(approval_request)):
+            if isinstance(answer, str):
+                return StandingApproval("deny", answer, settled=True)
+            return StandingApproval("allow", "a routine reads its own owl's chats", settled=True)
         if evaluation.decision is PolicyEffect.ALLOW and approval_request.outside_folder is None:
             return StandingApproval("allow", "a permission rule allows this")
         scope, scope_key, _warning = _approval_scope_for_request(
@@ -8775,6 +8932,28 @@ def _task_output_directory_param(params: dict[str, Any], *, request_id: RequestI
     return value
 
 
+def _reasoning_effort_param(params: dict[str, Any], *, request_id: RequestId) -> str | None:
+    """session.create's reasoning_effort: the effort chosen for this session.
+
+    The same value a host may set at launch as ALYSIS_RUN_REASONING_EFFORT ("auto": the model's
+    own), given per session so one engine started ahead of time can serve any chat. Null: the
+    saved settings decide, whatever this process was launched with. Whether the session's model
+    offers the effort is checked where the value is used.
+    """
+    if "reasoning_effort" not in params:
+        return None
+    value = params["reasoning_effort"]
+    if value is None:
+        return ""
+    if not isinstance(value, str) or not value.strip() or len(value) > 64:
+        raise ProtocolError(
+            "invalid_params",
+            "reasoning_effort must be the name of an effort.",
+            request_id=request_id,
+        )
+    return value.strip()
+
+
 def _product_param(params: dict[str, Any], *, request_id: RequestId) -> str | None:
     """session.create's product: the product the host opened this session in, which the
     session names as itself ("work" or "code"). Absent: the Engine's default, Alysis Code."""
@@ -8801,6 +8980,34 @@ def _mode_param(params: dict[str, Any], *, request_id: RequestId) -> str:
     return mode
 
 
+def _review_code(
+    session: BridgeSession, request: ReviewRequest, token: BridgeCancellationToken
+) -> CodeReviewResult:
+    """Review with the models of the ``review_models`` setting, else with the chat's own client."""
+    from ..cli_impl.tui.review_client import create_engine_for_review_models, dispose_review_engine
+
+    client = getattr(session.agent_session, "client", None)
+    if client is None:
+        raise RuntimeError("Active session has no provider client for code review.")
+    engine = create_engine_for_review_models(
+        session.root,
+        session.agent_session.cfg,
+        token,
+        api_key=str(getattr(session.agent_session, "api_key", "") or ""),
+    ) or CodeReviewEngine(
+        session.root,
+        ChatReviewerClient(
+            client,
+            cancellation_token=token,
+            stream=getattr(session.agent_session, "stream", True),
+        ),
+    )
+    try:
+        return engine.review(request, cancellation_token=token)
+    finally:
+        dispose_review_engine(engine)
+
+
 def _code_review_request(params: dict[str, Any], *, request_id: RequestId) -> ReviewRequest:
     scope = str(params.get("scope") or "working_tree").strip().lower()
     try:
@@ -8820,6 +9027,8 @@ def _code_review_request(params: dict[str, Any], *, request_id: RequestId) -> Re
             )
         else:
             raise InvalidReviewRequest(f"unsupported review scope: {scope or '(missing)'}")
+        wanted = _optional_str(params, "instructions", request_id=request_id) or ""
+        review = replace(review, instructions=wanted)
         review.validate()
         return review
     except InvalidReviewRequest as exc:
@@ -10507,62 +10716,6 @@ def _message_content_text(message: Any) -> str:
         except (TypeError, ValueError):
             return str(content)
     return str(content)
-
-
-_PICTURE_DATA = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/]+={0,2}")
-
-
-def _redact_resume_message(value: Any, redact: Callable[[str], str] | None = None) -> Any:
-    # One redactor for a whole conversation: each new one reads the environment again.
-    redact = redact or secret_text_redactor()
-    if isinstance(value, list):
-        return [_redact_resume_message(item, redact) for item in value]
-    if not isinstance(value, dict):
-        # A picture's data holds no words. Reading it for secrets takes most of the time a chat
-        # with many pictures needs to open, and one that happens to match would damage it.
-        if not isinstance(value, str) or _PICTURE_DATA.fullmatch(value):
-            return value
-        return redact(value)
-    clean = {str(key): _redact_resume_message(item, redact) for key, item in value.items()}
-    # A tool's result and a tool call's arguments are JSON written as text.
-    content, arguments = value.get("content"), value.get("arguments")
-    if value.get("role") == "tool" and isinstance(content, str):
-        clean["content"] = _redact_resume_json(content, redact)
-    if isinstance(arguments, str) and arguments.strip():
-        shown = _redact_resume_json(arguments, redact)
-        # Providers refuse arguments that aren't JSON. Earlier versions could save such a call.
-        clean["arguments"] = shown if _is_json(shown) else json.dumps({"_raw_arguments": shown})
-    return clean
-
-
-def _redact_resume_json(text: str, redact: Callable[[str], str]) -> str:
-    """Hide secrets inside each value of a JSON text. In the text as a whole a secret ends at the
-    next space, so hiding it there takes the quotes, line breaks and values after it too."""
-    if not _is_json(text):
-        return redact(text)
-    value = json.loads(text)
-    clean = _redact_resume_json_value(value, redact)
-    shown = text if clean == value else json.dumps(clean, ensure_ascii=text.isascii())
-    # A search or a blame gives a file line by line, and a private key runs over many lines.
-    return redact_private_keys(shown)
-
-
-def _redact_resume_json_value(value: Any, redact: Callable[[str], str]) -> Any:
-    if isinstance(value, str):
-        return redact(value)
-    if isinstance(value, list):
-        return [_redact_resume_json_value(item, redact) for item in value]
-    if isinstance(value, dict):
-        return {redact(key): _redact_resume_json_value(item, redact) for key, item in value.items()}
-    return value
-
-
-def _is_json(text: str) -> bool:
-    try:
-        json.loads(text)
-    except (ValueError, RecursionError):
-        return False
-    return True
 
 
 def _session_transition_pending(session: BridgeSession) -> bool:

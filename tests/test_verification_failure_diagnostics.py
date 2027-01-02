@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 import shlex
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,10 @@ from alysis_code.failure_category import FailureCategory
 from alysis_code.llm.types import LLMResponse
 from alysis_code.surface.noop_surface import NoopSurface
 from alysis_code.verification_contract import build_verification_command_spec
+from alysis_code.verification_failure_summary import (
+    _LETTERS,
+    summarize_verification_failure,
+)
 
 pytestmark = pytest.mark.usefixtures("approved_local_checks")
 
@@ -372,3 +378,55 @@ def test_explicit_per_command_category_keeps_existing_blocker_policy(tmp_path: P
     assert not _completion_gate_blocker_allows_final(state=state, blocked_response=False)
     assert "infra_unavailable" in _line_for(state.verification_failure_diagnostic(), _FAILED)
     assert "test_failure" not in state.verification_failure_diagnostic()
+
+
+@pytest.mark.parametrize(
+    "folder",
+    [
+        "größe",
+        "gro\u0308ße",
+        "προϊόντα",
+        "मात्रा",
+        "尺寸",
+        "sizes",
+        # As a Mac stores it: each voiced sound is a letter and a mark.
+        "\u30c6\u3099\u30fc\u30bf",
+        "ទំហំ",
+        "အရွယ်",
+        "גֹּדֶל",
+        "حَجْم",
+    ],
+)
+@pytest.mark.parametrize(
+    "line",
+    [
+        "{0}/größe.py:12: AssertionError",
+        "    at prüfe ({0}/größe.ts:12:5)",
+        "    {0}/größe.go:12: falsch",
+        "thread 'main' panicked at {0}/größe.rs:12:5:",
+        "    at com.größe.Prüfung.prüfe({0}/größe.java:12)",
+    ],
+)
+def test_the_place_of_a_failure_keeps_every_letter(tmp_path: Path, folder: str, line: str) -> None:
+    summary = summarize_verification_failure(
+        root=tmp_path,
+        command="make check",
+        effective_command="make check",
+        output=line.format(folder),
+    )
+
+    assert summary is not None
+    assert {frame["path"].rpartition("/")[0] for frame in summary["stack_frames"]} == {folder}
+    assert {frame["line"] for frame in summary["stack_frames"]} == {12}
+
+
+def test_a_name_may_hold_every_mark_unicode_knows() -> None:
+    letters = re.compile(rf"[{_LETTERS}]")
+    marks = [chr(code) for code in range(0x10000) if unicodedata.category(chr(code))[0] == "M"]
+
+    assert [f"{ord(mark):04x}" for mark in marks if not letters.fullmatch(mark)] == []
+    # What ends a name in running text ends it still.
+    assert [sign for sign in " :;,()[]{}<>\"'،؛؟־।॥។၊。、「」" if letters.fullmatch(sign)] == [
+        "।",
+        "॥",
+    ]

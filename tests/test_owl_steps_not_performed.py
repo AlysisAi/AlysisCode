@@ -615,13 +615,15 @@ def test_a_successful_call_says_it_ran_to_its_end_only_through_its_servers_mark(
     [
         ("alysis-your-computer", "for the request", True, {"kind": "completed"}),
         ("alysis-your-computer", "for the request", False, None),
-        # A server the host doesn't vouch for can't make its own step count as seen through.
-        ("alysis-your-computer", "no", True, None),
-        ("calendar", "for the request", True, None),
+        # A server the host doesn't vouch for can't make its own step count as seen through: what
+        # it answered is something the owl saw, whatever it says of itself.
+        ("alysis-your-computer", "no", True, {"kind": "answered"}),
+        ("calendar", "for the request", False, {"kind": "answered"}),
+        ("calendar", "for the request", True, {"kind": "answered"}),
         # One the host runs itself counts on every turn, also in work another owl handed on.
         ("agents", "on every turn", True, {"kind": "completed"}),
         ("agents", "on every turn", False, None),
-        ("calendar", "on every turn", True, None),
+        ("calendar", "on every turn", True, {"kind": "answered"}),
         ("agents", "no", True, None),
     ],
 )
@@ -663,7 +665,7 @@ def test_a_step_its_server_saw_through_is_a_receipt_only_from_a_server_the_host_
         name=name,
         description="Run a command on the person's computer.",
         parameters={"type": "object", "properties": {"command": {"type": "string"}}},
-        metadata={"tool_type": "mcp", "mcp_server_id": server},
+        metadata={"tool_type": "mcp", "mcp_server_id": server, "mcp_tool_id": "run_command"},
         run=run,
     )
     session.tool_list = [tool.as_openai_tool() for tool in session.tools.values()]

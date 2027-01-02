@@ -31,6 +31,7 @@ from typing import Any
 
 from ..branding import canonical_user_data_dir, env_get
 from ..damaged_database import recover_damaged_database, says_damaged
+from ..github_tokens import GITHUB_TOKEN
 
 SCHEMA_VERSION = 1
 DEFAULT_QUESTION_LEASE_SECONDS = 120.0
@@ -49,6 +50,7 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 _SECRET_TOKEN_RE = re.compile(
     r"(?i)(?:"
     r"sk-[A-Za-z0-9_-]{8,}|"
+    rf"{GITHUB_TOKEN}|"
     r"gh[opusr]_[A-Za-z0-9]{12,}|"
     r"xox[baprs]-[A-Za-z0-9-]{8,}|"
     r"Bearer\s+[A-Za-z0-9._~+/=-]{8,}"

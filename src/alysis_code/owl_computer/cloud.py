@@ -11,20 +11,29 @@ the same tools, the same receipts. Only where it runs, and who may start it, is 
 
 The service's API, version 1 (JSON over HTTPS, ``Authorization: Bearer <server token>``):
 
-    PUT    /v1/computers/{allocation}         {bot_id, spec} -> {id, bot_id, state, raw_state}
+    PUT    /v1/computers/{allocation}         {bot_id, spec} -> {id, bot_id, state, raw_state, update?}
     GET    /v1/computers/{allocation}         -> {id, bot_id, state, raw_state}, or 404
-    POST   /v1/computers/{allocation}/start   -> {id, bot_id, state, raw_state}
+    POST   /v1/computers/{allocation}/start   -> {id, bot_id, state, raw_state}, or 404
     POST   /v1/computers/{allocation}/stop    -> the same: asleep, with its memory
-    DELETE /v1/computers/{allocation}         -> the same: gone for good
+    DELETE /v1/computers/{allocation}         -> the same: gone for good. ``?put_away=1``: its owl's
+                                              things are kept here, and it keeps its place among the
+                                              account's computers until it has another (updates.py)
     POST   /v1/computers/{allocation}/run     {argv, timeout} -> {exit_code, stdout, stderr}
     PUT    /v1/computers/{allocation}/files?path=...          the file's bytes
     GET    /v1/computers/{allocation}/files?path=...&size=... -> the file's bytes
     GET    /v1/computers/{allocation}/exec    a WebSocket to a program in the computer
 
 ``allocation`` is the computer's own id, which this side chooses before it asks, so that a lost
-answer is found again instead of asked for twice. A refusal is ``{"error": {"code", "message",
-"dispatched"}}``: ``message`` is written for the person, and ``dispatched: false`` says that
-nothing was started, changed or run.
+answer is found again instead of asked for twice. ``update`` is there while the owl may move to a
+computer of another version (updates.py): a mark of that version, which names no image.
+``put_away_after`` is there while a sleeping computer may be put away: after how many seconds. A refusal
+is ``{"error": {"code", "message", "dispatched"}}``: ``message`` is written for the person, and
+``dispatched: false`` says that nothing was started, changed or run.
+
+``start`` is answered once the computer runs (``state: "running"``). A computer that takes longer
+than the service waits, and any computer of a service from before it waited, is answered with the
+state it is in on the way there: this side then looks until it runs. A 404 to ``start`` or ``stop``
+is the service's word that it knows no such computer.
 """
 
 from __future__ import annotations
@@ -69,7 +78,10 @@ CHANGE_SECONDS = 60
 ANSWER_SECONDS = 15
 _CODE = re.compile(r"[a-z][a-z0-9_]{0,63}")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,127}")
+_UPDATE = re.compile(r"[0-9a-f]{16}")
 _TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{32,512}")
+# From when to when a service may have an unused computer put away.
+PUT_AWAY_SECONDS = range(10 * 60, 366 * 24 * 60 * 60)
 _LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -117,6 +129,17 @@ class _Refused(Exception):
     def __init__(self, code: str, message: str, dispatched: bool):
         super().__init__(message)
         self.code, self.message, self.dispatched = code, message, dispatched
+
+
+def _unknown(body: bytes) -> bool:
+    """Whether the service itself says that it knows no such computer, and not something on the
+    way to it."""
+    import json
+
+    try:
+        return json.loads(body)["error"]["code"] == "not_found"
+    except (ValueError, TypeError, KeyError):
+        return False
 
 
 def _refusal(body: bytes) -> _Refused | None:
@@ -191,9 +214,11 @@ class CloudComputers:
 
     # Requests --------------------------------------------------------------------------------
 
-    def _request(self, method, path, *, body=None, timeout=ANSWER_SECONDS):
+    def _request(self, method, path, *, body=None, timeout=ANSWER_SECONDS, one=False):
         """One request's answer, or None when the service knows no such computer. What was asked
-        for may have happened when the answer is lost: nothing is asked twice."""
+        for may have happened when the answer is lost: nothing is asked twice. ``one``: the
+        request changes one computer, so the service's own word that it knows none is an answer
+        too, as it is to a question."""
         changes = method != "GET"
         error = ComputeUncertain if changes else ComputeError
         deadline = time.monotonic() + timeout
@@ -212,6 +237,8 @@ class CloudComputers:
                     refused = _refusal(bytes(data))
                     if refused is not None:
                         raise refused
+                    if one and response.status_code == 404 and _unknown(bytes(data)):
+                        return None
                     raise error(f"The Cloud service returned HTTP {response.status_code}.")
                 for chunk in response.iter_bytes():
                     data.extend(chunk)
@@ -247,7 +274,20 @@ class CloudComputers:
             raise ComputeError("The Cloud service returned an invalid computer.")
         raw = raw if isinstance(raw, str) and len(raw) <= 64 else state
         self.work.observed(identity.bot_id, identity.allocation_id, state == "running")
-        return resource, ComputerStatus(state, raw, "memory")
+        update = value.get("update")
+        if not isinstance(update, str) or not _UPDATE.fullmatch(update):
+            update = None
+        after = value.get("put_away_after")
+        if type(after) is not int or after not in PUT_AWAY_SECONDS:
+            after = None
+        status = ComputerStatus(state, raw, "memory", update=update, put_away_after=after)
+        return resource, status
+
+    def report_update(self, owl: str, update: str, outcome: str) -> None:
+        """What became of the owl's move to the version the service offered (updates.py)."""
+        self._asked(
+            "POST", "/v1/updates", body={"bot_id": owl, "update": update, "outcome": outcome}
+        )
 
     # The provider ----------------------------------------------------------------------------
 
@@ -294,18 +334,25 @@ class CloudComputers:
             raise ComputeError("The Cloud service returned a different computer.")
         return status
 
-    def _change(self, ref: ComputerRef, method: str, *rest: str) -> ComputerStatus:
+    def _change(self, ref: ComputerRef, method: str, *rest: str, query="") -> ComputerStatus:
         identity = self._owned(ref)
-        value = self._asked(method, self._path(identity, *rest), timeout=CHANGE_SECONDS)
+        value = self._asked(
+            method, self._path(identity, *rest) + query, timeout=CHANGE_SECONDS, one=True
+        )
         if value is None:
             self.work.observed(identity.bot_id, identity.allocation_id, False)
             return ComputerStatus("missing", "missing")
         try:
-            return self._status(value, identity)[1]
+            resource, status = self._status(value, identity)
+            if resource != ref.resource_id:
+                raise ComputeError("The Cloud service returned a different computer.")
         except ComputeError as wrong:
             raise ComputeUncertain(str(wrong)) from None
+        return status
 
     def start(self, ref: ComputerRef) -> ComputerStatus:
+        """Wakes the computer, and says how it is: "running" from a service that waits until it
+        runs, a state on the way there from an earlier one, "missing" for one that is gone."""
         return self._change(ref, "POST", "start")
 
     def stop(self, ref: ComputerRef) -> ComputerStatus:
@@ -313,6 +360,14 @@ class CloudComputers:
 
     def delete(self, ref: ComputerRef) -> ComputerStatus:
         return self._change(ref, "DELETE")
+
+    def put_away(self, ref: ComputerRef) -> ComputerStatus:
+        """Delete the computer of an owl whose things are kept, and keep the owl's place."""
+        return self._change(ref, "DELETE", query="?put_away=1")
+
+    def forget(self, identity: ComputerIdentity) -> None:
+        """The owl of a computer that is put away is gone, and its place with it."""
+        self._asked("DELETE", self._path(identity), timeout=CHANGE_SECONDS)
 
     def run(self, ref: ComputerRef, argv: list[str], *, timeout: int = 30) -> CommandReceipt:
         validate_command(argv, timeout)

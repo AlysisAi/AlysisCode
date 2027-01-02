@@ -163,7 +163,7 @@ def _clear(note: int, folder: Path) -> None:
     shutil.rmtree(folder, ignore_errors=True)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Gap:
     """A file that a command of this turn left with less in it."""
 
@@ -171,6 +171,8 @@ class _Gap:
     original: Path | None
     #: The original's state if this turn placed it.
     placed: _Signature | None
+    #: What the file held when it was last looked at, for one that is moved or deleted later.
+    left: dict[str, int] | None = None
 
 
 class OfficeOriginals:
@@ -254,6 +256,8 @@ class OfficeOriginals:
                 if gap is None:
                     gap = self._gaps[path] = self._keep_original(path, kept.copy, before)
                 found.append(self._loss(path, gap, losses, shown))
+            if after != {} and path in self._gaps:
+                self._gaps[path].left = after
             self._forget_copy(path)
         return found
 
@@ -280,17 +284,19 @@ class OfficeOriginals:
         """What is missing at the end of a turn, each told once. The copies go with it.
 
         Where a later step put everything back, the original that this turn placed beside the
-        file goes again, unless somebody changed it."""
+        file goes again, unless somebody changed it. It stays where the file itself is gone from
+        its place: it can be the only good copy."""
         found = [loss for loss in self.check(shown=shown) if loss.unknown]
         for path, gap in self._gaps.items():
             try:
-                losses = self._less(path, gap.held, _held(path)) if path.exists() else None
+                there = path.exists()
+                losses = self._less(path, gap.held, _held(path) if there else gap.left)
             except OSError:
                 found.append(Loss(shown(path), None, unknown=True))
                 continue
             if losses is not None:
                 found.append(self._loss(path, gap, losses, shown))
-            elif gap.original and gap.placed and _signature(gap.original) == gap.placed:
+            elif there and gap.original and gap.placed and _signature(gap.original) == gap.placed:
                 gap.original.unlink(missing_ok=True)
                 del self._originals[path]
         self._gaps.clear()

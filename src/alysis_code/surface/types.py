@@ -148,11 +148,13 @@ class StandingApproval:
     ``deny`` when a stored grant or permission rule decides the request, ``ask_person`` when a
     rule says a person must answer this one (an "ask" rule, a folder outside the project), and
     ``None`` when no rule applies. "Approve for me" consults it first, so a person's rules
-    always win over the reviewer.
+    always win over the reviewer. An ``allow`` that is ``settled`` needs no card in any mode.
+    A ``deny`` that is ``settled`` means the step could reach nothing: ``reason`` tells the model.
     """
 
     outcome: Literal["allow", "deny", "ask_person"]
     reason: str = ""
+    settled: bool = False
 
 
 @dataclass(frozen=True, slots=True)

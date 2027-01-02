@@ -13,8 +13,8 @@ UNANSWERED_STEP = (
 )
 # What an owl does with a message whose text no card can show. It was refused before anybody saw it.
 UNSHOWN_MESSAGE = (
-    "Nobody was asked and nobody said no: a card never shows text that reads like a key, a password "
-    "or a link that signs someone in. Take that out of the message, or say it in words, and send it "
+    "Nobody was asked and nobody said no: a card never shows text that reads like a key or a "
+    "password, also inside a link. Take that out of the message, or say it in words, and send it "
     "again: its card then asks. Never write such a thing another way to get it through. If the "
     "message needs it, tell the person what it is about and that you can't send it."
 )

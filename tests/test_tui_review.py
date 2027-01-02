@@ -18,6 +18,7 @@ from alysis_code.code_review import (
     ReviewScope,
     ReviewSummary,
 )
+from alysis_code.review_choice import PickedReviewer
 from alysis_code.review_service import (
     ReviewCancellationToken,
     ReviewController,
@@ -233,6 +234,57 @@ def test_modal_scope_findings_errors_close(tmp_path):
     modal.close()
     modal.close()
     assert closed == [True]
+
+
+@pytest.mark.parametrize(
+    ("reviewer", "warnings", "line"),
+    [
+        (None, (), ""),
+        (PickedReviewer("cheap-model"), (), "Reviewer: cheap-model"),
+        (PickedReviewer("strong-model", "Εδώ κινούνται χρήματα."), (), "Εδώ κινούνται χρήματα."),
+        (PickedReviewer("cheap-model"), ("chosen_reviewer_failed",), "chosen one failed"),
+    ],
+)
+def test_the_form_says_who_reviewed_and_why(tmp_path, reviewer, warnings, line):
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.input import create_pipe_input
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.output import DummyOutput
+
+    snapshot = result()
+    modal = ReviewModal(
+        tmp_path, engine_factory=lambda _: None, on_close=lambda: None, invalidate=lambda: None
+    )
+    modal.controller.result = replace(
+        snapshot, summary=replace(snapshot.summary, warnings=warnings), reviewer=reviewer
+    )
+
+    async def run():
+        with create_pipe_input() as pipe:
+            app = Application(
+                Layout(modal.container), input=pipe, output=DummyOutput(), full_screen=True
+            )
+            task = asyncio.create_task(app.run_async())
+            await asyncio.sleep(0.05)
+            modal._changed()
+            app._redraw()
+            screen = app.renderer._last_screen
+            rows = [
+                "".join(screen.data_buffer[y][x].char for x in range(80)).rstrip()
+                for y in range(screen.height)
+            ]
+            app.exit()
+            await task
+            return rows
+
+    shown = [row for row in asyncio.run(run()) if row.startswith("Reviewer: ")]
+    assert len(shown) == (reviewer is not None)
+    assert not shown or (reviewer.name in shown[0] and line in shown[0])
+    # A long reason is cut above the findings on a narrow screen, and never in the details.
+    modal.detail_mode = "coverage"
+    modal.inspect_selected()
+    assert ("Reviewer: " in modal.details.text) == (reviewer is not None)
+    assert line in modal.details.text
 
 
 def test_provider_receives_token_and_does_not_retry_after_cancellation():

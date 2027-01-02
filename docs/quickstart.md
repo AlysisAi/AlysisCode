@@ -248,7 +248,8 @@ the current directory or `--path`. Inside a Git repository, Alysis binds to the 
 and keeps the starting subdirectory as the focus directory.
 
 Missing paths require `--create-path`. Broad paths such as `~` require an explicit override, and `/`
-is blocked as a workspace root.
+is blocked as a workspace root. A folder with many files that isn't a project is only questioned when
+the command just happened to start there; name it with `--path` (`--path .` for the current one).
 
 In chat, relative file/search/shell paths default to the active workdir. You can move within the
 bound workspace with natural-language requests, `/cd`, or tool calls. Alysis does not rebind to a

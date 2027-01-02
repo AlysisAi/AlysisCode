@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import traceback
 from dataclasses import replace
 from pathlib import Path
@@ -19,6 +20,8 @@ from alysis_code.config import AppConfig, ConfigError
 from alysis_code.sandbox_doctor import diagnose_sandbox
 from alysis_code.sandbox_runner import build_shell_runner_from_settings
 from alysis_code.sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
+
+_POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
 
 
 @pytest.fixture
@@ -232,7 +235,9 @@ def test_workspace_write_keeps_metadata_protected(workspace):
         "CONVENTIONS.md",
     ):
         assert any(Path(path) == workspace / name for path in result["deny_write"])
-    assert result["argv"][-1].endswith(";\nWrite-Output 'hello; & world'")
+    assert result["argv"][-1].endswith(
+        ";\nWrite-Output 'hello; & world'" + native._PROGRAM_EXIT_CODE
+    )
     assert "-NoProfile" in result["argv"]
 
 
@@ -265,7 +270,7 @@ def test_bootstrap_loads_standard_cmdlets_without_module_discovery(workspace, mo
     assert not completed.stderr
     assert completed.stdout.splitlines() == [
         "hello; & world",
-        "Alysis:\\nested's folder",
+        str(nested),
         "RemoteSigned",
     ]
 
@@ -358,7 +363,7 @@ def test_folder_name_cannot_add_statements_to_the_command(workspace, quote):
 def test_the_command_starts_on_a_line_of_its_own(workspace):
     source = request(workspace, cmd="npm test\nnpm run build")["argv"][-1]
     preparation, command = source.split("\n", 1)
-    assert command == "npm test\nnpm run build"
+    assert command == "npm test\nnpm run build" + native._PROGRAM_EXIT_CODE
     # The console comes first, then the built-in modules by path, then the drive.
     assert preparation.startswith(
         native._UTF8_CONSOLE + "Microsoft.PowerShell.Core\\Import-Module "
@@ -382,6 +387,76 @@ def test_a_mistake_in_the_command_is_reported_without_the_preparation(workspace)
     assert completed.returncode != 0 and "one" not in completed.stdout
     assert "+ " + mistake in completed.stderr
     assert "New-PSDrive" not in completed.stderr and "Set-Location" not in completed.stderr
+
+
+@pytest.mark.skipif(not _POWERSHELL, reason="requires PowerShell")
+@pytest.mark.parametrize(
+    "command, code",
+    [
+        ("{check}", 3),
+        ("{check} # Prüfung", 3),
+        ("{check} `", 3),
+        ("{check} 2>&1", 3),
+        ("if ($true) {{ {check} }}", 3),
+        ("{check}; Write-Output 'fertig'", 0),
+        ("{fine}", 0),
+        ("{fine}; Get-Item 'δεν-υπάρχει'", 1),
+        ("exit 7", 7),
+        ("throw 'Fehler'", 1),
+        ("{{ nicht geschlossen", 1),
+        ("$x =", 1),
+        ("Write-Output 'eins' |", 1),
+        ("{check};", 3),
+    ],
+)
+@pytest.mark.parametrize("mode", ["FullLanguage", "ConstrainedLanguage"])
+def test_the_exit_code_is_the_one_the_program_gave(tmp_path, mode, command, code):
+    """PowerShell alone makes every failure of a program a 1. In constrained language mode it
+    stays that; a failure never becomes a 0."""
+    programs = {}
+    for name, ends in (("check", 3), ("fine", 0)):
+        script = tmp_path / f"{name}.py"
+        script.write_text(f"print('Prüfung')\nraise SystemExit({ends})\n", encoding="utf-8")
+        programs[name] = f"& '{sys.executable}' '{script}'"
+    completed = _in_powershell(tmp_path, command.format(**programs), mode)
+    if mode == "ConstrainedLanguage" and code == 3:
+        code = 1
+    assert completed.returncode == code, completed.stderr
+
+
+def _in_powershell(folder, command, mode="FullLanguage", *, plain=False):
+    source = f"$ExecutionContext.SessionState.LanguageMode='{mode}';\n{command}"
+    return subprocess.run(
+        [
+            _POWERSHELL,
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            source + ("" if plain else native._PROGRAM_EXIT_CODE),
+        ],
+        cwd=folder,
+        env={**os.environ, "TERM": "dumb"},  # some terminals here get no tables
+        capture_output=True,
+        timeout=60,
+    )
+
+
+@pytest.mark.skipif(not _POWERSHELL, reason="requires PowerShell")
+@pytest.mark.parametrize("mode", ["FullLanguage", "ConstrainedLanguage"])
+@pytest.mark.parametrize(
+    "failing", ["& '{python}' -c 'raise SystemExit(3)'", "Get-Item 'δεν-υπάρχει'"]
+)
+def test_what_powershell_holds_back_is_still_printed(tmp_path, mode, failing):
+    """It waits with a table, and everything after it, to see how wide the columns are."""
+    (tmp_path / "Prüfung.txt").write_text("x", encoding="utf-8")
+    command = "Get-Item 'Prüfung.txt' | Select-Object Length; 'Ergebnis: 3 Fehler'; "
+    command += failing.format(python=sys.executable)
+    alone = _in_powershell(tmp_path, command, mode, plain=True)
+    completed = _in_powershell(tmp_path, command, mode)
+    assert b"Length" in completed.stdout and b"Ergebnis: 3 Fehler" in completed.stdout
+    assert (completed.stdout, completed.stderr) == (alone.stdout, alone.stderr)
+    assert completed.returncode != 0
 
 
 def test_the_console_is_switched_without_a_cmdlet_and_python_writes_utf8(workspace):
@@ -580,16 +655,21 @@ def test_the_commands_location_is_the_folder_itself_where_the_sandbox_allows(wor
     )
     # The caller swaps one for the other when PowerShell cannot stand in the folder.
     swapped = script.replace(in_the_folder, on_the_drive, 1)
-    assert swapped.endswith("\nGet-Location") and "New-PSDrive -Name Alysis" in swapped
-    # There PowerShell's own delete, move and rename need help (see _ITEM_COMMANDS); not here.
+    assert (
+        swapped.endswith("\nGet-Location" + native._PROGRAM_EXIT_CODE)
+        and "New-PSDrive -Name Alysis" in swapped
+    )
+    # There PowerShell's own commands about places need help (see _ITEM_COMMANDS); not here.
     assert native._ITEM_COMMANDS in on_the_drive and native._ITEM_COMMANDS not in script
     assert on_the_drive.count("\n") == 1  # So an error still names the command's own line.
-    assert command == "Get-Location" and "Alysis:" not in script and "New-PSDrive" not in script
+    assert command == "Get-Location" + native._PROGRAM_EXIT_CODE
+    assert "Alysis:" not in script and "New-PSDrive" not in script
     # The legacy helper cannot see the folders above and keeps the drive.
     assert "New-PSDrive -Name Alysis" in request(workspace, cwd=nested)["argv"][-1]
 
 
-_POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
+_WITHOUT_B = ["a.txt", "sub", "sub/報告.json"]
+_WITHOUT_REPORT = ["a.txt", "b γ.txt", "sub"]
 
 
 @pytest.mark.skipif(_POWERSHELL is None, reason="needs PowerShell")
@@ -612,10 +692,31 @@ _POWERSHELL = shutil.which("powershell") or shutil.which("pwsh")
         ("try { Remove-Item no.txt -ErrorAction Stop; exit 9 } catch { }", None),
         ("if ($Error.Count) { exit 9 }", None),
         ("if ((Get-Command Remove-Item).CommandType -ne 'Function') { exit 9 }", None),
+        # The folder's own path, wherever a command asks for it, and the way back to it.
+        ('[IO.File]::Delete("$PWD/a.txt")', ["b γ.txt", "sub", "sub/報告.json"]),
+        ("[IO.File]::Delete((Resolve-Path -LiteralPath 'b γ.txt').Path)", _WITHOUT_B),
+        ("[IO.File]::Delete((Join-Path (Get-Location) 'b γ.txt'))", _WITHOUT_B),
+        ("[IO.File]::Delete([IO.Path]::Combine((gl).Path, 'b γ.txt'))", _WITHOUT_B),
+        ("cd sub; [IO.File]::Delete([IO.Path]::Combine($PWD, '報告.json'))", _WITHOUT_REPORT),
+        ("$old = $PWD; cd sub; cd $old; Remove-Item 'b γ.txt'", _WITHOUT_B),
+        ('Push-Location "$PWD/sub"; Remove-Item 報告.json; popd; ri "b γ.txt"', ["a.txt", "sub"]),
+        ("if ((gl -Stack) -isnot [Management.Automation.PathInfoStack]) { exit 9 }", None),
+        ('"$PWD/sub" | Set-Location; [IO.File]::Delete("$PWD/報告.json")', _WITHOUT_REPORT),
+        ('Set-Location /; if ("$PWD" -ne (Resolve-Path /).Path) { exit 9 }', None),
+        ("if ($PWD.Drive.Name -ne 'Alysis' -or $PWD.Path -ne $PWD.ProviderPath) { exit 9 }", None),
+        (
+            "try { cd no -ErrorAction Stop; exit 9 } catch { }; cd sub; if (-not $?) { exit 9 }",
+            None,
+        ),
+        (
+            'cd "$PWD/sub/.."; if ($ExecutionContext.SessionState.Path.CurrentLocation.Path '
+            "-notmatch '^Alysis:.$') { exit 9 }",
+            None,
+        ),
     ],
 )
-def test_delete_move_and_rename_stay_the_same_commands_on_the_drive(tmp_path, command, left):
-    """They hand PowerShell a path that names no drive; the rest is as PowerShell made it."""
+def test_commands_about_places_work_on_the_drive_as_in_the_folder_itself(tmp_path, command, left):
+    """Delete, move and rename get a path without a drive; what tells a place gives the real path."""
     folder = tmp_path / "Αρχεία [1]"
     (folder / "sub").mkdir(parents=True)
     for name in ("a.txt", "b γ.txt", "sub/報告.json"):
@@ -891,7 +992,7 @@ def test_each_request_preserves_fresh_host_policy(workspace, monkeypatch):
         policy = expected
         argv = request(workspace)["argv"]
         assert argv[argv.index("-ExecutionPolicy") + 1] == expected
-        assert argv[-1].endswith("Write-Output 'hello; & world'")
+        assert argv[-1].endswith("Write-Output 'hello; & world'" + native._PROGRAM_EXIT_CODE)
 
 
 def test_policy_query_failure_prevents_helper_launch(workspace, monkeypatch):
@@ -1226,3 +1327,15 @@ def test_a_held_directory_cannot_go_away_and_can_still_be_written(tmp_path):
         held.close()
     repository.rename(tmp_path / "moved")
     assert (tmp_path / "moved" / "index").is_file()
+
+
+def test_a_key_folder_stays_closed_when_its_folder_is_granted(workspace, monkeypatch):
+    """Only read_files, which a person approves for one step, opens a file in it."""
+    home = workspace.parent / "Ελένη"
+    keys = home / ".ssh"
+    keys.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", lambda: home)
+    policy = request(
+        workspace, ShellSandboxSettings(backend="windows-mxc", windows_read_roots=(str(keys),))
+    )
+    assert str(keys) in policy["deny_read"]

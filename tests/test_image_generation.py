@@ -14,6 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 from PIL import Image
+from PIL.PngImagePlugin import PngInfo
 
 from alysis_code.config import AppConfig, ConfigError, set_config_value
 from alysis_code.tools.image_generation import (
@@ -23,6 +24,7 @@ from alysis_code.tools.image_generation import (
     generate_images,
     plan_image_output_paths,
 )
+from alysis_code.tools.picture_notes import without_notes
 
 
 def _png_bytes(*, size: tuple[int, int] = (7, 5)) -> bytes:
@@ -353,6 +355,74 @@ def _written(picture: Image.Image, kind: str, **options) -> bytes:
     return out.getvalue()
 
 
+def _shown(picture: bytes) -> tuple:
+    """What a person sees of it: its size, its colours and every point."""
+    with Image.open(io.BytesIO(picture)) as opened:
+        opened.load()
+        return opened.size, opened.mode, opened.info.get("icc_profile"), opened.tobytes()
+
+
+_PLACE = '<x:xmpmeta exif:GPSLatitude="37,58.5N" photoshop:City="Αθήνα"/>'
+
+
+def _with_place(picture: Image.Image, kind: str, **options) -> bytes:
+    """A photo that says where it was taken in every way its format has."""
+    notes = Image.Exif()
+    notes[0x010F] = "Κάμερα"
+    notes.get_ifd(0x8825).update({1: "N", 2: (37.0, 58.0, 30.1234), 3: "E", 4: (23.0, 43.0, 41.5)})
+    options |= {"exif": notes, "icc_profile": b"colours" * 40}
+    if kind == "PNG":
+        text = PngInfo()
+        text.add_text("Comment", "37.9715 N", zip=True)
+        text.add_itxt("XML:com.adobe.xmp", _PLACE)
+        return _written(picture, kind, pnginfo=text, **options)
+    if kind == "WEBP":
+        return _written(picture, kind, xmp=_PLACE.encode(), **options)
+    # A phone keeps a short clip behind the photo, which says the place once more.
+    return (
+        _written(picture, kind, xmp=_PLACE.encode(), comment="37.9715 N", **options)
+        + b"ftyp37.9715"
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "mode", "options"),
+    [
+        ("JPEG", "RGB", {}),
+        ("JPEG", "L", {"progressive": True}),
+        ("JPEG", "CMYK", {"restart_marker_blocks": 1}),
+        *(("PNG", mode, {}) for mode in ("RGB", "RGBA", "P")),
+        *(("WEBP", mode, {"lossless": mode == "RGBA"}) for mode in ("RGB", "RGBA")),
+    ],
+)
+def test_a_photo_doesnt_say_where_it_was_taken(
+    tmp_path: Path, kind: str, mode: str, options: dict
+) -> None:
+    source = _with_place(_photo((65, 47)).convert(mode), kind, **options)
+    with Image.open(io.BytesIO(source)) as picture:
+        assert picture.getexif().get_ifd(0x8825)
+    sent, media_type = _sent_to_change(tmp_path, source)
+    assert (_shown(sent), media_type) == (_shown(source), f"image/{kind.lower()}")
+    with Image.open(io.BytesIO(sent)) as picture:
+        assert not dict(picture.getexif())
+        assert not {"exif", "xmp", "comment", "Comment", "photoshop"} & set(picture.info)
+    for said in (b"37.9715", b"GPSLatitude", b"Exif", "Κάμερα".encode()):
+        assert said not in sent
+
+
+def test_a_photo_cut_off_behind_its_first_lines_still_loses_its_notes(tmp_path: Path) -> None:
+    whole = _with_place(_photo((64, 48)), "JPEG")
+    lines = whole.index(b"\xff\xda")
+    assert without_notes(whole[: lines + 40]) is not None
+    assert b"GPSLatitude" not in without_notes(whole[: lines + 40])
+    # Parts that can't be told apart are said to be none, so the picture is drawn again instead.
+    assert without_notes(whole[:30]) is None
+    assert without_notes(_with_place(_photo((64, 48)), "PNG")[:-20]) is None
+    assert without_notes(_with_place(_photo((64, 48)), "WEBP")[:60]) is None
+    assert without_notes(b"RIFF\x04\0\0\0WEBP") is None
+    assert without_notes("όχι εικόνα".encode()) is None
+
+
 @pytest.mark.parametrize(
     "size",
     [(5712, 4284), (3840, 2160), (2160, 3840), (2600, 2600)],
@@ -436,10 +506,12 @@ def test_a_photo_whose_notes_are_damaged_can_still_be_changed(tmp_path: Path) ->
     # Saved by a program that writes its own resolution beside notes it doesn't understand.
     damaged = {"exif": b"Exif\x00\x00no notes here", "dpi": (72, 72)}
     small = _written(_photo((64, 48)), "JPEG", **damaged)
-    assert _sent_to_change(tmp_path, small) == (small, "image/jpeg")
+    without = _written(_photo((64, 48)), "JPEG", dpi=(72, 72))
+    assert _sent_to_change(tmp_path, small) == (without, "image/jpeg")
     (tmp_path / "μπλε.png").unlink()
     cut_off = _written(_photo((64, 48)), "WEBP", exif=b"Exif\x00\x00MM\x00*\x00")
-    assert _sent_to_change(tmp_path, cut_off) == (cut_off, "image/webp")
+    sent, kind = _sent_to_change(tmp_path, cut_off)
+    assert (_shown(sent), kind) == (_shown(cut_off), "image/webp")
     (tmp_path / "μπλε.png").unlink()
     sent, _ = _sent_to_change(tmp_path, _written(_photo((5712, 4284)), "JPEG", **damaged))
     with Image.open(io.BytesIO(sent)) as picture:

@@ -28,6 +28,8 @@ PATTERNS = [
     (r"AIza[0-9A-Za-z\-_]{35}", "Google API key"),
     (r"ghp_[A-Za-z0-9]{36}", "GitHub personal access token"),
     (r"gho_[A-Za-z0-9]{36}", "GitHub OAuth token"),
+    (r"gh[su]_[A-Za-z0-9]{36}", "GitHub app token"),
+    (r"gh[su]_[A-Za-z0-9]{1,40}_eyJ[A-Za-z0-9_-]{8,}", "GitHub app token"),
     (r"github_pat_[A-Za-z0-9_]{82}", "GitHub fine-grained PAT"),
     (r"glpat-[A-Za-z0-9\-_]{20}", "GitLab personal access token"),
     (r"xox[baprs]-[A-Za-z0-9-]{10,}", "Slack token"),

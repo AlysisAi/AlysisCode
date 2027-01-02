@@ -26,7 +26,14 @@ from types import SimpleNamespace
 from xml.etree import ElementTree as ET
 
 from ..unicode_text import name_meant
-from . import SpreadsheetAuthoringError, cell_editing, cell_ranges, charts, workbook_additions
+from . import (
+    SpreadsheetAuthoringError,
+    cell_editing,
+    cell_ranges,
+    charts,
+    list_growth,
+    workbook_additions,
+)
 from .text_direction import right_to_left
 
 MAX_SHEETS = 16
@@ -2303,9 +2310,10 @@ def formula_changes(source: Path, output: Path, calculation: dict) -> dict:
     }
 
 
-def _edit_layout(ws, change: dict) -> None:
+def _edit_layout(ws, change: dict, printed: str) -> None:
+    """`printed` is the print area before the edit: it may have grown with its list since."""
+    from openpyxl.utils.cell import range_boundaries
     from openpyxl.worksheet.cell_range import CellRange
-    from openpyxl.worksheet.print_settings import PrintArea
 
     merges = _heading_ranges(change.get("merge_ranges", []))
     heights = _row_heights(change.get("row_heights", {}), ws.max_row)
@@ -2333,12 +2341,14 @@ def _edit_layout(ws, change: dict) -> None:
     if "extend_print_area" in change:
         ref = change["extend_print_area"]
         _, _, last_row, last_col = _print_range(ref)
-        if last_row > ws.max_row or last_col > ws.max_column or not ws.print_area:
+        if not ws.print_area:
+            return  # The whole sheet is printed anyway.
+        if last_row > ws.max_row or last_col > ws.max_column:
             raise ValueError("Only extend an existing print area within the sheet's used cells")
-        old = PrintArea.from_string(ws.print_area).ranges
-        if len(old) != 1 or not next(iter(old)).issubset(CellRange(ref)):
-            raise ValueError("The extended print area must include the whole original area")
-        ws.print_area = ref
+        areas = [list_growth.one_area(area) for area in (printed, ws.print_area)]
+        if None in areas:
+            raise ValueError("This sheet's print area is no single range, so it can't be extended")
+        ws.print_area = list_growth.printed_with(range_boundaries(ref), *areas)
 
 
 def epoch(from_1904: bool):
@@ -2437,13 +2447,19 @@ def _feature(blocker: str) -> str | None:
 def _edit_in_place(data: bytes, changes: list, blockers: list) -> tuple[bytes, dict]:
     """Change only the cells of a workbook that a resave through openpyxl would damage."""
     changes_by_cell = cell_ranges.expand(changes, _position, MAX_CELLS)
+    print_areas = [
+        change
+        for change in changes_by_cell
+        if isinstance(change, dict) and set(change) == {"sheet", "extend_print_area"}
+    ]
+    changes_by_cell = [change for change in changes_by_cell if change not in print_areas]
     refused = sorted(
         {
             str(key)
             for change in changes_by_cell
             if isinstance(change, dict) and "cell" not in change
             for key in change
-            if key != "sheet"
+            if key not in ("sheet", "extend_print_area")
         }
     )
     if refused:
@@ -2453,16 +2469,17 @@ def _edit_in_place(data: bytes, changes: list, blockers: list) -> tuple[bytes, d
             f"{cell_editing.CELLS_ONLY} Rows written directly below a table join it by "
             f"themselves. It has: {', '.join(features) or 'features of its own program'}."
         )
-    result, evidence = cell_editing.edit(data, changes_by_cell, sys.modules[__name__])
+    result, evidence = cell_editing.edit(data, changes_by_cell, sys.modules[__name__], print_areas)
     return result, {
         "edit_profile": cell_editing.PROFILE,
         "formula_count": evidence["formula_count"],
         "results_kept": evidence["results_kept"],
         "added_cells": evidence["added_cells"],
+        "left_out_cells": evidence["left_out_cells"],
         **{
             key: evidence[key]
-            for key in ("extended_tables", "rows_outside_tables")
-            if evidence[key]
+            for key in ("extended_tables", "rows_outside_tables", "extended_ranges", "looks_lost")
+            if evidence.get(key)
         },
         "cell_edits": evidence["cell_edits"],
     }
@@ -2505,6 +2522,37 @@ def _extend_tables(book, before: dict) -> tuple[list[dict], list[dict]]:
                     table.autoFilter.ref = table.ref
                 extended.append({"sheet": ws.title, "table": table.name, "range": table.ref})
     return extended, left_out
+
+
+def _extend_print_areas(book, before: dict, given: set[str]) -> list_growth.Growth:
+    """Print the rows written directly below a printed list too, but for the sheets whose area
+    the edit gives itself."""
+    lists = {}
+    for ws in book.worksheets:
+        if ws.title in given or not ws.print_area or ws.protection.sheet:
+            continue
+        merged = cell_editing.Areas(area.bounds for area in ws.merged_cells.ranges)
+
+        def now(row: int, column: int, ws=ws):
+            cell = ws._cells.get((row, column))
+            return None if cell is None else cell.value
+
+        lists[ws.title] = list_growth.Lists(
+            ws.title,
+            lambda row, column, ws=ws, now=now: (
+                before[key] if (key := (ws.title, row, column)) in before else now(row, column)
+            ),
+            now,
+            lambda row, column, ws=ws: (ws.title, row, column) in before,
+            lambda row, column, merged=merged: merged.at(row, column) is not None,
+        )
+    growth = list_growth.Growth(lists)
+    for name in lists:
+        area = growth.places(book[name].print_area, name, printed=True)
+        if area != book[name].print_area:
+            book[name].print_area = area.replace("$", "").rpartition("!")[2]
+            growth.grown.append({"sheet": name, "what": "print area", "range": area})
+    return growth
 
 
 def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
@@ -2694,8 +2742,10 @@ def _edit_cells(data: bytes, changes: list) -> tuple[bytes, dict]:
                         }
                     )
         grown, left_out = _extend_tables(book, before)
+        printed = {name: book[name].print_area for name in layouts}
+        growth = _extend_print_areas(book, before, extended_tables)
         for name, layout in layouts.items():
-            _edit_layout(book[name], layout)
+            _edit_layout(book[name], layout, printed[name])
         if sum(ws.max_row * ws.max_column for ws in book.worksheets) > MAX_CELLS:
             raise ValueError("Edited workbook exceeds total cell area limit")
         total_text = sum(
@@ -2715,7 +2765,9 @@ def _edit_cells(data: bytes, changes: list) -> tuple[bytes, dict]:
     return stream.getvalue(), {
         **({"extended_tables": grown} if grown else {}),
         **({"rows_outside_tables": left_out} if left_out else {}),
-        "added_cells": [place for place, value in before.items() if value is None],
+        **({"extended_ranges": growth.said()} if growth.grown else {}),
+        "added_cells": growth.new_cells(before),
+        "left_out_cells": growth.left_out(),
         "cell_edits": {
             "changed": changed,
             "examples": examples,

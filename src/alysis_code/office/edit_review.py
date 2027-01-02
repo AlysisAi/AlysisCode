@@ -9,7 +9,9 @@ from __future__ import annotations
 import io
 import re
 import warnings
+import zipfile
 from collections.abc import Iterable, Iterator
+from xml.etree import ElementTree
 
 from openpyxl import load_workbook
 from openpyxl.formula import Tokenizer
@@ -19,9 +21,10 @@ from openpyxl.utils.cell import (
     column_index_from_string,
     coordinate_to_tuple,
     get_column_letter,
+    range_boundaries,
 )
 
-from . import cell_ranges, charts
+from . import cell_ranges, charts, list_growth
 
 _ARITHMETIC = {"+", "-", "*", "/", "^"}
 _MAX_EXAMPLES = 5
@@ -147,7 +150,27 @@ def _without_formula(sheet, row: int, columns: set[int], added: set[tuple[int, i
     return result
 
 
-def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> list[str]:
+def _pivot_sources(data: bytes) -> list[str]:
+    """The ranges that pivot tables take their data from."""
+    found = []
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        for name in archive.namelist():
+            if re.fullmatch(r"xl/pivotCache/pivotCacheDefinition\d+\.xml", name):
+                for _, item in ElementTree.iterparse(archive.open(name), events=("start",)):
+                    if item.tag.endswith("}worksheetSource"):
+                        if item.get("ref") and item.get("sheet"):
+                            quoted = item.get("sheet").replace("'", "''")
+                            found.append(f"'{quoted}'!{item.get('ref')}")
+                        break
+    return found
+
+
+def _left_behind(
+    book,
+    data: bytes,
+    added: Iterable[tuple[str, int, int]],
+    left_out: Iterable[tuple[str, int, int]],
+) -> list[str]:
     """What still ends at the row above new ones: a spreadsheet program extends some of it as the
     row is typed, and an edit nothing."""
     by_sheet: dict[str, set[tuple[int, int]]] = {}
@@ -165,14 +188,53 @@ def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> li
         rows[name.casefold()] = found = _new_rows(sheet, cells)
         for row, columns in found.items():
             unfilled += _without_formula(sheet, row, columns, cells)
+    for name, row, column in left_out:
+        rows.setdefault(name.casefold(), {}).setdefault(row, set()).add(column)
+    # Where the new rows begin that a name, a chart or a rule leaves out.
+    begin: set[tuple[int, str]] = set()
+    titles = {sheet.title.casefold(): sheet.title for sheet in book.worksheets}
 
     def ends_above(formula: str, sheet: str = "", row: int = 0) -> bool:
-        return any(
-            any(area[0] <= column <= area[2] for column in rows.get(place, {}).get(area[3] + 1, ()))
+        found = {
+            (area[3] + 1, titles[place])
+            for place, area in _ranges(formula, sheet)
+            if any(
+                area[0] <= column <= area[2] for column in rows.get(place, {}).get(area[3] + 1, ())
+            )
             # A running total ends at its own row.
             and (place, area[3]) != (sheet.casefold(), row)
-            for place, area in _ranges(formula, sheet)
-        )
+        }
+        if not row:
+            begin.update(found)
+        return bool(found)
+
+    def is_only_row_above(formula: str, sheet: str = "") -> bool:
+        """Whether it takes cells of the one row a list had. Below more rows, one cell is no list."""
+        places = list(list_growth._PLACE.finditer(formula))
+        if ",".join(place.group() for place in places) != formula.removeprefix("="):
+            return False  # More than ranges.
+        for place in places:
+            left, top, right, bottom = range_boundaries(place["area"])
+            named = (place["quoted"] or "").replace("''", "'") or place["plain"] or sheet
+            new = rows.get(named.casefold(), {}).get(top + 1, ())
+            if top != bottom or top == 1 or not any(left <= column <= right for column in new):
+                continue
+            cells = next(
+                s for s in book.worksheets if s.title.casefold() == named.casefold()
+            )._cells
+            header, above = (
+                [
+                    at
+                    for (at_row, at), cell in cells.items()
+                    if at_row == row and cell.value is not None
+                ]
+                for row in (top - 1, top - 2)
+            )
+            # A single text above the header is the list's title.
+            if any(left <= column <= right for column in header) and len(above) < 2:
+                begin.add((top + 1, titles[named.casefold()]))
+                return True
+        return False
 
     result = []
     if unfilled:
@@ -195,7 +257,27 @@ def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> li
         f"the name {item.name}"
         for names in (book.defined_names, *(sheet.defined_names for sheet in book.worksheets))
         for item in names.values()
-        if not item.name.startswith("_xlnm.") and ends_above(item.value or "")
+        if not item.name.startswith("_xlnm.")
+        and (ends_above(item.value or "") or is_only_row_above(item.value or ""))
+    ]
+    for sheet in book.worksheets:
+        filtered = sheet.auto_filter.ref
+        if filtered and ends_above(filtered, sheet.title):
+            others.append(f"the filter of {sheet.title}!{filtered}")
+        if sheet.print_area and ends_above(sheet.print_area, sheet.title):
+            others.append(f"the print area of {sheet.title}")
+        others += [
+            f"the conditional format of {sheet.title}!{rule.sqref}"[:120]
+            for rule in sheet.conditional_formatting
+            if ends_above(str(rule.sqref), sheet.title)
+        ]
+        others += [
+            f"the rule for what may be entered in {sheet.title}!{rule.sqref}"[:120]
+            for rule in sheet.data_validations.dataValidation
+            if ends_above(str(rule.sqref), sheet.title)
+        ]
+    others += [
+        f"the pivot table's data {source}" for source in _pivot_sources(data) if ends_above(source)
     ]
     others += [
         f"the drop-down list of {sheet.title}!{rule.sqref}"[:120]
@@ -207,7 +289,11 @@ def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> li
         f"the chart {chart.get('title') or 'at ' + chart.get('anchor', '?')} on {sheet}"
         for sheet, listed in charts.xlsx_charts(data).items()
         for chart in listed
-        if any(ends_above(series.get("values_range") or "") for series in chart["series"])
+        if any(
+            ends_above(values) or is_only_row_above(values)
+            for series in chart["series"]
+            if (values := series.get("values_range") or "")
+        )
     ]
     if formulas:
         result.append(
@@ -222,9 +308,11 @@ def _left_behind(book, data: bytes, added: Iterable[tuple[str, int, int]]) -> li
             "A subtotal of earlier rows, such as the last quarter's, is right as it is."
         )
     if others:
+        where = ", ".join(f"from row {row} on {title}" for row, title in sorted(begin))
         result.append(
-            f"The new rows are also not part of {'; '.join(others[:_MAX_EXAMPLES])}, which ends at the "
-            "row above them. An edit can't change that. If they belong there, tell the person."
+            f"The new rows ({where}) are also not part of {'; '.join(others[:_MAX_EXAMPLES])}, "
+            "which ends at the row above them. An edit can't change that. If they belong there, "
+            "tell the person."
         )
     return result
 
@@ -233,9 +321,11 @@ def findings(
     data: bytes,
     written: Iterable[tuple[str, str]],
     added_cells: Iterable[tuple[str, int, int]] = (),
+    left_out_cells: Iterable[tuple[str, int, int]] = (),
 ) -> list[str]:
     """What stands out about the (sheet, cell) pairs that an edit wrote. `added_cells` are those
-    of them that were empty, as (sheet, row, column)."""
+    of them that were empty, as (sheet, row, column), and `left_out_cells` those directly below a
+    list that may belong to it though its ranges end above them."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # features this reading does not need
         book = load_workbook(io.BytesIO(data), keep_links=False)
@@ -314,6 +404,6 @@ def findings(
                     f"them: {names}. If the new column belongs directly beside the data, it is "
                     "in the wrong place."
                 )
-        return result + _left_behind(book, data, added_cells)
+        return result + _left_behind(book, data, added_cells, left_out_cells)
     finally:
         book.close()

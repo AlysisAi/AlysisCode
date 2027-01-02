@@ -160,10 +160,11 @@ from ..personas import is_persona_name, persona_modes_enabled
 from ..pipeline_facts import resolve_pipeline_stage_status
 from ..policy import evaluate_shell_command
 from ..preview_server import INDEX_PAGES, pages_in_folder
-from ..process_reaping import ProcessGroupRegistry
+from ..process_reaping import CommandCancelledError, ProcessGroupRegistry
 from ..project_folders import allowed_roots, containing_root, folder_scope, relative_path
 from ..read_only_commands import is_read_only_command
 from ..runtime_kind import RuntimeKind, normalize_runtime_kind
+from ..sandbox_bookkeeping import kept_by_a_move
 from ..sandbox_runner import select_shell_sandbox_backend
 from ..sandbox_settings import resolve_shell_sandbox_settings
 from ..session_store import SessionStore
@@ -263,6 +264,7 @@ from ..verify_gate import (
     trusted_shell_expression_command_set,
     validation_errors_for_selection,
     verification_command_specs_payload,
+    verification_dialect,
     verification_selection_payload,
     verify_run_result_to_payload,
 )
@@ -274,6 +276,7 @@ from ..web_research import (
     same_web_address,
 )
 from ..windows_command_policy import most_severe_windows_finding
+from ..windows_verification_command import readings_for_rules
 from ..workspace_context import lies_outside_git, resolve_workspace_context
 from . import _patchable
 from .action_approval import (
@@ -484,12 +487,35 @@ def _command_mutation_metadata(
     root: Path,
     touched_repo_paths: list[str],
     command_was_verification: bool = False,
+    standing_before: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    """What a command changed. ``standing_before`` has the files from before it, with their signatures."""
     classifications = classify_mutation_paths(
         touched_repo_paths,
         root=root,
         command_was_verification=command_was_verification,
     )
+    if standing_before is not None:
+        now = {
+            item.path: _turn_snapshot._workspace_snapshot_signature(root / item.path)
+            for item in classifications
+        }
+        made: dict[tuple[str, ...], str] = {}
+        for path, sign in now.items():
+            if sign and path not in standing_before:
+                made.setdefault(kept_by_a_move(sign), path)
+        classifications = tuple(
+            replace(
+                item,
+                existed_before=item.path in standing_before,
+                moved_to=(
+                    made.get(kept_by_a_move(standing_before[item.path]))
+                    if now[item.path] is None and item.path in standing_before
+                    else None
+                ),
+            )
+            for item in classifications
+        )
     material = [item.path for item in classifications if item.is_material]
     benign = [item.path for item in classifications if not item.is_material]
     out: dict[str, Any] = {
@@ -703,7 +729,7 @@ def _required_command(args: dict[str, Any]) -> str:
     text = "" if cmd is None else str(cmd)
     if text.strip():
         return text
-    given = ", ".join(sorted(str(name) for name in args if name != "cmd"))
+    given = ", ".join(sorted(name for name in args if isinstance(name, str) and name != "cmd"))
     raise AgentRuntimeError(
         "Missing required argument: cmd. Nothing ran. Put the command in `cmd`"
         + (f" (arguments given: {given})." if given else ".")
@@ -884,6 +910,12 @@ _MAKES_THE_NAME = frozenset(
 )
 #: Of two names that look the same, the second one must not go because the first is gone already.
 _TAKES_ONLY_THE_NAME = ("fs_delete", "path")
+#: An owl's delete goes to a person every time, at every approval level.
+_OWL_DELETE = {
+    "destructive": True,
+    "always_ask_person": True,
+    "mandatory_explicit_approval": True,
+}
 _READONLY_MAIN_SESSION_BUILTIN_TOOL_NAMES = frozenset(
     built_in_subagent_tool_names(exposure="readonly")
 )
@@ -1673,6 +1705,18 @@ def build_tools(
             },
         )
 
+    def _saying_what_is_new(request: ApprovalRequest) -> ApprovalRequest:
+        """Tell a card whether the files a step writes would be new. The step itself refuses a
+        file that has appeared or changed since it was prepared."""
+        if (
+            request.kind not in {"fs_write", "git_apply_patch"}
+            or not request.files
+            # A broken link or a folder with this name isn't a free place.
+            or any(os.path.lexists(root / name) for name in request.files)
+        ):
+            return request
+        return replace(request, metadata={**request.metadata, "new_files": True})
+
     def _request_action_approval(
         request: ApprovalRequest,
         *,
@@ -1681,6 +1725,7 @@ def build_tools(
         commands: list[str] | None = None,
     ) -> ApprovalDecision:
         deletes, states = None, {}
+        request = _saying_what_is_new(request)
         if mode != _MODE_FULLACCESS or request.metadata.get("always_ask_person") is True:
             deletes = _deletes_of(request, commands)
         if deletes is not None:
@@ -1719,10 +1764,14 @@ def build_tools(
     from .scoped_access import (
         MACOS_PERMISSION_NOTES,
         PERMISSIONS_SCHEMA,
+        READING_TOOLS,
+        WINDOWS_READ_FILES_DESCRIPTION,
+        ChangedFile,
         DeletedFiles,
         ExecutionDirectoryIdentity,
         NewFile,
         ScopedAccess,
+        asks_for_folders,
         git_metadata_description,
     )
 
@@ -1730,8 +1779,8 @@ def build_tools(
         handler = getattr(surface, "standing_approval", None)
         try:
             standing = handler(request) if callable(handler) else None
-        except Exception:  # noqa: BLE001 - the decision reads the rules again, and refuses then
-            return False
+        except Exception:  # noqa: BLE001 - rules that can't be read may ask first
+            return True
         return isinstance(standing, StandingApproval) and standing.outcome == "ask_person"
 
     def _a_rule_decides(kind: str, path: str) -> bool:
@@ -1771,25 +1820,52 @@ def build_tools(
             if not decision.allow:
                 raise ApprovalDeclinedError("sandbox_access")
 
-    def _asks_once_for(request: ApprovalRequest, change: Any) -> bool:
-        """Whether one card may answer for the folder access and what the call does there.
+    def _no_rule_about(request: ApprovalRequest, folder: Path) -> bool:
+        """Whether no rule or earlier answer speaks about this step of a file tool in ``folder``."""
+        rules = getattr(surface, "standing_approval", None)
+        try:
+            return callable(rules) and rules(in_outside_folder(request, folder)) is None
+        except Exception:  # noqa: BLE001 - unreadable rules are decided where they always were
+            return False
+
+    def _asks_once_for(request: ApprovalRequest, change: Any) -> dict[str, Any] | None:
+        """What one card for the folder access and what the call does there carries, or None.
 
         Only where a person is asked for both anyway. A rule about either kind keeps
         the two questions apart, so that it decides exactly what it decided before.
         """
         rules = getattr(surface, "standing_approval", None)
-        if (
-            mode != "review"
-            or not callable(rules)
-            or getattr(surface, "owl_decision_policy", False)
-            or _approver_unavailable()
-        ):
-            return False
-        itself = in_outside_folder(change.as_request(), change.folder)
+        if mode != "review" or not callable(rules) or _approver_unavailable():
+            return None
         try:
-            return all(rules(item) is None for item in (request, itself))
+            if rules(request) is not None:
+                return None
         except Exception:  # noqa: BLE001 - unreadable rules are decided where they always were
-            return False
+            return None
+        itself = change.as_request()
+        if not _no_rule_about(itself, change.folder):
+            return None
+        if itself.kind == "fs_delete" and getattr(surface, "owl_decision_policy", False):
+            return dict(_OWL_DELETE)
+        return {}
+
+    def _reads_unasked(request: ApprovalRequest, allowed_this_turn: bool) -> str | None:
+        """Why a file tool could read this now without a question, or None if it could not.
+
+        Only where a change is asked about, so that its one card may show what is in the file.
+        """
+        rules = getattr(surface, "standing_approval", None)
+        if mode != "review" or not callable(rules):
+            return None
+        try:
+            standing = rules(request)
+        except Exception:  # noqa: BLE001 - unreadable rules are decided where they always were
+            return None
+        if standing is not None and standing.outcome != "allow":
+            return None
+        if standing is not None and standing.settled:
+            return "own_chat"
+        return "allowed" if allowed_this_turn else None
 
     # Commands run on the host here and reach any folder. With the sandbox kept on in Full
     # access they don't, and neither do the file tools.
@@ -1799,35 +1875,43 @@ def build_tools(
         and host_file_settings.mode == "off"
         and host_file_settings.filesystem_access == "workspace-write"
     )
+    outside_access = (
+        mode in {"auto", "review"}
+        and can_ask_person
+        and (
+            sys.platform == "darwin"
+            or (
+                subagent_depth == 0
+                and not one_shot_execution
+                and resolved_runtime_kind == RuntimeKind.INTERACTIVE_CHAT
+            )
+        )
+        and not _custom_tools_write_scope_restricted(
+            mode=mode,
+            deny_write_prefixes=deny_write_prefixes,
+            allow_write_globs=allow_write_globs,
+            persona_allow_write_globs=persona_allow_write_globs,
+        )
+    )
+    # Where no folder can be asked for, an owl's routine still reads its owl's own chats.
+    reads_freely = (
+        getattr(surface, "standing_approval", None)
+        if outside_access and not asks_for_folders()
+        else None
+    )
     scoped_access = ScopedAccess(
         root=root,
         settings=host_file_settings,
         approve=_request_action_approval,
-        enabled=(
-            (os.name == "nt" or sys.platform == "darwin")
-            and mode in {"auto", "review"}
-            and can_ask_person
-            and (
-                sys.platform == "darwin"
-                or (
-                    subagent_depth == 0
-                    and not one_shot_execution
-                    and resolved_runtime_kind == RuntimeKind.INTERACTIVE_CHAT
-                )
-            )
-            and not _custom_tools_write_scope_restricted(
-                mode=mode,
-                deny_write_prefixes=deny_write_prefixes,
-                allow_write_globs=allow_write_globs,
-                persona_allow_write_globs=persona_allow_write_globs,
-            )
-        ),
+        enabled=asks_for_folders() and outside_access,
+        reads_freely=reads_freely if callable(reads_freely) else None,
         policy=HostFilePolicy.capture() if full_access_files else host_file_policy,
         full_access=full_access_files,
         record=store.append,
         events_since=store.events_since,
         validate_reuse=_validate_reused_access,
         asks_once_for=_asks_once_for,
+        reads_unasked=_reads_unasked,
     )
     if scoped_access.enabled:
         from .sandbox_access_store import SandboxAccessStore
@@ -1838,7 +1922,7 @@ def build_tools(
     # Preserve each external root's read ledger across operations, never its access
     # approval. A replaced directory gets a new delegate and cannot reuse reads.
     scoped_file_delegates: dict[Any, dict[str, ToolDef]] = {}
-    # New files and deletions the access card already showed, only while their call runs.
+    # Changes the access card already showed, only while their call runs.
     approved_changes: list[Any] = []
     # What an allowed edit left in a file, until its call has ended.
     edited_files: dict[Path, bytes] = {}
@@ -2601,18 +2685,21 @@ def build_tools(
         """``new_document``: it adds a document, or pictures of one just added, and changes nothing."""
         _admit_routine_action(kind, preview, files=files, inputs=(metadata or {}).get("inputs"))
         if kind == "fs_delete" and getattr(surface, "owl_decision_policy", False):
+            if (
+                operation_approved
+                and _task_root is not None
+                and _no_rule_about(
+                    ApprovalRequest(kind=kind, reason="", preview=preview, files=files or []), root
+                )
+            ):
+                return  # A person answered the card that named exactly these files.
             decision = _request_action_approval(
                 ApprovalRequest(
                     kind=kind,
                     reason="Deleting files needs your approval.",
                     preview=preview,
                     files=files or [],
-                    metadata={
-                        **(metadata or {}),
-                        "destructive": True,
-                        "always_ask_person": True,
-                        "mandatory_explicit_approval": True,
-                    },
+                    metadata={**(metadata or {}), **_OWL_DELETE},
                 )
             )
             if not decision.allow:
@@ -2804,7 +2891,8 @@ def build_tools(
                 return None
             # A literal push states a remote write. It keeps the person, as it
             # does on macOS and did here while every Git write kept the person.
-            if tool_name == "shell_run" and writes_a_remote(cmd):
+            # Which tool runs it changes nothing about that.
+            if writes_a_remote(cmd):
                 return None
             # Nothing here can ask for permissions.git_metadata (Full access,
             # a subagent, a one-shot run), and a person can be asked. A Git
@@ -2901,7 +2989,7 @@ def build_tools(
         access_grant=None,
         scoped_execution: bool = False,
     ) -> ExecutionDirectoryIdentity | None:
-        from ..command_review_rules import github_write_reason
+        from ..command_review_rules import github_write_reason, says_only_what_is_unknown
         from ..sandbox_runner import NO_ROUTE_BACKENDS
 
         credential_access = _credential_access(access_grant)
@@ -2976,6 +3064,16 @@ def build_tools(
                 ),
                 remote_unreachable=contained_by in NO_ROUTE_BACKENDS,
             )
+        if remote_write and says_only_what_is_unknown(remote_write):
+            # No second card follows, so this one says what is known to matter, such as a
+            # push or a file with passwords, instead of what isn't known.
+            from ..git_native import writes_a_remote
+
+            remote_write = (
+                "This sends changes to a remote Git repository"
+                if writes_a_remote(cmd)
+                else _known_concern(cmd, dialect) or remote_write
+            )
         if remote_write or inherited_route:
             execution_directory = ExecutionDirectoryIdentity.capture(
                 str((root / cwd).resolve() if cwd else root.resolve())
@@ -3007,6 +3105,10 @@ def build_tools(
             # checks, but do not ask a duplicate mode-level card.
             return execution_directory
         return None
+
+    def _known_concern(cmd: str, dialect) -> str | None:
+        decision = evaluate_shell_command(cmd, dialect=dialect)
+        return f"This command needs a check: {decision.reason}" if decision.needs_confirm else None
 
     # The command the mandatory person card was just answered for with a yes,
     # for the shell handler that asked. An entry lost between two handlers
@@ -3185,6 +3287,7 @@ def build_tools(
                     kind=tool_name,
                     reason=critical
                     or each_time
+                    or _known_concern(cmd, dialect)
                     or "review mode requires confirmation for shell commands",
                     preview=cmd,
                     command=cmd,
@@ -3279,8 +3382,16 @@ def build_tools(
             )
 
         sensitive_reason: str | None = None
-        verify_dialect = _executing_dialect(tool_name="verify_run")
-        for command in commands:
+        # Checks have a sandbox setting of their own, so their shell can be another one.
+        dialects = {_executing_dialect(tool_name="verify_run")}
+        if cfg is not None:
+            dialects.add(verification_dialect(cfg))
+        for command, verify_dialect in (
+            (reading, dialect)
+            for written in commands
+            for dialect in sorted(dialects)
+            for reading in readings_for_rules(written, dialect=dialect)
+        ):
             decision = evaluate_shell_command(command, dialect=verify_dialect)
             # A check has no folder to remove: what --yes cannot answer is refused here.
             if not decision.allowed or not decision.waivable:
@@ -3612,6 +3723,57 @@ def build_tools(
     # Built-in tools this session has but its permission mode holds back for now.
     mode_withheld_tool_names: set[str] = set()
 
+    def _run_in_folder(name: str, identity: Any, args: dict[str, Any]) -> dict[str, Any]:
+        external_root = Path(identity.path)
+        # Reuse the complete file guards, sensitive-file approvals, stale-read
+        # checks and contained worker under the admitted operation root.
+        delegated = scoped_file_delegates.get(identity)
+        if delegated is None:
+            delegated = build_tools(
+                root=external_root,
+                console=console,
+                surface=surface,
+                store=store,
+                mode=mode,
+                yes=yes,
+                cfg=cfg,
+                model_window=model_window,
+                non_interactive=non_interactive,
+                shell_runner=shell_runner,
+                verification_enabled=False,
+                skills_enabled=False,
+                runtime_kind=resolved_runtime_kind,
+                execution_deadline=execution_deadline,
+                approval_reviewer=approval_reviewer,
+                _scoped_file_dispatch=False,
+                _task_root=root,
+                _approved_changes=approved_changes,
+                _edited_files=edited_files,
+                _before_file_mutation=output_checks.before_write,
+            )
+            if len(scoped_file_delegates) >= 32:
+                raise AgentRuntimeError(
+                    "Too many scoped folders in this session; start a new chat."
+                )
+            scoped_file_delegates[identity] = delegated
+        translated = dict(args)
+        for key in ("path", "root_path", "source_path", "destination_path"):
+            if isinstance(translated.get(key), str) and translated[key]:
+                value = Path(translated[key])
+                translated[key] = str(value if value.is_absolute() else root / value)
+        if isinstance(translated.get("paths"), list):
+            translated["paths"] = [str(root / Path(value)) for value in translated["paths"]]
+        identity.check()
+        result = delegated[name].run(translated)
+        result = {**result, "scoped_workspace": str(external_root)}
+        # A relative result belongs to the delegated root, not the chat's
+        # project. Keep that identity unambiguous for UI and completion
+        # evidence consumers without changing the delegated read ledger.
+        for key in ("path", "source_path", "destination_path"):
+            if isinstance(result.get(key), str) and result[key]:
+                result[key] = str(external_root / result[key])
+        return result
+
     def _admitted_external_folder(name: str, args: dict[str, Any]) -> Any:
         """The folder outside the workspace a file tool may use for this call, or None."""
         try:
@@ -3698,7 +3860,7 @@ def build_tools(
                             "note": "This folder isn't in a Git repository, so Git has no state "
                             "or changes to show for it.",
                         }
-                    return _read(args)
+                    return _read_git(args) if name in {"git_diff", "git_history"} else _read(args)
                 if (root / path).is_file() and _sensitive_path_findings([path]):
                     # A search aimed at it is a read, and fs_read asks the person first.
                     raise AgentRuntimeError(
@@ -3721,8 +3883,24 @@ def build_tools(
                 if _task_root is not None:  # a folder outside the project
                     args["without_keys"] = True
                 else:
-                    left.key_folders.clear()  # the project's own are searched like the rest
+                    left.key_folders.clear()  # of the project's own, a search names what it met
                 return {**_read(args), **left_out_notes(left, contents=name != "fs_list")}
+
+            def _read_git(args: dict[str, Any]) -> dict[str, Any]:
+                """Changes, without those of files that may hold secrets. One that is asked for
+                by its path is read like the file itself."""
+                args = {key: value for key, value in args.items() if key != "without_secrets"}
+                if name == "git_history" and str(args.get("mode")).strip().lower() == "log":
+                    return _read(args)  # It shows no contents.
+                from ..tools.git import _resolve_git_path
+
+                named = str(args.get("path") or "").strip()
+                path = _resolve_git_path(root, named) if named else ""
+                if not _sensitive_path_findings([path]):
+                    return _read({**args, "without_secrets": True})
+                _admit_routine_action("fs_read", path, files=[path], access="read")
+                sensitive = guard_sensitive_files("fs_read", files=[path])
+                return _mark_sensitive_result(_read(args), sensitive)
 
             def _read(args: dict[str, Any]) -> dict[str, Any]:
                 public_args = {key: value for key, value in args.items() if isinstance(key, str)}
@@ -3780,7 +3958,6 @@ def build_tools(
                     "network_domains",
                     "private_network_endpoints",
                     "unix_sockets",
-                    "read_files",
                     "environment",
                     "ssh_agent",
                 ):
@@ -3789,9 +3966,15 @@ def build_tools(
                     # Windows MXC takes it for one literal Git command, which
                     # only shell_run sends to the Git job; see its description.
                     permission_schema["properties"].pop("git_metadata")
+                permission_schema["properties"]["read_files"]["description"] = (
+                    WINDOWS_READ_FILES_DESCRIPTION
+                )
             else:
                 for field, note in MACOS_PERMISSION_NOTES.items():
                     permission_schema["properties"][field]["description"] += note
+            if name != "shell_run":
+                # The saved GitHub sign-in is for one literal Git command of shell_run.
+                permission_schema["properties"].pop("github_auth")
             if "git_metadata" in permission_schema["properties"]:
                 permission_schema["properties"]["git_metadata"]["description"] = (
                     git_metadata_description(sys.platform)
@@ -3840,10 +4023,11 @@ def build_tools(
             local_run = run
 
             def dispatch_scoped_file(args: dict[str, Any]) -> dict[str, Any]:
+                args = scoped_access.without_parent_steps(name, args)
                 if mode == "review":
                     written = scoped_access.written_file(name, args)
                     if written is not None:
-                        result = run_in_folder(written.folder, args)
+                        result = _run_in_folder(name, written.folder, args)
                         # Changed meanwhile: what was read is not what was written, so
                         # it is dropped here and asked about like any other file.
                         if written.unchanged():
@@ -3859,7 +4043,7 @@ def build_tools(
                     output_checks.covered([identity.path])
                 try:
                     with output_checks.writing(paths):
-                        result = run_in_folder(identity, args)
+                        result = _run_in_folder(name, identity, args)
                 finally:
                     if approved_change is not None:
                         approved_changes.remove(approved_change)
@@ -3871,57 +4055,6 @@ def build_tools(
                         if name == "fs_write"
                         else edited_files.pop(paths[0].resolve(), None),
                     )
-                return result
-
-            def run_in_folder(identity: Any, args: dict[str, Any]) -> dict[str, Any]:
-                external_root = Path(identity.path)
-                # Reuse the complete file guards, sensitive-file approvals, stale-read
-                # checks and contained worker under the admitted operation root.
-                delegated = scoped_file_delegates.get(identity)
-                if delegated is None:
-                    delegated = build_tools(
-                        root=external_root,
-                        console=console,
-                        surface=surface,
-                        store=store,
-                        mode=mode,
-                        yes=yes,
-                        cfg=cfg,
-                        model_window=model_window,
-                        non_interactive=non_interactive,
-                        shell_runner=shell_runner,
-                        verification_enabled=False,
-                        skills_enabled=False,
-                        runtime_kind=resolved_runtime_kind,
-                        execution_deadline=execution_deadline,
-                        approval_reviewer=approval_reviewer,
-                        _scoped_file_dispatch=False,
-                        _task_root=root,
-                        _approved_changes=approved_changes,
-                        _edited_files=edited_files,
-                        _before_file_mutation=output_checks.before_write,
-                    )
-                    if len(scoped_file_delegates) >= 32:
-                        raise AgentRuntimeError(
-                            "Too many scoped folders in this session; start a new chat."
-                        )
-                    scoped_file_delegates[identity] = delegated
-                translated = dict(args)
-                for key in ("path", "root_path", "source_path", "destination_path"):
-                    if isinstance(translated.get(key), str) and translated[key]:
-                        value = Path(translated[key])
-                        translated[key] = str(value if value.is_absolute() else root / value)
-                if isinstance(translated.get("paths"), list):
-                    translated["paths"] = [str(root / Path(value)) for value in translated["paths"]]
-                identity.check()
-                result = delegated[name].run(translated)
-                result = {**result, "scoped_workspace": str(external_root)}
-                # A relative result belongs to the delegated root, not the chat's
-                # project. Keep that identity unambiguous for UI and completion
-                # evidence consumers without changing the delegated read ledger.
-                for key in ("path", "source_path", "destination_path"):
-                    if isinstance(result.get(key), str) and result[key]:
-                        result[key] = str(external_root / result[key])
                 return result
 
             run = dispatch_scoped_file
@@ -3939,6 +4072,7 @@ def build_tools(
             workspace_run = run
 
             def read_from_admitted_folder(args: dict[str, Any]) -> dict[str, Any]:
+                args = scoped_access.without_parent_steps(name, args)
                 folder = _admitted_external_folder(name, args)
                 if folder is None:
                     return workspace_run(args)
@@ -3968,6 +4102,32 @@ def build_tools(
                     else ""
                 )
             )
+        if _scoped_file_dispatch and scoped_access.reads_freely and name in READING_TOOLS:
+            inside_run = run
+
+            def read_freely(args: dict[str, Any]) -> dict[str, Any]:
+                try:
+                    named = scoped_access.without_parent_steps(name, args)
+                    folder = scoped_access.free_read_folder(name, named)
+                except ConfigError as exc:
+                    raise AgentRuntimeError(
+                        str(exc),
+                        result_payload={
+                            "error": str(exc),
+                            "error_code": "scoped_file_access_refused",
+                        },
+                    ) from exc
+                except (OSError, RuntimeError, ValueError):  # a name no folder can have
+                    folder = None
+                if folder is None:
+                    return inside_run(args)
+                output_checks.covered([folder.path])
+                if name in {"document_operation", "asset_view", "artifact_check"}:
+                    with folder_scope(root, (*allowed_roots(root)[1:], folder.path)):
+                        return inside_run(named)
+                return _run_in_folder(name, folder, named)
+
+            run = read_freely
         tools.append(
             _make_tool_def(
                 name,
@@ -4202,6 +4362,13 @@ def build_tools(
 
         _append_builtin_tool("switch_mode", run=_switch_mode)
 
+    def _change_was_shown(prepared: Any) -> bool:
+        """Whether the access card showed this change of a file that is still the same."""
+        return any(
+            isinstance(item, ChangedFile) and item.prepared == prepared
+            for item in _approved_changes or ()
+        )
+
     def _fs_edit(args: dict[str, Any]) -> dict[str, Any]:
         path = _resolve_workspace_relative_path(
             tool_name="fs_edit",
@@ -4253,7 +4420,10 @@ def build_tools(
             diff = _unified_diff(prepared.original_text, prepared.updated_text, path)
             store.append("diff_preview", {"path": path, "diff": diff[:_MAX_CHANGE_PREVIEW_CHARS]})
             guard_write(
-                "fs_edit", diff[:_MAX_CHANGE_PREVIEW_CHARS] or f"(no diff) {path}", files=[path]
+                "fs_edit",
+                diff[:_MAX_CHANGE_PREVIEW_CHARS] or f"(no diff) {path}",
+                files=[path],
+                operation_approved=_change_was_shown(prepared),
             )
         _guard_host_file_path(path, write=True)
         try:
@@ -4662,7 +4832,8 @@ def build_tools(
                 files=[path],
                 # The access card showed this exact new file. One that is there by now,
                 # or a path that leads elsewhere, is another write and asks for itself.
-                operation_approved=not prepared.precondition.exists
+                operation_approved=_change_was_shown(prepared)
+                or not prepared.precondition.exists
                 and any(
                     isinstance(item, NewFile)
                     and item.path == prepared.path_obj
@@ -4835,6 +5006,9 @@ def build_tools(
                             ),
                         )
                     except DeadlineExhausted:
+                        raise
+                    except CommandCancelledError as exc:
+                        exc.add_note("No picture was made or charged.")
                         raise
                     except Exception as exc:
                         raise AgentRuntimeError(
@@ -6445,11 +6619,19 @@ def build_tools(
         write_directories = guard_verify(commands)
         workspace_services = _workspace_services_before_verification()
         artifact_path = _next_verify_artifact_path()
+        standing: dict[str, str] = {}
+        note_state_before = _pre_command_snapshot_for(root)
+
+        def _before_checks(snapshot: dict[str, str]) -> None:
+            if note_state_before is not None:
+                note_state_before(snapshot)
+            standing.update(snapshot)
+
         result, touched_repo_paths = _run_with_command_mutation_detection(
             root=root,
             enabled=command_mutation_tracking_enabled,
             ignored_paths=command_mutation_ignored_paths,
-            pre_snapshot_sink=_pre_command_snapshot_for(root),
+            pre_snapshot_sink=_before_checks,
             post_snapshot_sink=_post_command_snapshot_for(root),
             operation=lambda: _with_write_directory_checks(
                 write_directories,
@@ -6475,6 +6657,17 @@ def build_tools(
             ),
         )
         payload = verify_run_result_to_payload(root=root, result=result)
+        if any(item.local_port_refused for item in result.command_results):
+            payload["local_port_note"] = (
+                "The sandbox closes the ports of this computer to a check, which can be why a "
+                "connection failed here. A test that failed for that says nothing about the "
+                "project or its server; any other failure counts."
+                + (
+                    " Run the command again with shell_run and permissions.local_preview=true."
+                    if scoped_access.enabled
+                    else " Say that this part could not be checked here."
+                )
+            )
         # The 400-character output preview is for presentation, not baseline
         # evidence. Parse each full executed result before discarding its text.
         for item, command_payload in zip(
@@ -6525,6 +6718,7 @@ def build_tools(
                 root=root,
                 touched_repo_paths=touched_repo_paths,
                 command_was_verification=True,
+                standing_before=standing,
             )
             payload.update(mutation_metadata)
             material_touched_repo_paths = list(
@@ -6609,7 +6803,9 @@ def build_tools(
             run=_verify_run,
             model_description=(
                 f"{_BUILTIN_MODEL_DESCRIPTIONS['verify_run']} It has no access outside this "
-                "workspace: check a folder elsewhere with shell_run, using cwd and permissions."
+                "workspace: check a folder elsewhere with shell_run, using cwd and permissions. "
+                "Nor to local ports: run tests that start a server with shell_run and "
+                "permissions.local_preview=true."
                 if scoped_access.enabled
                 else None
             ),
@@ -6750,7 +6946,7 @@ def build_tools(
             )
         )
         requested_before = file_metadata.observe(set(requested_files.values()))
-        standing: set[str] = set()
+        standing: dict[str, str] = {}
 
         note_state_before = _pre_command_snapshot_for(root)
 
@@ -6787,6 +6983,9 @@ def build_tools(
                         "capture_pipeline_status": _evidence_v2_enabled(cfg),
                         "cancel_check": cancel_check,
                         "timeout_guidance": shell_run_timeout_guidance(shell_timeout_s),
+                        "dialect": _executing_dialect(
+                            access_grant, scoped_execution=has_scoped_access
+                        ),
                         **({"git_whole_metadata": True} if whole_git_metadata else {}),
                     },
                 )
@@ -6831,6 +7030,7 @@ def build_tools(
                     root=root,
                     touched_repo_paths=touched_repo_paths,
                     command_was_verification=False,
+                    standing_before=standing,
                 )
             )
         if office_originals is not None:
@@ -7001,6 +7201,9 @@ def build_tools(
         snapshot: ProcessOutputSnapshot,
         max_bytes: int | None = None,
     ) -> dict[str, Any]:
+        from ..sensitive_paths import secret_files_note
+        from ..tools.shell import SECRET_CHANGES_NOTE
+
         lines: list[dict[str, Any]] = []
         output_truncated_by_max_bytes = False
         remaining_bytes = max_bytes if max_bytes is not None else None
@@ -7029,6 +7232,7 @@ def build_tools(
             "dropped_lines": snapshot.dropped_lines,
             "runtime_s": round(snapshot.runtime_s, 3),
             "total_bytes": snapshot.total_bytes,
+            **secret_files_note(snapshot.secret_files, instead=SECRET_CHANGES_NOTE),
         }
         if output_truncated_by_max_bytes:
             payload["output_truncated_by_max_bytes"] = True
@@ -7349,6 +7553,11 @@ def build_tools(
                     cmd=cmd,
                     cwd=cwd_path,
                     root=root,
+                    dialect=_executing_dialect(
+                        access_grant,
+                        tool_name="shell_background",
+                        scoped_execution=has_scoped_access,
+                    ),
                     **scoped_start,
                 )
             except TerminalLimitError as exc:
@@ -7890,6 +8099,7 @@ def build_tools(
                     int(args["start_line"]) if args.get("start_line") is not None else None
                 ),
                 end_line=(int(args["end_line"]) if args.get("end_line") is not None else None),
+                **({"without_secrets": True} if args.get("without_secrets") else {}),
             ),
         )
 
@@ -8561,7 +8771,11 @@ def build_tools(
                                 "dispatch_state": "not_dispatched",
                             },
                         )
-                    asks = effect == "asks" or bool(owl_risk)
+                    # An owl reviews every app call, a read too, but only a change asks every
+                    # time: a read follows the owl's approval level, as the person chose (at Full
+                    # access it runs without a card; at Ask they can allow it from now on). A
+                    # read is a hint that only reads and names no change (plugin_hub.py).
+                    asks = effect == "asks"
                     preview_args = json.dumps(redact_secrets(args), ensure_ascii=False)
                     decision = _request_action_approval(
                         ApprovalRequest(
@@ -8570,6 +8784,9 @@ def build_tools(
                                 f"{_catalog['name']}: this action can change things in your account"
                                 " or reach other people, so it asks you before every call."
                                 if asks
+                                else f"{_catalog['name']}: this action only reads, so it follows"
+                                " your approval level."
+                                if effect == "read"
                                 else f"{_catalog['name']}: this action says it only reads; Alysis"
                                 " hasn't tested this app yet, so it follows your approval mode."
                             ),
@@ -8590,6 +8807,7 @@ def build_tools(
                                 "mcp_server_id": _catalog["server_id"],
                                 "mcp_tool_id": _tool["name"],
                                 "destructive": destructive or owl_risk == "destructive",
+                                "server_says_read_only": effect != "asks",
                                 **(
                                     {"connector_risk": owl_risk, "unverified_connector": True}
                                     if owl_policy
@@ -8666,12 +8884,14 @@ def build_tools(
                         _catalog, _tool["name"], result, read_only=effect in {"read", "own_change"}
                     )
                     # The broker's pure read hint on an untested app still requires
-                    # authorization above. Keep clipped observations scoped to the
-                    # same mount so a later complete read can replace them.
+                    # authorization above. Once allowed, what it returned is what the owl saw,
+                    # as a tested app's read is: also a reply cut short or without its media,
+                    # which tells the owl so (connector_results.py), since a read changes
+                    # nothing to confirm. An error, an unreported outcome or another account's
+                    # reply is no observation.
                     bound = _catalog.get("connection_id")
-                    if (
-                        effect == "own_change"
-                        and hub_apps.is_hub_connection_id(bound)
+                    answered = (
+                        hub_apps.is_hub_connection_id(bound)
                         and (
                             not bound.startswith("added-")
                             or bound == f"added-{_catalog['catalog_id']}"
@@ -8680,9 +8900,11 @@ def build_tools(
                         and result.outcome_reported
                         and result.is_error is False
                         and evidence.get("completeness") in (None, "partial")
-                        and "omitted" not in evidence
-                    ):
+                    )
+                    if answered and effect == "own_change":
                         return hub_apps.ApprovedHubRead(evidence, scope=_scope)
+                    if answered and effect == "asks":
+                        return hub_apps.AnsweredHubStep(evidence)
                     return evidence
                 return wrap_connector_result(
                     _catalog,
@@ -8789,7 +9011,9 @@ def build_tools(
                         "status": "tool_unavailable",
                         "tool": binding.tool_alias,
                         "reason": "You have no computer of your own in this turn, so there is "
-                        "nowhere to run a command. Nothing was run. Carry on with your other tools.",
+                        "nowhere to run a command. Nothing was run. Carry on with your other tools. "
+                        "If the request can't be done without one, tell the person so plainly, "
+                        "with what would make it possible.",
                     }
                 if host_tool and server_id == "agents" and holds_quiet_code(args):
                     # What an owl saves or sends here, a routine's instruction first of all, is
@@ -8971,6 +9195,19 @@ def build_tools(
                 every_call = not (by_request or host_action or host_asks) and (
                     rule == "every_call" or declared == "asks" or bool(owl_risk)
                 )
+                if missing := [
+                    name
+                    for name in getattr(binding, "needed_arguments", ())
+                    if mode != "readonly"
+                    and not (by_request or host_action or host_asks)
+                    and name not in args
+                ]:
+                    # The tool can't take this call, so nobody is asked to allow it.
+                    raise AgentRuntimeError(
+                        f"This call lacks what the tool requires: {', '.join(missing)}. "
+                        "Nothing was done.",
+                        result_payload={"dispatch_state": "not_dispatched"},
+                    )
                 reviewed_args = redact_secrets(args)
                 if (
                     host_tool
@@ -9069,6 +9306,7 @@ def build_tools(
                             "destructive": destructive or owl_risk == "destructive",
                             **({"connector_risk": owl_risk or "warning"} if owl_policy else {}),
                             **({"unverified_connector": True} if unverified else {}),
+                            **({"reviewed_connector": True} if operation is not None else {}),
                             **({"owl_schedule_preview": preview} if preview else {}),
                             # What the server declares for people, so a host's prompt can say
                             # what the call does in plain words instead of the tool's id.
@@ -9207,7 +9445,9 @@ def build_tools(
                             bound_binding, "requested_result_summary", False
                         ),
                         "compact_parameters_for_model": True,
-                        "model_description_max_chars": 1000,
+                        # The tools a host mounts for its session are few and say at their end what
+                        # a call must not do: a longer one keeps that part.
+                        "model_description_max_chars": 1300 if schema_up_front else 1000,
                     },
                 )
             )

@@ -56,6 +56,7 @@ from .output_limit import (
     gemini_reply_hit_output_limit,
     inline_media_estimate,
     plan_limited_output,
+    room_for_reply,
 )
 from .protocols import GEMINI_GENERATE_CONTENT_PROTOCOL, reasoning_trace_callback
 from .provider_defaults import DEFAULT_LLM_NO_PROGRESS_SECONDS
@@ -2405,7 +2406,9 @@ class GeminiGenerateContentClient(DeclaredOutputLimit):
             window, output = catalog.get("context_window_tokens"), catalog.get("max_output_tokens")
             if not window or not output:
                 raise LLMError("Missing native Gemini generation allowance")
-            max_tokens = min(output, window - full_input_estimate_tokens)
+            max_tokens = min(
+                output, room_for_reply(self, output, full_input_estimate_tokens, window)
+            )
         if max_tokens is not None:
             generation_config["maxOutputTokens"] = fit_request_output(
                 self, int(max_tokens), full_input_estimate_tokens

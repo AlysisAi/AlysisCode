@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import glob
 import json
 import os
@@ -16,6 +17,11 @@ from typing import Any
 
 from .branding import env_get
 from .check_programs import is_test_program_family, no_test_ran
+from .closed_local_ports import (
+    closes_local_ports,
+    names_a_refused_local_port,
+    times_out_where_a_program_listens,
+)
 from .command_text import decode_command_output
 from .config import (
     AppConfig,
@@ -50,9 +56,16 @@ from .sandbox_runner import (
     HostShellRunner,
     build_shell_runner_from_settings,
     execution_scope_fingerprint,
+    select_shell_sandbox_backend,
     with_closed_stdin,
 )
-from .sandbox_settings import permission_mode_sandbox, resolve_shell_sandbox_settings
+from .sandbox_settings import (
+    permission_mode_sandbox,
+    resolve_shell_sandbox_settings,
+    sandbox_mode_over_environment,
+    stricter_sandbox_mode,
+)
+from .shell_command_lexer import ShellDialect
 from .verification_command_analysis import (
     VerificationCommandEvidentiaryCapability,
     VerificationCommandStatus,
@@ -73,7 +86,9 @@ from .verification_contract import (
 from .verification_failure_summary import summarize_verification_failure
 from .windows_verification_command import (
     is_windows_verifier_command,
-    quote_windows_verifier_parts,
+    join_command,
+    spelled_for_windows,
+    split_literal_windows_command,
 )
 from .workspace_context import WorkspaceContext, WorkspaceContextError, resolve_workspace_context
 
@@ -169,6 +184,7 @@ _VERIFY_PYTEST_ENTRYPOINTS = {"pytest", "py.test"}
 _VERIFY_EXECUTION_LAYER_ERROR_MARKERS = (
     "command not found",
     "not recognized as an internal or external command",
+    "commandnotfoundexception",
     "permission denied",
     "no such file or directory",
     "cannot execute",
@@ -364,6 +380,9 @@ class VerifyCommandResult:
     host_launcher_unavailable: bool = False
     execution_context: str | None = None
     verification_execution_scope: str | None = None
+    # The sandbox, which opens no port of this computer to a check, refused one to the program.
+    # Something else can have failed as well, so the check stays failed.
+    local_port_refused: bool = False
 
     @property
     def status(self) -> VerificationCommandStatus:
@@ -465,6 +484,17 @@ class VerifyRunResult:
             if skipped:
                 return f"verification passed ({passed}/{total}); skipped: {', '.join(skipped)}"
             return f"verification passed ({passed}/{total})"
+        missing = [
+            item.command
+            for item in self.command_results
+            if not item.ok and item.non_execution_reason == "execution_layer_failure"
+        ]
+        if len(missing) == len(self.failed_commands):
+            # Nothing was tested, which says nothing about the work. It is no pass either.
+            return (
+                f"verification could not run ({passed}/{total}); "
+                f"its program or module was not found or could not start: {', '.join(missing)}"
+            )
         return f"verification failed ({passed}/{total}); failed: {', '.join(self.failed_commands)}"
 
 
@@ -1955,7 +1985,10 @@ def assess_verification_command_execution(
 ) -> VerificationExecutionAssessment:
     analysis = analyze_verification_command(command, trusted=True)
     family = analysis.command_family
-    if is_execution_layer_failure(exit_code=exit_code, output=output):
+    # Without the module nothing ran, also where the shell around it ends with 0.
+    if is_execution_layer_failure(
+        exit_code=exit_code, output=output
+    ) or _python_lacks_the_checks_module(command, output=output):
         return VerificationExecutionAssessment(
             real_execution=False,
             non_execution_reason="execution_layer_failure",
@@ -2059,8 +2092,98 @@ def assess_verification_command_execution(
     return VerificationExecutionAssessment(real_execution=True)
 
 
-def _build_pytest_module_fallback_command(command: str) -> str | None:
-    parts = _split_shell_command_parts(command)
+def verification_dialect(cfg: AppConfig) -> ShellDialect:
+    """The shell that ``run_task_verification`` gives its commands to."""
+    if os.name != "nt":
+        return "posix"
+    mode = resolve_verify_sandbox_mode(cfg)
+    if mode == "off":
+        return "cmd"
+    try:
+        settings = replace(resolve_shell_sandbox_settings(cfg), mode=mode)
+        backend = select_shell_sandbox_backend(settings).backend
+    except ConfigError:
+        # Nothing will run; the run itself says why.
+        return "powershell"
+    return "cmd" if backend == "host" else "powershell"
+
+
+def _command_words(command: str, dialect: ShellDialect) -> list[str] | None:
+    if dialect == "posix":
+        return _split_shell_command_parts(command)
+    return split_literal_windows_command(command, dialect=dialect)
+
+
+def _starts_here(environment: Path, program: Path) -> bool:
+    """Whether the environment's Python can start on this computer, by what its files say.
+
+    After Python was upgraded or removed, or a project was copied from another computer, the files
+    are there and nothing starts. That looks like a failed test, so such a Python isn't tried.
+    """
+    if not (program.is_file() and os.access(program, os.X_OK)):
+        return False
+    settings = (environment / "pyvenv.cfg").read_text(encoding="utf-8", errors="replace")
+    for line in settings.splitlines():
+        key, _, value = line.partition("=")
+        if key.strip().casefold() == "home":
+            # The Python it was made from. On Windows that one is started; elsewhere the program is
+            # a link to it, which was followed above.
+            home = Path(value.strip())
+            return os.path.lexists(home / program.name if program.suffix else home)
+    return False
+
+
+def _project_python(root: Path, words: list[str], *, dialect: ShellDialect) -> str | None:
+    """The Python of the project's own environment, relative to ``root``.
+
+    ``pyvenv.cfg`` marks such an environment whatever its folder is called. The project can also
+    lie in a folder of ``root``, which the check then names.
+    """
+    program = Path("bin", "python") if dialect == "posix" else Path("Scripts", "python.exe")
+    base = root.resolve()
+    folders = [base]
+    for word in words:
+        # Not every word is a path: one can be too long for a name, or hold what none may.
+        with contextlib.suppress(OSError, ValueError):
+            named = (base / word).resolve()
+            folders += [
+                folder
+                for folder in (named, *named.parents)
+                if folder.is_relative_to(base) and folder.is_dir()
+            ]
+    for folder in dict.fromkeys(folders):
+        with contextlib.suppress(OSError):
+            for marker in sorted(folder.glob("*/pyvenv.cfg")):
+                environment = marker.parent
+                if environment.resolve().is_relative_to(base) and _starts_here(
+                    environment, environment / program
+                ):
+                    return str((environment / program).relative_to(base))
+    return None
+
+
+def _fallback_pythons(root: Path, command: str, *, dialect: ShellDialect) -> list[str]:
+    """Where to look for a pytest that is no program of its own, the likeliest first."""
+    # A project with an environment of its own has its pytest and its libraries there.
+    own = _project_python(root, _command_words(command, dialect) or [], dialect=dialect)
+    return [*([own] if own else []), _usual_python(dialect)]
+
+
+def _usual_python(dialect: ShellDialect) -> str:
+    # The Windows sandbox has the person's Python, or the engine's, under the plain name.
+    return "python" if dialect == "powershell" else sys.executable
+
+
+def _in_plain_words(command: str, dialect: ShellDialect) -> str:
+    """One program call as the judgement of a check reads it, whatever shell it is spelled for."""
+    words = None if dialect == "posix" else _command_words(command, dialect)
+    return shlex.join(words) if words else command
+
+
+def _pytest_module_words(
+    command: str, *, dialect: ShellDialect, python: str | None = None
+) -> list[str] | None:
+    parts = _command_words(command, dialect)
     if not parts:
         return None
 
@@ -2077,8 +2200,21 @@ def _build_pytest_module_fallback_command(command: str) -> str | None:
     if entrypoint not in _VERIFY_PYTEST_ENTRYPOINTS:
         return None
 
-    fallback_tokens = [*env_prefix, sys.executable, "-m", "pytest", *parts[idx + 1 :]]
-    return shlex.join(fallback_tokens)
+    python = python or _usual_python(dialect)
+    return [*env_prefix, python, "-m", "pytest", *parts[idx + 1 :]]
+
+
+def _build_pytest_module_fallback_command(
+    command: str, *, dialect: ShellDialect = "posix", python: str | None = None
+) -> str | None:
+    words = _pytest_module_words(command, dialect=dialect, python=python)
+    if words is None:
+        return None
+    if _is_env_assignment_token(words[0]):
+        with_settings = shlex.join(words)
+        spelled = spelled_for_windows(with_settings, dialect=dialect)
+        return None if dialect != "posix" and spelled == with_settings else spelled
+    return join_command(words, dialect=dialect)
 
 
 def _token_has_shell_glob(token: str) -> bool:
@@ -2099,9 +2235,19 @@ def glob_expansion_may_yield_git(command: str) -> bool:
     return _token_has_shell_glob(parts[0]) or Path(parts[0]).name.lower() in {"git", "git.exe"}
 
 
-def _expand_verification_command_globs(command: str, *, root: Path) -> str:
-    parts = _split_shell_command_parts(command)
+def _expand_verification_command_globs(
+    command: str, *, root: Path, dialect: ShellDialect = "posix"
+) -> str:
+    parts = _command_words(command, dialect)
     if not parts:
+        return command
+    if dialect != "posix" and (
+        Path(parts[0]).name.lower() in {"git", "git.exe"}
+        or _is_env_assignment_token(parts[0])
+        or _token_has_shell_glob(parts[0])
+    ):
+        # Git reads its patterns itself. A setting in front is no program, and which program runs
+        # is never left to the files that lie there.
         return command
 
     root_abs = root.resolve()
@@ -2141,8 +2287,8 @@ def _expand_verification_command_globs(command: str, *, root: Path) -> str:
     if not changed:
         return command
     if is_windows_verifier_command(command):
-        return quote_windows_verifier_parts(expanded_parts)
-    return shlex.join(expanded_parts)
+        dialect = "cmd" if dialect == "cmd" else "powershell"
+    return join_command(expanded_parts, dialect=dialect) or command
 
 
 def is_execution_layer_failure(*, exit_code: int, output: str) -> bool:
@@ -2156,8 +2302,30 @@ def is_execution_layer_failure(*, exit_code: int, output: str) -> bool:
     return (
         "/bin/sh:" in lowered
         or "not recognized as an internal or external command" in lowered
+        # PowerShell's own name for it, the same in every language of Windows.
+        or "commandnotfoundexception" in lowered
         or "cannot execute" in lowered
     )
+
+
+def _python_lacks_the_checks_module(command: str, *, output: str) -> bool:
+    """Whether ``python -m <module>`` ended because that Python has no such module.
+
+    Python says so itself, in English on every system, as ``<python>: No module named <module>``.
+    That is all such a run prints. The same words inside the report of a test are its own output,
+    and a module that the tests miss is named in quotes: those tests did run.
+    """
+    words = _split_shell_command_parts(command) or []
+    if "-m" not in words[:-1]:
+        return False
+    module = words[words.index("-m") + 1]
+    text = str(output or "").strip()
+    if re.fullmatch(rf"[^\n]*: No module named {re.escape(module)}", text):
+        return True
+    # Windows PowerShell 5.1 puts what a program writes to its error stream into a record of its
+    # own: the program's name in front, the text broken at the window's width, the place after it.
+    record = re.match(r"(?ims)[^\n:]*python[\w.]* : (.*?)^\s*\+ .*NativeCommandError", text)
+    return record is not None and f":Nomodulenamed{module}" in "".join(record[1].split())
 
 
 def _is_pytest_entrypoint_import_failure(*, command: str, output: str) -> bool:
@@ -2324,6 +2492,8 @@ def verify_run_result_to_payload(
             command_payload["non_execution_reason"] = item.non_execution_reason
         if item.host_launcher_unavailable:
             command_payload["host_launcher_unavailable"] = True
+        if item.local_port_refused:
+            command_payload["local_port_refused"] = True
         if item.execution_context:
             command_payload["execution_context"] = item.execution_context
         if item.verification_execution_scope is not None:
@@ -2913,6 +3083,8 @@ def resolve_verify_sandbox_mode(cfg: AppConfig) -> str:
         field_name="ALYSIS_VERIFY_SANDBOX_MODE",
         default=mode,
     )
+    if policy is not None and sandbox_mode_over_environment(cfg):
+        mode = stricter_sandbox_mode(mode, policy.mode)
     return mode
 
 
@@ -2962,7 +3134,14 @@ def run_task_verification(
     process_group_registry: ProcessGroupRegistry | None = None,
     cancel_check: Callable[[], bool] | None = None,
     before_command_launch: Callable[[], None] | None = None,
+    as_written: bool = False,
 ) -> VerifyRunResult:
+    """Run ``commands`` one after another.
+
+    ``as_written`` hands them to the shell unchanged: no file names put in for patterns, and no
+    second try in another form. The caller then judges the result: whether the text looks like a
+    test program is not asked.
+    """
     from .agent.scoped_access import ExecutionDirectoryIdentity
 
     execution_directory = ExecutionDirectoryIdentity.capture(str(root.resolve()))
@@ -2997,7 +3176,9 @@ def run_task_verification(
         else None
     )
     runner_build_error: str | None = None
+    closing_backend: str | None = None
     failure_category: FailureCategory | None = None
+    dialect = verification_dialect(effective_cfg)
     pytest_cache_path = root / ".pytest_cache"
     pytest_cache_snapshot = _snapshot_path(pytest_cache_path)
     try:
@@ -3005,6 +3186,9 @@ def run_task_verification(
             try:
                 base_settings = resolve_shell_sandbox_settings(effective_cfg)
                 verify_settings = replace(base_settings, mode=verify_sandbox_mode)
+                backend = select_shell_sandbox_backend(verify_settings).backend
+                if closes_local_ports(verify_settings, backend):
+                    closing_backend = backend
                 runner = with_closed_stdin(
                     build_shell_runner_from_settings(
                         verify_settings,
@@ -3019,7 +3203,15 @@ def run_task_verification(
 
         for idx, command in enumerate(commands, start=1):
             _raise_if_cancelled(cancel_check)
-            effective_command = _expand_verification_command_globs(command, root=root)
+            expanded = (
+                command
+                if as_written
+                else _expand_verification_command_globs(command, root=root, dialect=dialect)
+            )
+            effective_command = (
+                command if as_written else spelled_for_windows(expanded, dialect=dialect)
+            )
+            judged_command = _in_plain_words(expanded, dialect)
             initial_execution = _run_verify_command_once(
                 command=effective_command,
                 root=root,
@@ -3037,11 +3229,13 @@ def run_task_verification(
             fallback_used = False
             fallback_reason: str | None = None
 
-            fallback_command = _build_pytest_module_fallback_command(command)
+            # A POSIX shell fills patterns in by itself; Python on Windows does not.
+            fallback_source = command if dialect == "posix" else expanded
             if (
                 runner_build_error is None
+                and not as_written
                 and not initial_execution.admission_refused
-                and fallback_command
+                and _build_pytest_module_fallback_command(fallback_source, dialect=dialect)
                 and (
                     is_execution_layer_failure(
                         exit_code=initial_execution.exit_code,
@@ -3050,29 +3244,47 @@ def run_task_verification(
                     or _is_pytest_entrypoint_import_failure(command=command, output=output)
                 )
             ):
-                fallback_used = True
-                fallback_reason = "pytest_entrypoint_unavailable"
-                effective_command = fallback_command
-                fallback_execution = _run_verify_command_once(
-                    command=fallback_command,
-                    root=root,
-                    runner=runner,
-                    runner_build_error=runner_build_error,
-                    timeout_s=timeout_s,
-                    cancel_check=cancel_check,
-                    before_command_launch=check_launch_directory,
-                )
-                exit_code = fallback_execution.exit_code
-                stdout = fallback_execution.stdout
-                stderr = fallback_execution.stderr
-                output = fallback_execution.output
-                final_execution = fallback_execution
+                for python in _fallback_pythons(root, fallback_source, dialect=dialect):
+                    fallback_command = _build_pytest_module_fallback_command(
+                        fallback_source, dialect=dialect, python=python
+                    )
+                    if fallback_command is None:
+                        # This shell can't be given the path as one word.
+                        continue
+                    fallback_used = True
+                    fallback_reason = "pytest_entrypoint_unavailable"
+                    effective_command = fallback_command
+                    judged_command = shlex.join(
+                        _pytest_module_words(fallback_source, dialect=dialect, python=python) or []
+                    )
+                    final_execution = _run_verify_command_once(
+                        command=fallback_command,
+                        root=root,
+                        runner=runner,
+                        runner_build_error=runner_build_error,
+                        timeout_s=timeout_s,
+                        cancel_check=cancel_check,
+                        before_command_launch=check_launch_directory,
+                    )
+                    exit_code = final_execution.exit_code
+                    stdout = final_execution.stdout
+                    stderr = final_execution.stderr
+                    output = final_execution.output
+                    if final_execution.admission_refused or not _python_lacks_the_checks_module(
+                        judged_command, output=output
+                    ):
+                        break
 
             execution_assessment = assess_verification_command_execution(
-                command=effective_command,
+                command=judged_command,
                 exit_code=exit_code,
                 output=output,
             )
+            if as_written and execution_assessment.non_execution_reason != (
+                "execution_layer_failure"
+            ):
+                # The caller judges what its command showed; its text is no test program's.
+                execution_assessment = VerificationExecutionAssessment(real_execution=None)
             if final_execution.host_launcher_unavailable:
                 execution_assessment = VerificationExecutionAssessment(
                     real_execution=False, non_execution_reason="host_launcher_unavailable"
@@ -3095,6 +3307,13 @@ def run_task_verification(
                 host_launcher_unavailable=final_execution.host_launcher_unavailable,
                 execution_context=final_execution.execution_context,
                 verification_execution_scope=execution_scope_fingerprint(runner),
+                local_port_refused=(
+                    exit_code != 0
+                    and (
+                        names_a_refused_local_port(output, closing_backend)
+                        or times_out_where_a_program_listens(output, closing_backend)
+                    )
+                ),
             )
             results.append(result)
             if failure_category is None and (

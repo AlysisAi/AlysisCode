@@ -960,6 +960,14 @@
       "bridge_only_rationale": "The desktop chat engine pool consumes this lifecycle receipt. VS Code has the typed client method but no session-retirement UI route."
     },
     {
+      "id": "ide.method.session_prepare",
+      "surface": "ide_bridge_method",
+      "name": "session.prepare",
+      "status": "implemented_in_bridge_only",
+      "rationale": "An engine started before it is needed loads what its first session needs, so that session opens sooner. It changes nothing and is never required.",
+      "bridge_only_rationale": "The desktop chat engine pool asks for it. VS Code starts its engine for a session it opens at once, where loading ahead gains nothing."
+    },
+    {
       "id": "ide.method.bridge_shutdown",
       "surface": "ide_bridge_method",
       "name": "bridge.shutdown",

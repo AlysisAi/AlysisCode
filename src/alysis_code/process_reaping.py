@@ -49,6 +49,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -776,6 +777,23 @@ class Preparation:
     longest_s: float
 
 
+def _give_input(process: subprocess.Popen[Any], data: bytes | str) -> None:
+    """Hand ``data`` to the process while ``communicate`` reads what it says.
+
+    ``communicate`` itself sends the rest of a long input only in its first call: after a
+    timeout, later calls on Linux and macOS leave the process waiting for it for good. On
+    Windows the first call returns only when all of it has been taken.
+    """
+    stdin, process.stdin = process.stdin, None
+
+    def give() -> None:
+        # As in communicate: a process may end, or be ended, without taking all of it.
+        with suppress(OSError), stdin:
+            stdin.write(data)
+
+    threading.Thread(target=give, name="alysis-command-input", daemon=True).start()
+
+
 def communicate_until_cancelled(
     process: subprocess.Popen[Any],
     *,
@@ -792,8 +810,8 @@ def communicate_until_cancelled(
     so the wait is taken in slices of :data:`CANCEL_CHECK_INTERVAL_SECONDS`. Raises
     :class:`subprocess.TimeoutExpired` when ``timeout`` runs out, as ``communicate``
     does, and :class:`CommandCancelledError` once ``cancel_check`` returns true.
-    Neither stops the process; the caller does. Optional stdin is supplied only
-    to the first communicate call; retries continue that same request.
+    Neither stops the process; the caller does. ``input`` is given once, and only after
+    ``cancel_check`` was false: a process stopped before that never learns what to do.
 
     ``timeout`` is time the computer was awake: on Windows its clock goes on while it
     sleeps, and a command that slept as well has not used that time.
@@ -818,6 +836,9 @@ def communicate_until_cancelled(
         looked_at = time.monotonic()
         if cancel_check():
             raise CommandCancelledError(process.args)
+        if input is not None:
+            _give_input(process, input)
+            input = None
         if preparation is not None and preparation.started():
             preparation = None
             deadline = None if timeout is None else time.monotonic() + timeout
@@ -825,10 +846,7 @@ def communicate_until_cancelled(
         if deadline is not None:
             step = min(step, max(0.0, deadline - time.monotonic()))
         try:
-            if input is None:
-                return process.communicate(timeout=step)
-            first_input, input = input, None
-            return process.communicate(input=first_input, timeout=step)
+            return process.communicate(timeout=step)
         except subprocess.TimeoutExpired as exc:
             missed = time.monotonic() - looked_at - step
             if deadline is not None and missed > _SLEPT_SECONDS:
@@ -870,12 +888,15 @@ def run_patiently(
 ) -> subprocess.CompletedProcess[bytes]:
     """``subprocess.run(capture_output=True)`` for a small helper program, with a patient limit.
 
+    Output too large for the memory can go to a file, given as ``stdout``.
+
     It ends at once when the command it prepares is stopped
     (:func:`patient_wait.stopping_with`). The program and what it started are
     ended before this raises, and its output can't hold the caller up.
     """
     popen_kwargs.setdefault("stdin", subprocess.DEVNULL if input is None else subprocess.PIPE)
-    process = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs)
+    popen_kwargs.setdefault("stdout", subprocess.PIPE)
+    process = subprocess.Popen(args, stderr=subprocess.PIPE, **popen_kwargs)
     try:
         with patiently(limit):
             stdout, stderr = communicate_until_cancelled(

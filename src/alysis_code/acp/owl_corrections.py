@@ -27,7 +27,7 @@ class OwlCorrections:
         return batch
 
     def accept(self, session, prompt, engine, params: dict[str, Any], call) -> bool:
-        from ..private_text import holds_private_text
+        from ..private_text import holds_key
 
         owl = prompt.owl
         send_id = params.get("sendId")
@@ -41,7 +41,7 @@ class OwlCorrections:
             or not isinstance(text, str)
             or not text.strip()
             or len(text) > MAX_STEER_MESSAGE_CHARS
-            or holds_private_text(text)
+            or holds_key(text)
         ):
             return False
         text = text.strip()

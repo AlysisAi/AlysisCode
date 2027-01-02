@@ -222,6 +222,27 @@ def test_credits_that_ran_out_during_an_outage_pause_the_computer_when_billing_r
     assert actions == ["pause"]
 
 
+def test_a_computer_that_another_session_meters_is_left_alone():
+    # As the billing database answers a session that a newer one of the same computer ended:
+    # a new version of the service took the computer up beside the one that metered it.
+    actions, requests = [], []
+
+    def request(operation, **kwargs):
+        requests.append(operation)
+        return {"can_run": False, "reason": "ended"}
+
+    session = BillingSession(
+        SimpleNamespace(request=request),
+        BOT,
+        lambda: actions.append("pause"),
+        running=lambda: True,
+    )
+    beats(session, 5)
+    assert actions == [] and not session.active
+    session.close()
+    assert requests == ["tick"]
+
+
 def test_stop_still_completes_when_final_billing_receipt_is_unavailable():
     def request(*args, **kwargs):
         raise BillingUnavailable("unavailable")

@@ -11,6 +11,7 @@ import pytest
 from typer.testing import CliRunner
 
 from alysis_code.cli import app
+from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
 from alysis_code.llm.cache_capabilities import resolve_effective_cache_capability
 from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
 from alysis_code.llm.openai_responses import _responses_reasoning
@@ -33,6 +34,8 @@ CURRENT_MODELS = (
     ("openai", "gpt-6.2-sol", 1_050_000, 128_000, ALL_FIVE, "medium"),
     # Sonnet 5.5 can skip up-front thinking ("between tools") at high effort or below.
     ("anthropic", "claude-sonnet-5-5", 1_128_000, 128_000, ("between_tools", *ALL_FIVE), "high"),
+    # Sonnet 5.6 (2026-12-21) always thinks.
+    ("anthropic", "claude-sonnet-5-6", 1_128_000, 128_000, ALL_FIVE, "medium"),
     ("anthropic", "claude-fable-5-2", 1_128_000, 128_000, ALL_FIVE, "high"),
     ("gemini", "gemini-4-neon", 1_048_576, 1_048_576, GEMINI_4_WITH_XHIGH, "high"),
     ("gemini", "gemini-4-hydrogen", 1_048_576, 1_048_576, GEMINI_4_WITH_XHIGH, "high"),
@@ -204,14 +207,78 @@ def test_always_reasoning_openai_models_refuse_reasoning_off_in_plain_words(mode
     ) == {"effort": "none"}
 
 
-@pytest.mark.parametrize("model", ("claude-fable-5-2", "claude-sonnet-5-5"))
+@pytest.mark.parametrize("model", ("claude-fable-5-2", "claude-sonnet-5-5", "claude-sonnet-5-6"))
 def test_new_claude_models_never_get_a_forced_tool_choice_while_thinking(model):
     contract = reasoning_contract_for("anthropic", model)
     assert contract.accepts_tool_choice_while_reasoning is False
 
 
-def test_fable_5_2_cannot_turn_thinking_off():
-    assert reasoning_contract_for("anthropic", "claude-fable-5-2").off == OFF_IMPOSSIBLE
+@pytest.mark.parametrize(
+    "provider,model",
+    (
+        ("anthropic", "claude-fable-5-2"),
+        ("anthropic", "claude-sonnet-5-6"),
+        ("openrouter", "anthropic/claude-sonnet-5.6"),
+    ),
+)
+def test_a_claude_model_that_always_thinks_cannot_turn_thinking_off(provider, model):
+    assert reasoning_contract_for(provider, model).off == OFF_IMPOSSIBLE
+
+
+def _claude_capture(model, tool_choice=None, **settings):
+    captured: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Γεια σου"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    client = AnthropicMessagesClient(
+        base_url="https://api.anthropic.com/v1",
+        api_key="synthetic-test-only",
+        model=model,
+        transport=httpx.MockTransport(handle),
+        **settings,
+    )
+    tool = {
+        "type": "function",
+        "function": {"name": "look", "description": "Look.", "parameters": {"type": "object"}},
+    }
+    response = client.chat(
+        messages=[{"role": "user", "content": "Πες γεια"}],
+        tools=[tool],
+        tool_choice=tool_choice,
+        temperature=0.0,
+    )
+    assert response.content == "Γεια σου"
+    return client, captured[-1]
+
+
+@pytest.mark.parametrize("model", ("claude-sonnet-5-5", "claude-sonnet-5-6", "claude-sonnet-5.6"))
+@pytest.mark.parametrize("effort", (None, "low", "xhigh"))
+def test_a_sonnet_request_holds_only_what_the_model_accepts(model, effort):
+    forced = {"type": "function", "function": {"name": "look"}}
+    client, payload = _claude_capture(model, forced, reasoning_effort=effort)
+    assert client.supports_forced_tool_choice is False
+    assert payload.get("tool_choice") in (None, {"type": "auto"})
+    assert not {"temperature", "top_p", "top_k"} & payload.keys()
+    assert payload.get("thinking", {"type": "adaptive"})["type"] == "adaptive"
+    assert payload.get("output_config", {}).get("effort") == effort
+
+
+def test_a_sonnet_that_always_thinks_is_never_asked_to_stop():
+    with pytest.raises(LLMError, match="does not support disabling thinking"):
+        _claude_capture("claude-sonnet-5-6", enable_thinking=False)
+    _, payload = _claude_capture("claude-sonnet-5-5", enable_thinking=False)
+    assert payload["thinking"] == {"type": "between_tools"}
 
 
 def _gemini_capture(model, **kwargs):
@@ -289,6 +356,7 @@ def test_gemini_4_never_creates_explicit_caches(model, explicit):
     (
         ("openrouter", "openai/gpt-6.2-sol", 1_050_000),
         ("openrouter", "anthropic/claude-sonnet-5.5", 1_000_000),
+        ("openrouter", "anthropic/claude-sonnet-5.6", 1_000_000),
         ("openrouter", "google/gemini-4-neon", 1_048_576),
         ("openrouter", "moonshotai/kimi-k3.1-pro", 1_048_576),
         ("openrouter", "qwen/qwen4-max", 1_000_000),

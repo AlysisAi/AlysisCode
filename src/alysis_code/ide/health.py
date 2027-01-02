@@ -46,6 +46,7 @@ SUPPORTED_METHODS = (
     "health",
     "getCapabilities",
     "bridge.shutdown",
+    "session.prepare",
     "session.create",
     "chat.send",
     "chat.queue.list",
@@ -302,6 +303,8 @@ def capabilities_payload() -> dict[str, Any]:
             "host_mcp_instructions": {"version": 1},
             # session.create accepts task_output_directory (see _task_output_directory_param).
             "session_task_output_directory": {"version": 1},
+            # session.create accepts reasoning_effort (see _reasoning_effort_param).
+            "session_reasoning_effort": {"version": 1},
             "session_product": {"version": 1},
             "github_host_actions": {
                 "version": 1,
@@ -598,6 +601,8 @@ def capabilities_payload() -> dict[str, Any]:
                     "session.clear",
                 ],
                 "session_method_capabilities": {
+                    # A stricter mode chosen during a turn holds from the turn's next step.
+                    "session.setMode": {"supported": True, "during_turn": True},
                     "session.modelInfo": {
                         "supported": True,
                         "provider_metadata": True,

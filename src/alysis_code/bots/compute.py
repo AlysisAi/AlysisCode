@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -153,6 +154,10 @@ class ComputerIdentity:
         }
 
 
+# What a cloud's label can hold.
+_VERSION = re.compile(r"[A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?")
+
+
 @dataclass(frozen=True)
 class ComputerSpec:
     # Provider-specific image reference: OCI digest locally; imported disk ID
@@ -163,6 +168,9 @@ class ComputerSpec:
     idle_seconds: int = 60
     internet: bool = False
     suspend_mode: Literal["Disk", "Memory"] = "Disk"
+    # The operator's own name for what is in the image, kept with the computer (ComputerStatus.version)
+    # so that it can be told later whether a newer one is out.
+    version: str | None = None
 
     def __post_init__(self):
         if not self.image or len(self.image) > 512 or any(c.isspace() for c in self.image):
@@ -177,6 +185,8 @@ class ComputerSpec:
             raise ValueError("Internet access must be an explicit operator boolean.")
         if self.suspend_mode not in {"Disk", "Memory"}:
             raise ValueError("Use an explicit disk or memory suspension mode.")
+        if self.version is not None and not _VERSION.fullmatch(self.version):
+            raise ValueError("A version is 1 to 63 letters, digits, dots, dashes or underscores.")
 
 
 @dataclass(frozen=True)
@@ -194,6 +204,14 @@ class ComputerStatus:
     # Disk restart is the portable baseline. No claim that process memory,
     # browser tabs, network connections, or unsaved documents survived.
     resume_kind: Literal["disk-restart", "memory"] = "disk-restart"
+    # The version the computer was made from; None for one made before versions were kept.
+    version: str | None = None
+    # Set while the bot may move to another computer (owl_computer/updates.py): a mark of the
+    # version that waits, and nothing else about it.
+    update: str | None = None
+    # Set while the bot's sleeping computer may be put away (owl_computer/updates.py): how long nobody
+    # has to have used it for that, in seconds.
+    put_away_after: int | None = None
 
 
 @dataclass(frozen=True)

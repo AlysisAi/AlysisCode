@@ -20,6 +20,8 @@ PORT = 10789
 MAX_WIRE = 72 * 1024 * 1024
 MAX_FILE = 50 * 1024 * 1024
 MAX_OUTPUT = 6 * 1024 * 1024
+# The longest one command or file transfer may take.
+MAX_SECONDS = 60
 READY = Path("/var/lib/alysis/image-ready")
 
 
@@ -84,7 +86,7 @@ def dispatch(value):
             )
         ):
             raise ValueError("Invalid command.")
-        if type(timeout) is not int or not 1 <= timeout <= 60:
+        if type(timeout) is not int or not 1 <= timeout <= MAX_SECONDS:
             raise ValueError("Invalid command timeout.")
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             result = subprocess.run(
@@ -145,7 +147,7 @@ def dispatch(value):
             input=body,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            timeout=60,
+            timeout=MAX_SECONDS,
             user=1000,
             group=1000,
             extra_groups=[],

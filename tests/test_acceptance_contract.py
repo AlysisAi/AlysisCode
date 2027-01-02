@@ -648,6 +648,42 @@ def test_explicit_command_side_effects_still_block_its_criterion(tmp_path: Path)
     assert criterion.status == AcceptanceCriterionStatus.BLOCKED
 
 
+@pytest.mark.parametrize("command", ["python check.py", "python αναφορά.py", "npm run build"])
+@pytest.mark.parametrize("changed_checked_files", [False, True])
+def test_a_log_an_asked_command_writes_does_not_undo_that_it_ran(
+    tmp_path: Path, command: str, changed_checked_files: bool
+) -> None:
+    contract = declared_contract(
+        root=tmp_path, instruction=f"Τρέξε `{command}`.", roles={}, commands=[command]
+    )
+
+    record_acceptance_tool_effect(
+        contract=contract,
+        root=tmp_path,
+        tool_name="shell_run",
+        arguments={"cmd": command},
+        status="ok",
+        result={
+            "effective_cmd": command,
+            "exit_code": 0,
+            "stdout": "ok\n",
+            "verification_evidence_reason": "mutated_material_paths",
+        },
+        touched_paths={"σημειώσεις.txt"},
+        evidence_allowed=False,
+        changed_checked_files=changed_checked_files,
+    )
+
+    criterion = _first_criterion(contract, AcceptanceCriterionKind.EXPLICIT_COMMAND_IO)
+    assert criterion.status == (
+        AcceptanceCriterionStatus.BLOCKED
+        if changed_checked_files
+        else AcceptanceCriterionStatus.PASSED
+    )
+    # The run is never evidence for anything beside itself.
+    assert contract.evidence[-1].evidence_allowed is False
+
+
 def test_backtick_prose_does_not_become_hard_command(tmp_path: Path) -> None:
     contract = build_acceptance_contract(
         root=tmp_path,

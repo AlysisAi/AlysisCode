@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import groupby
 from pathlib import Path, PurePosixPath
 
 from .check_programs import NODE_FAMILIES, check_program_family
@@ -19,6 +21,9 @@ from .windows_verification_command import (
     is_windows_verifier_command,
     split_windows_verifier_command,
 )
+
+# A script or a program at a path, whose name says nothing about what it does.
+CUSTOM_CHECKER = "assertion:custom_checker"
 
 
 class VerificationCommandEvidentiaryCapability(StrEnum):
@@ -157,6 +162,7 @@ _GO_TEST_NON_EXECUTING_OPTIONS = {"-c", "-list"}
 _RUFF_CHECK_NON_EXECUTING_OPTIONS = {"--fix", "--fix-only"}
 _MYPY_NON_EXECUTING_OPTIONS = {"--install-types"}
 _NODE_ASSERTIVE_SCRIPTS = {"test", "build", "lint", "typecheck", "check", "verify"}
+_MAX_PACKAGE_MANIFEST_BYTES = 1_000_000
 _TEST_SURFACE_PARTS = frozenset(
     {"__tests__", "fixture", "fixtures", "spec", "specs", "test", "tests"}
 )
@@ -501,7 +507,9 @@ def analyze_verification_command(
             contract_type=contract_type,
         )
 
-    family = _command_family(parts, trusted=trusted)
+    family = _command_family(parts, trusted=trusted) or _package_script_family(
+        parts, workspace_root=workspace_root, cd_target=cd_target
+    )
     checker_paths = _checker_entrypoint_paths(parts, trusted=trusted)
     fingerprints = (
         tuple(
@@ -812,11 +820,16 @@ def _canonical_parts(command: str) -> list[str] | None:
     parts = split_verify_command_parts(command)
     if not parts:
         return None
+    without_asserts = False
     while True:
         changed = False
         stripped_env = _strip_env_prefix(parts)
         if stripped_env is None:
             return None
+        without_asserts |= any(
+            re.fullmatch(r"PYTHONOPTIMIZE=(?!0*$).+", part)
+            for part in parts[: len(parts) - len(stripped_env)]
+        )
         if stripped_env != parts:
             parts = stripped_env
             changed = True
@@ -833,8 +846,41 @@ def _canonical_parts(command: str) -> list[str] | None:
                 return None
         if not changed:
             break
-    parts = normalize_verify_module_invocation(parts)
+    if without_asserts and VERIFY_PYTHON_LAUNCHER_RE.fullmatch(_command_head(parts[0])):
+        # The setting is the switch -O under another name.
+        parts = [parts[0], "-O", *parts[1:]]
+    parts = normalize_verify_module_invocation(_without_python_options(parts))
     return parts or None
+
+
+# Python's own switches that change nothing about what is checked. -O is none of them: it takes
+# every ``assert`` out of the code.
+_PYTHON_SWITCHES = "bBdEIPqRsSuv"
+
+
+def _without_python_options(parts: list[str]) -> list[str]:
+    """``python -B -c code`` as ``python -c code``, so that both count as the same check."""
+    if not VERIFY_PYTHON_LAUNCHER_RE.fullmatch(_command_head(parts[0])):
+        return parts
+    index = 1
+    while index < len(parts):
+        option = parts[index]
+        if option in {"-W", "-X"}:
+            index += 2
+            continue
+        if option.startswith(("-W", "-X")):
+            index += 1
+            continue
+        if not option.startswith("-") or option.startswith("--"):
+            break
+        rest = option[1:].lstrip(_PYTHON_SWITCHES)
+        if rest and rest[0] in "cm":
+            # In one word with the switches (-Bc), or with the code itself (-c'assert x').
+            return [parts[0], f"-{rest[0]}", *([rest[1:]] if rest[1:] else []), *parts[index + 1 :]]
+        if rest or option == "-":
+            return parts
+        index += 1
+    return [parts[0], *parts[index:]]
 
 
 def _strip_env_prefix(parts: list[str]) -> list[str] | None:
@@ -892,7 +938,10 @@ def _is_non_assertive_observation_command(parts: list[str]) -> bool:
 
 
 def _is_python_interpreter_snippet(parts: list[str]) -> bool:
-    return len(parts) >= 3 and _command_head(parts[0]) in _PYTHON_EXECUTABLES and parts[1] == "-c"
+    if len(parts) < 3 or parts[1] != "-c":
+        return False
+    head = _command_head(parts[0])
+    return head in _PYTHON_EXECUTABLES or VERIFY_PYTHON_LAUNCHER_RE.fullmatch(head) is not None
 
 
 def _is_non_assertive_python_snippet(parts: list[str]) -> bool:
@@ -1005,7 +1054,7 @@ def _command_family(parts: list[str], *, trusted: bool) -> str | None:
     if _interpreter_validation_script(parts):
         return "assertion:repo_local_script"
     if trusted and _checker_entrypoint_paths(parts, trusted=trusted):
-        return "assertion:custom_checker"
+        return CUSTOM_CHECKER
     return None
 
 
@@ -1021,6 +1070,12 @@ def _curl_has_fail_semantics(args: list[str]) -> bool:
 
 
 def _node_assertive_script(parts: list[str]) -> str | None:
+    # A project gives its checks names of their own behind a colon ("test:unit", "check:prices").
+    script = (_node_script_name(parts) or "").casefold().partition(":")[0]
+    return script if script in _NODE_ASSERTIVE_SCRIPTS else None
+
+
+def _node_script_name(parts: list[str]) -> str | None:
     if not parts:
         return None
     head = _command_head(parts[0])
@@ -1043,18 +1098,48 @@ def _node_assertive_script(parts: list[str]) -> str | None:
     command = parts[idx].casefold()
     if command == "run" and idx + 1 < len(parts):
         # The folder and other options can also stand between "run" and the script.
-        rest = [part.casefold() for part in parts[idx + 1 :]]
-        script = next((part for part in rest if not part.startswith("-")), "")
-    elif head == "bun":
+        return next((part for part in parts[idx + 1 :] if not part.startswith("-")), None)
+    if head == "bun":
         # Without "run", Bun starts a program of its own ("bun test", "bun build").
         return None
-    elif head == "yarn" and command not in {"run", "exec"}:
-        script = command
-    else:
-        script = command
-    if script.startswith("test:"):
-        return "test"
-    return script if script in _NODE_ASSERTIVE_SCRIPTS else None
+    return parts[idx]
+
+
+def _package_script_family(
+    parts: list[str], *, workspace_root: Path | None, cd_target: str | None
+) -> str | None:
+    """A script of package.json whose name says nothing is a check when what it starts is one.
+
+    The names are the project's own, in any language. A script it starts in turn counts by its
+    name only, and one in a folder that an option names stays unknown."""
+    head = _command_head(parts[0])
+    if workspace_root is None or head not in {"bun", "npm", "pnpm", "yarn"}:
+        return None
+    name = _node_script_name(parts) if parts[1:2] == ["run"] else None
+    if not name:
+        return None
+    manifest = Path(workspace_root, cd_target or "", "package.json")
+    try:
+        if manifest.stat().st_size > _MAX_PACKAGE_MANIFEST_BYTES:
+            return None
+        body = json.loads(manifest.read_text(encoding="utf-8-sig"))["scripts"][name]
+    except (OSError, ValueError, LookupError, TypeError, RecursionError):
+        return None
+    if not isinstance(body, str) or _has_line_break_between_commands(body.strip()):
+        return None
+    tokens = _shell_tokens(body)
+    if not tokens or any(token in _SHELL_CONTROL_TOKENS - {"&&"} for token in tokens):
+        return None
+    # Each command after "&&" only starts when the one before it went well, so one check among
+    # them decides how the script ends.
+    commands = [list(group) for is_and, group in groupby(tokens, "&&".__eq__) if not is_and]
+    for command in commands:
+        started = _canonical_parts(_join_tokens(command))
+        if not started or _non_assertive_rejection_reason(started):
+            continue
+        if _command_family(started, trusted=False):
+            return f"{head}:check"
+    return None
 
 
 def _unknown_capability_reason(parts: list[str]) -> str:

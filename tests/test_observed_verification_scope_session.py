@@ -374,6 +374,7 @@ def test_unittest_discovery_hook_failure_is_not_erased_by_narrower_pass(
         else {
             "required_count": 0,
             "observed_count": 1,
+            "nothing_to_verify": True,  # The turn only ran checks.
             "last_observed_tool_call_id": "declared-discovery",
         }
     )

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from ..git_safe import (
     build_git_process_env,
     with_git_config,
 )
+from ..sensitive_paths import secret_files_note, sensitive_path_category
 from .errors import GitDirectoryAccessError, GitError, GitTimeoutError
 from .fs import (
     FilePrecondition,
@@ -377,6 +379,131 @@ def _git_review_args(
     return [*prefix, *args]
 
 
+SECRET_CHANGES_NOTE = "Ask for the changes of one with its path if the task needs them."
+# A letter for the change, or in a merge one for each parent.
+_NAME_STATUS = re.compile(r"\s*([A-Z]+)\d*")
+NOT_LEFT_OUT = (
+    "Changed files that may hold passwords or keys could not be left out. "
+    "Give the path of one ordinary file or folder."
+)
+# Windows takes no longer command line than about twice this.
+_LONGEST_EXCLUSION_CHARS = 16_000
+
+
+def _shown_commits(root: Path, revision: str) -> list[str]:
+    """The commits that ``git show`` shows for ``revision``, by their own names.
+
+    Of a tag Git shows the tag's text first, and of a file or folder what is in it. Nothing tells
+    either from the changes of a commit.
+    """
+
+    def named(revisions: list[str]) -> list[str]:
+        return _run_git_checked(
+            root=root,
+            args=["rev-parse", "--revs-only", *revisions, "--"],
+            fallback="invalid revision",
+        ).stdout.split()
+
+    # A range is more than one name, so each is followed to its commit on its own.
+    commits = named([f"{name}^{{commit}}" for name in named([revision])])
+    if not commits:
+        raise GitError("invalid revision")
+    return commits
+
+
+def names_of_changes(listed: str) -> Iterator[list[str]]:
+    """The names of each changed file in what ``--name-status -z`` lists."""
+    fields = iter(listed.split("\0"))
+    for status in fields:
+        if not status.strip():
+            continue
+        change = _NAME_STATUS.fullmatch(status)
+        if change is None:
+            raise GitError(NOT_LEFT_OUT)
+        # A renamed or copied file has two names, a file in a merge one for each parent and
+        # one for the result.
+        parents = len(change[1])
+        count = parents + 1 if parents > 1 or change[1] in "RC" else 1
+        yield [next(fields, "") for _ in range(count)]
+
+
+def secret_names(listed: str, renamed: Collection[str] = ()) -> set[str]:
+    """The files in such a list whose changes may hold secrets.
+
+    Without the one name that may hold them, Git would show the text under the other as new or
+    deleted, so all names of such a change count.
+    """
+    return {
+        name
+        for names in names_of_changes(listed)
+        if any(name in renamed or sensitive_path_category(name) for name in names if name)
+        for name in names
+    }
+
+
+def paths_without(paths: list[str], secret_files: Collection[str]) -> list[str]:
+    """The same paths for Git, and what to leave out of them."""
+    paths = [*paths, *(f":(top,exclude,literal){name}" for name in sorted(secret_files))]
+    if sum(map(len, paths)) > _LONGEST_EXCLUSION_CHARS:
+        raise GitError(
+            f"{len(secret_files)} of the changed files may hold passwords or keys, too many to "
+            "leave out. Give the path of one ordinary file or folder."
+        )
+    return paths
+
+
+def _changes_without_secrets(
+    root: Path, args: list[str], *, path: str | None, options: list[str], fallback: str
+) -> tuple[str, list[str]]:
+    """The patch ``args`` gives without the files that may hold secrets, and their names.
+
+    ``options`` are Git's own settings before the command, ``args`` the command without a path.
+    """
+    scope = [f":(literal){path}" if path is not None else ":(top)"]
+    # Names are counted from the top here, also for a person who has them counted from a subfolder.
+    options = [*options, "-c", "diff.relative=false"]
+    listing = ["--name-status", "-z", "-M"]
+    if args[0] == "show":
+        # Git shows a merge this way by itself, and lists a file in it by its last name alone
+        # unless it is asked for all. ``--cc`` takes that request back, so it comes first.
+        listing += ["--cc", "--combined-all-paths"]
+
+    renamed: set[str] = set()
+
+    def secrets_among(paths: list[str], args: list[str] = args) -> list[str]:
+        # Bytes on both ways: a name needs not be UTF-8.
+        listed = _run_git_checked(
+            root=root,
+            args=[*options, args[0], *listing, *args[1:], "--", *paths],
+            input_s="",
+            errors="surrogateescape",
+            fallback=fallback,
+        ).stdout
+        return sorted(secret_names(listed, renamed))
+
+    if args[0] == "diff" and "--cached" not in args:
+        # What got another name since the last commit may hold the secret text, whatever was
+        # changed in it since.
+        renamed.update(secrets_among([":(top)"], [*args, "--cached"]))
+    elif path is not None:
+        # Git knows a renamed file only where it looks at both names.
+        renamed.update(secrets_among([":(top)"]))
+
+    secret_files = secrets_among(scope)
+    paths = paths_without(scope, secret_files)
+    patch = _run_git_checked(
+        root=root, args=[*options, *args, "--", *paths], fallback=fallback
+    ).stdout
+    # Git can read a name in its command another way than it stores it, and files can change
+    # between two looks.
+    if secret_files and secrets_among(paths):
+        raise GitError(NOT_LEFT_OUT)
+    return patch, [
+        name.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+        for name in secret_files
+    ]
+
+
 def git_status(*, root: Path) -> dict[str, Any]:
     cp = _run_git_checked(
         root=root,
@@ -393,6 +520,7 @@ def git_diff(
     staged: bool = False,
     offset: int = 0,
     diff_id: str | None = None,
+    without_secrets: bool = False,
 ) -> dict[str, Any]:
     if type(staged) is not bool:
         raise GitError("staged must be a boolean")
@@ -402,7 +530,6 @@ def git_diff(
         raise GitError("Pass the previous page's diff_id when continuing a diff.")
     # Reviews must never invoke repository-configured diff programs or text filters.
     args = [
-        "--literal-pathspecs",
         "diff",
         "--no-ext-diff",
         "--no-textconv",
@@ -410,19 +537,20 @@ def git_diff(
     ]
     if staged:
         args.append("--cached")
-    if path is not None:
-        args.extend(["--", _resolve_git_path(root, path)])
-    cp = _run_git_checked(
-        root=root,
-        args=_git_review_args(
-            root,
-            args,
-            staged=staged,
-            path=_resolve_git_path(root, path) if path is not None else None,
-        ),
-        fallback="git diff failed",
-    )
-    diff = cp.stdout
+    selected = _resolve_git_path(root, path) if path is not None else None
+    options = _git_review_args(root, [], staged=staged, path=selected)
+    secret_files: list[str] = []
+    if without_secrets:
+        diff, secret_files = _changes_without_secrets(
+            root, args, path=selected, options=options, fallback="git diff failed"
+        )
+    else:
+        only = ["--", selected] if selected is not None else []
+        diff = _run_git_checked(
+            root=root,
+            args=[*options, "--literal-pathspecs", *args, *only],
+            fallback="git diff failed",
+        ).stdout
     current_id = hashlib.sha256(diff.encode("utf-8")).hexdigest()
     if diff_id is not None and diff_id != current_id:
         raise GitError("The diff changed between pages. Restart with offset=0 and no diff_id.")
@@ -435,6 +563,7 @@ def git_diff(
         "next_offset": end if truncated else None,
         "total_chars": len(diff),
         "truncated": truncated,
+        **secret_files_note(secret_files, instead=SECRET_CHANGES_NOTE),
         "diff": diff[offset:end],
     }
 
@@ -451,6 +580,7 @@ def git_history(
     commit: str | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    without_secrets: bool = False,
 ) -> dict[str, Any]:
     normalized_mode = str(mode or "").strip().lower()
     if normalized_mode not in {"log", "show", "blame"}:
@@ -519,6 +649,7 @@ def git_history(
             raise GitError("show mode requires commit or ref")
         if commit_value.startswith("-") or "\x00" in commit_value:
             raise GitError("invalid revision")
+        shown_commits = _shown_commits(root, commit_value)
         meta_cp = _run_git_checked(
             root=root,
             args=[
@@ -543,22 +674,28 @@ def git_history(
         )
 
         patch_args = [
-            "--literal-pathspecs",
             "show",
             "--format=",
-            "--patch",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
             "--end-of-options",
-            commit_value,
-            "--",
+            *shown_commits,
         ]
-        if normalized_path is not None:
-            patch_args.append(normalized_path)
-        patch_cp = _run_git_checked(root=root, args=patch_args, fallback="git show failed")
+        secret_files: list[str] = []
+        if without_secrets:
+            patch, secret_files = _changes_without_secrets(
+                root, patch_args, path=normalized_path, options=[], fallback="git show failed"
+            )
+        else:
+            only = [normalized_path] if normalized_path is not None else []
+            patch = _run_git_checked(
+                root=root,
+                args=["--literal-pathspecs", *patch_args, "--", *only],
+                fallback="git show failed",
+            ).stdout
         patch_excerpt, patch_truncated = _clip_text(
-            patch_cp.stdout, max_chars=_GIT_HISTORY_SHOW_PATCH_MAX_CHARS
+            patch, max_chars=_GIT_HISTORY_SHOW_PATCH_MAX_CHARS
         )
 
         return {
@@ -574,6 +711,7 @@ def git_history(
                 "body_excerpt": body_excerpt,
                 "body_truncated": body_truncated,
             },
+            **secret_files_note(secret_files, instead=SECRET_CHANGES_NOTE),
             "patch_excerpt": patch_excerpt,
             "patch_truncated": patch_truncated,
         }

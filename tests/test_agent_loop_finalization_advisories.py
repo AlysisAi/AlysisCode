@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 
 from alysis_code.agent.tools_assembly import ToolDef
 from alysis_code.agent.turn.core import _spec_faithfulness_advisory_message
@@ -22,6 +23,7 @@ _LIVE_BG_LINE_1 = (
 )
 
 
+@reads_answers()
 class _RecordingClient:
     model = "test-model"
     temperature = 0.2
@@ -48,6 +50,7 @@ class _RecordingClient:
         return response
 
 
+@reads_answers()
 class _FailingRecordingClient(_RecordingClient):
     def __init__(self, responses: list[LLMResponse], error_message: str) -> None:
         super().__init__(responses)

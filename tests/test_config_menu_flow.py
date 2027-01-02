@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from click import Abort
 from rich.console import Console
+from typer import Abort
 
 from alysis_code.cli_impl import config_menu as config_menu_mod
 from alysis_code.cli_impl.config_menu import ROLE_ORDER, thinking_label_from_cfg

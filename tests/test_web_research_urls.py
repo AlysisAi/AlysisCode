@@ -184,3 +184,55 @@ def test_another_address_is_not_taken_for_the_one_given(tmp_path: Path, asked: s
 )
 def test_the_search_for_a_page_uses_the_words_of_its_address(address: str, query: str) -> None:
     assert build_web_fetch_recovery_search_query(address) == query
+
+
+def _found(tmp_path: Path, url: str) -> SessionStore:
+    store = _store(tmp_path, "Βρες το")
+    store.append("tool_call", {"name": "web_search", "arguments": {"query": "it"}, "step": 1})
+    result = {"query": "it", "sources": [{"title": "It", "url": url}]}
+    store.append("tool_result", {"name": "web_search", "step": 1, "result": result})
+    return store
+
+
+@pytest.mark.parametrize(
+    ("found", "asked"),
+    [
+        ("https://shop.example.com/article", "https://shop.example.com/article?d=more"),
+        ("https://shop.example.com/a?id=7", "https://shop.example.com/a?id=7&d=more"),
+        ("https://shop.example.com/a?id=7", "https://shop.example.com/a?id=7&id=7"),
+        ("https://shop.example.com/a?id=7", "https://shop.example.com/a?id=8"),
+        ("https://shop.example.com/άρθρο?θέμα=1", "https://shop.example.com/άρθρο?θέμα=1&και=2"),
+        ("https://code.example.com/o/r/blob/x/a.py", "https://code.example.com/o/r/raw/x/a.py?d=1"),
+    ],
+)
+def test_an_address_a_search_returned_gains_nothing_in_its_query(
+    tmp_path: Path, found: str, asked: str
+) -> None:
+    store = _found(tmp_path, found)
+    try:
+        assert store.classify_web_fetch_url(found) == "returned_by_web_search"
+        assert store.classify_web_fetch_url(asked) is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("found", "asked"),
+    [
+        ("https://shop.example.com/a?utm_source=x&id=7", "https://shop.example.com/a?id=7"),
+        ("https://shop.example.com/a/?id=7", "https://shop.example.com/a"),
+        (
+            "https://shop.example.com/a?x=1&θέμα=β",
+            "https://shop.example.com/a?%CE%B8%CE%AD%CE%BC%CE%B1=%CE%B2",
+        ),
+        ("https://code.example.com/o/r/blob/x/a.py", "https://code.example.com/o/r/raw/x/a.py"),
+    ],
+)
+def test_the_same_page_with_less_in_its_query_is_still_the_one_found(
+    tmp_path: Path, found: str, asked: str
+) -> None:
+    store = _found(tmp_path, found)
+    try:
+        assert store.classify_web_fetch_url(asked) == "same_origin_derived_search_result"
+    finally:
+        store.close()

@@ -167,6 +167,7 @@ def login(
     use_code: bool = False,
     choose_source: bool = False,
     replace_account: bool = False,
+    model_chosen: bool = True,
 ) -> LoginResult:
     """Sign in and persist the resulting gateway key.
 
@@ -179,6 +180,9 @@ def login(
 
     ``replace_account`` signs the account that was connected out once the new one is saved, never
     before: a sign-in that isn't finished leaves the person signed in as they were.
+
+    ``model_chosen`` False: the usual first model saved on the account's profile was put there by
+    a setup that asked nobody, so the account may still start on another one.
     """
     writer = output_write or (lambda _msg: None)
 
@@ -199,12 +203,17 @@ def login(
     recover_damaged_credentials()
 
     def save_session(key: str) -> LoginResult:
+        # Asked before the config is locked: it needs the network.
+        chosen = _chosen_account_model(load_config(), model_chosen)
+        starting = None if chosen else _starting_model(key)
         try:
             # A stored key must always point at a configured profile.
             if choose_source:
-                result = _activate_alysis_profile(cfg, email=None)
+                result = _activate_alysis_profile(
+                    cfg, email=None, starting_model=starting, model_chosen=model_chosen
+                )
             else:
-                result = _connect_alysis_profile()
+                result = _connect_alysis_profile(starting_model=starting)
             save_persisted_profile_key(cloud.PROFILE_KEY, key)
         except OSError as exc:
             raise AlysisLoginError("Alysis couldn't save your session locally.") from exc
@@ -2088,11 +2097,18 @@ def _format_token_usage(used: int | None, total: int | None) -> str | None:
     return f"{used or 0:,} tokens used"
 
 
-def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResult:
+def _activate_alysis_profile(
+    cfg: AppConfig,
+    *,
+    email: str | None,
+    starting_model: str | None = None,
+    model_chosen: bool = True,
+) -> LoginResult:
     """Create + activate the `alysis` profile, keeping any model the user chose.
 
     Fresh logins default to GPT-6 Luna (``gpt-6-luna``, free credits) so
-    connect → login → chat works with zero extra steps. Re-logins preserve
+    connect → login → chat works with zero extra steps, or to ``starting_model``
+    where the account can't use Luna (``_starting_model``). Re-logins preserve
     whatever model the user selected since, so logging in again never undoes
     supported choices. Retired Free DeepSeek ids are remapped to
     `glm-5.3-flash` via the preset's model_aliases, including on re-login.
@@ -2101,7 +2117,7 @@ def _activate_alysis_profile(cfg: AppConfig, *, email: str | None) -> LoginResul
     account is written to the saved config, as in ``_connect_alysis_profile``.
     """
     with config_transaction() as saved:
-        profile = _alysis_profile(saved)
+        profile = _alysis_profile(saved, starting_model, model_chosen)
         for config in (saved, cfg):
             add_profile(config, profile)
             _make_active(config, profile)
@@ -2127,7 +2143,7 @@ def prepare_cloud_plan_profile() -> None:
             add_profile(saved, _alysis_profile(saved))
 
 
-def _connect_alysis_profile() -> LoginResult:
+def _connect_alysis_profile(*, starting_model: str | None = None) -> LoginResult:
     """Save the account's profile beside the others, leaving the chosen source as it is.
 
     A browser sign-in can stay open for minutes while a setting changes elsewhere, so the saved
@@ -2135,7 +2151,7 @@ def _connect_alysis_profile() -> LoginResult:
     started with.
     """
     with config_transaction() as saved:
-        profile = _alysis_profile(saved)
+        profile = _alysis_profile(saved, starting_model)
         add_profile(saved, profile)
         if not ai_source_chosen(saved):
             _make_active(saved, profile)
@@ -2183,8 +2199,41 @@ def _make_active(cfg: AppConfig, profile: ProfileSpec) -> None:
     cfg.execution.runtime = None
 
 
-def _alysis_profile(cfg: AppConfig) -> ProfileSpec:
-    """The account's profile as a sign-in saves it, with the model the person chose on it."""
+def _chosen_account_model(cfg: AppConfig, model_chosen: bool = True) -> str:
+    """The model already saved on the account's profile here, or "" before its first sign-in and
+    where setup saved the usual first model unasked (``model_chosen`` False)."""
+    existing = get_profile(cfg, cloud.PROFILE_KEY)
+    model = str(getattr(existing, "default_model", "") or "").strip() if existing else ""
+    return "" if model == _FRESH_LOGIN_DEFAULT_MODEL and not model_chosen else model
+
+
+def _starting_model(key: str) -> str:
+    """The model a first sign-in starts with: GPT-6 Luna, unless the account can't use it there.
+
+    A provider decides in which countries its models may be used, and the account's service leaves
+    out of the account's list the models it can't offer where the request comes from (Luna in
+    China, for one). Then it is the first model the plan lists that the account can use. Luna
+    whenever that isn't known for sure: every request is still checked, and the answer says what
+    to do.
+    """
+    try:
+        rows = account_model_catalog(key)
+    except Exception:  # noqa: BLE001 - a sign-in never fails over the model it starts with
+        return _FRESH_LOGIN_DEFAULT_MODEL
+    if not rows or any(row["unavailable"] == "unchecked" for row in rows):
+        return _FRESH_LOGIN_DEFAULT_MODEL
+    usable = [row["model"] for row in rows if row["unavailable"] is None]
+    if not usable or _FRESH_LOGIN_DEFAULT_MODEL in usable:
+        return _FRESH_LOGIN_DEFAULT_MODEL
+    return usable[0]
+
+
+def _alysis_profile(
+    cfg: AppConfig, starting_model: str | None = None, model_chosen: bool = True
+) -> ProfileSpec:
+    """The account's profile as a sign-in saves it, with the model the person chose on it.
+
+    ``starting_model``: the model a first sign-in starts with, where it isn't Luna."""
     preset = get_preset(cloud.PROFILE_KEY)
     if preset is not None:
         profile = make_profile_from_preset(preset, name=cloud.PROFILE_KEY)
@@ -2192,8 +2241,8 @@ def _alysis_profile(cfg: AppConfig) -> ProfileSpec:
         profile = ProfileSpec(name=cloud.PROFILE_KEY, protocol="openai_compat")
 
     existing = get_profile(cfg, cloud.PROFILE_KEY)
-    existing_model = str(getattr(existing, "default_model", "") or "").strip() if existing else ""
-    chosen_model = existing_model or _FRESH_LOGIN_DEFAULT_MODEL
+    existing_model = _chosen_account_model(cfg, model_chosen)
+    chosen_model = existing_model or starting_model or _FRESH_LOGIN_DEFAULT_MODEL
     if preset is not None:
         chosen_model = canonical_model_alias_for_preset(preset, chosen_model)
 

@@ -233,3 +233,34 @@ def test_provider_output_is_redacted_and_terminal_controls_are_inert() -> None:
     assert "sk-abcdefghijklmnop" not in rendered
     assert "[REDACTED]" in rendered
     assert all(kwargs.get("markup") is False for _value, kwargs in calls)
+
+
+@pytest.mark.parametrize("command", [["run", "καταχώρισε τα τιμολόγια"], ["chat"]])
+def test_a_crowded_folder_named_with_path_is_the_one_that_is_meant(
+    tmp_path: Path, monkeypatch, command
+) -> None:  # type: ignore[no-untyped-def]
+    """Only the folder a command happened to start in is a guess; a named one was refused too."""
+    _seed_delegated_config(tmp_path, monkeypatch)
+    home = tmp_path / "home"
+    folder = home / "Τιμολόγια"
+    folder.mkdir(parents=True)
+    for number in range(20):
+        (folder / f"τιμολόγιο {number}.pdf").write_bytes(b"%PDF")
+        (home / f"folder {number}").mkdir()
+    monkeypatch.setattr("alysis_code.workspace_binding._home_directory", lambda: home.resolve())
+    monkeypatch.setattr(host_mod, "prepare_delegated_runtime", lambda *_a, **_k: "sample-agent")
+    started: list[Path] = []
+    for name in ("run_delegated_once", "run_delegated_chat"):
+        monkeypatch.setattr(host_mod, name, lambda **kwargs: started.append(kwargs["cwd"]) or 0)
+
+    named = CliRunner().invoke(app, [*command, "--path", os.fspath(folder)])
+    assert named.exit_code == 0, named.output
+    monkeypatch.chdir(folder)
+    here = CliRunner().invoke(app, [*command, "--path", "."])
+    assert here.exit_code == 0, here.output
+    assert started == [folder.resolve(), folder.resolve()]
+
+    # Not named: it may be the wrong place. The home folder is too wide either way.
+    assert CliRunner().invoke(app, command).exit_code != 0
+    assert CliRunner().invoke(app, [*command, "--path", os.fspath(home)]).exit_code != 0
+    assert len(started) == 2

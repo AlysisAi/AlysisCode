@@ -6,6 +6,7 @@ import json
 import math
 import re
 import threading
+import time
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +35,7 @@ from .models import ResolvedMcpConfig, ResolvedMcpServer
 from .prompts import McpListedPrompt, prompts_mode_enabled
 from .resources import McpListedResource, resources_mode_enabled
 from .retention import ephemeral_tool_io, requested_result_summary
-from .tool_schema import portable_tool_schema
+from .tool_schema import arguments_without_default, portable_tool_schema
 from .untrusted_content import (
     MCP_UNTRUSTED_TEXT_CHAR_LIMIT,
     _looks_like_binary_blob,
@@ -674,6 +675,8 @@ class McpToolBinding:
     server_title: str = ""
     # Owl turns archive large receipts for paging with the session reader.
     owl_result: bool = False
+    # The arguments the server can't do without (tool_schema.arguments_without_default).
+    needed_arguments: tuple[str, ...] = ()
 
     def bind_session_mode(self, session_mode: str | None) -> McpToolBinding:
         normalized = str(session_mode or "").strip().lower() or None
@@ -752,6 +755,13 @@ class McpToolBinding:
             # The server says the step ran to its end and succeeded (a command that exited 0).
             # It counts only for a server the host vouches for (person_request.receiptServers).
             payload["completed"] = True
+        if ended := call_job(getattr(result, "raw_payload", None), "job"):
+            # The server saw this work end, well ("completed") or not.
+            payload["ended_job"] = ended
+        if waiting := call_job(getattr(result, "raw_payload", None), "waiting"):
+            # Work the server started or asked about isn't over: the same call waits for it on.
+            # It counts only for a server the host vouches for, as "completed" does.
+            payload["waiting_for_job"] = waiting
         # Each text block is already fenced in content, in its original order.
         # Repeating extracted_text here doubles escaped states and can offload a
         # small paginated response before the model can use its observed targets.
@@ -784,6 +794,16 @@ def call_completed(raw_result: Any) -> bool:
     meta = raw_result.get("_meta") if isinstance(raw_result, dict) else None
     alysis = meta.get("alysis") if isinstance(meta, dict) else None
     return isinstance(alysis, dict) and alysis.get("completed") is True
+
+
+def call_job(raw_result: Any, field: str) -> str | None:
+    """The server's own id of longer work a call's result speaks of: ``_meta.alysis.waiting``
+    names work that isn't over yet (a question the person hasn't answered, a command still
+    running), ``_meta.alysis.job`` work whose end the server saw, whether it succeeded or not."""
+    meta = raw_result.get("_meta") if isinstance(raw_result, dict) else None
+    alysis = meta.get("alysis") if isinstance(meta, dict) else None
+    job = alysis.get(field) if isinstance(alysis, dict) else None
+    return job if isinstance(job, str) and 0 < len(job) <= 64 else None
 
 
 @dataclass(frozen=True)
@@ -895,6 +915,8 @@ class McpManager:
         self._snapshot_error: BaseException | None = None
         # Servers left out of the frozen catalog because they failed while it was built.
         self._server_startup_errors: dict[str, BaseException] = {}
+        #: How long the servers took to start and list their tools.
+        self.catalogs_seconds = 0.0
         self._tool_bindings: tuple[_McpManagerToolBinding, ...] = ()
         self._resource_records: tuple[_SnapshottedResourceRecord, ...] = ()
         self._resource_lookup: dict[tuple[str, str], _SnapshottedResourceRecord] = {}
@@ -2015,6 +2037,7 @@ class McpManager:
                             ),
                             parameters=copy.deepcopy(record.parameters),
                             client=catalog.client,
+                            needed_arguments=arguments_without_default(record.tool.input_schema),
                             ephemeral_io=ephemeral_tool_io(record.tool.raw_payload),
                             requested_result_summary=requested_result_summary(
                                 record.tool.raw_payload
@@ -2195,6 +2218,7 @@ class McpManager:
         catalogs: list[_CollectedServerCatalog] = []
         if not self._active_servers:
             return ()
+        started = time.monotonic()
         # This only overlaps connection and catalog I/O. Tool execution and the
         # deterministic policy/schema budgets in _admit_server_catalogs are unchanged.
         # Drain workers before cleanup so an interrupted startup cannot leak a
@@ -2220,6 +2244,7 @@ class McpManager:
                     if not future.cancelled() and future.exception() is None:
                         future.result().client.close()
                 raise
+        self.catalogs_seconds = time.monotonic() - started
         return tuple(catalogs)
 
     def _collect_server_catalog(self, server: ResolvedMcpServer) -> _CollectedServerCatalog:

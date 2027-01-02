@@ -1331,6 +1331,13 @@ def test_a_row_of_totals_stays_outside_the_table_above_it(
     assert saved.tables["Έξοδα"].ref == ("A1:C5" if joins else "A1:C4")
 
 
+def test_a_name_that_reads_like_a_column_takes_no_values_from_a_table() -> None:
+    from alysis_code.office.cell_ranges import _uses_like_a_total
+
+    assert _uses_like_a_total("=SUM(B:B)", 5, "Πωλήσεις", (1, 1, 3, 4))
+    assert not _uses_like_a_total("=B*2", 5, "Πωλήσεις", (1, 1, 3, 4))
+
+
 @pytest.mark.parametrize("in_place", [True, False])
 def test_the_total_of_a_table_with_one_row_is_not_counted_twice(tmp_path: Path, in_place) -> None:
     import xlsxwriter
@@ -1648,10 +1655,8 @@ def test_what_leaves_out_a_new_row_is_pointed_out(tmp_path: Path, in_place, monk
     said = _workbook_edit(source, row, "row.xlsx")["check_before_answering"]
     assert "D5 =B5-C5" in said[0] and "E5 =SUM(D$2:D5)" in said[0]
     assert f"{other}!A1" in said[1] and "A2" not in said[1] and "A3" not in said[1]
-    if in_place:
-        assert "the name Umsätze" in said[2] and "_xlnm" not in said[2]
-        assert "drop-down list of Umsatz '26!H1" in said[2] and "chart Verlauf" in said[2]
-    assert len(said) == (3 if in_place else 2)
+    # What covers the whole list grew with it, so only the formulas are left to say.
+    assert len(said) == 2
     # A filled row leaves nothing to fill in, and changing a cell or adding totals adds no row.
     filled = [
         {"sheet": data, "cell": "D6", "formula": "=B6-C6"},

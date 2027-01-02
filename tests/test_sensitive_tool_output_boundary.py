@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1101,3 +1102,253 @@ def test_anthropic_hosted_search_with_local_tools_stays_in_transient_replay(pend
     safe = strip_ephemeral_provider_state_for_persistence(canonical)
     assert "signed-result" not in _serialized(safe)
     assert "server-search" not in _serialized(safe)
+
+
+_HIDDEN = "[redacted: approved sensitive content]"
+_SETTINGS = (
+    "DEBUG=1\nPORT=80\nLANG=de\nOFFEN=false\nDB_PASSWORT=ü7-geheim\nPIN=4711\n"
+    "CVC=471\nNEXT=472\nCODE=xy9\nKEY=abc\nZH=小猫\n"
+)
+
+
+def _settings_taints() -> tuple[str, ...]:
+    return collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": _SETTINGS})
+
+
+def test_settings_beside_a_secret_leave_the_answer_readable() -> None:
+    readable = "Der Wert 1 oder false: 100 Zeilen, Port 8080, 1.180 €, 14:31 Uhr, moderne Räder."
+    response = LLMResponse(content=f"{readable} Passwort ü7-geheim.", tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, _settings_taints()).content == (
+        f"{readable} Passwort {_HIDDEN}."
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("CVC 471, (xy9)", "471"),
+        ("cvc471", "471"),
+        ("-p471", "471"),
+        ("mysql -pabc", "abc"),
+        ("KEY_abc", "abc"),
+        ("4111111111111111:471, 12/27:471", "471"),
+        ("471,472", "471"),
+        ("471,472", "472"),
+        ("Kosten 0.471", "471"),
+        ("密码是471。", "471"),
+        ("我的密码是小猫。", "小猫"),
+        ("コードは471です", "471"),
+        ("ο κωδικός είναι 471ος", "471"),
+        ("Maßabcß", "abc"),
+        ("%2520471", "471"),
+        ("%3D471%20471%0Aabc", "471"),
+        ("%3D471%20471%0Aabc", "abc"),
+        ("\x1b[31m471\x1b[0mabc", "471"),
+        ("\x1b[31m471\x1b[0mabc", "abc"),
+        ("x471100xy9z", "xy9"),
+        ("1234711", "4711"),
+        ("PIN4711a", "4711"),
+    ],
+)
+def test_a_short_secret_stays_hidden_wherever_it_stands(text: str, value: str) -> None:
+    # As it is, and escaped once and twice, as tool arguments and raw answers hold it.
+    once = json.dumps({"text": f"é\n{text}\n{value}\t{value}"})
+    call = ToolCall(id="call-1", name="shell_run", arguments={"cmd": text, "_raw_arguments": once})
+    response = LLMResponse(content=text, tool_calls=[call], raw={"a": once, "b": json.dumps(once)})
+    assert value in json.loads(once)["text"]
+    taints = _settings_taints()
+    redacted = redact_sensitive_response_taints(response, taints)
+    shown = [
+        redacted.content,
+        redacted.tool_calls[0].arguments["cmd"],
+        redacted.tool_calls[0].arguments["_raw_arguments"],
+        redacted.raw["a"],
+        redacted.raw["b"],
+    ]
+    for item in shown:
+        assert _HIDDEN in item
+        for left in (value, json.dumps(value)[1:-1]):
+            assert left not in item.replace(_HIDDEN, "|"), item
+
+
+def test_a_short_secret_in_a_list_of_arguments_is_hidden() -> None:
+    call = ToolCall(id="call-1", name="shell_run", arguments={"argv": ["mysql", "-pabc", "-u471"]})
+    response = LLMResponse(content="", tool_calls=[call], raw={})
+    redacted = redact_sensitive_response_taints(response, _settings_taints())
+    assert redacted.tool_calls[0].arguments == {"argv": ["mysql", f"-p{_HIDDEN}", f"-u{_HIDDEN}"]}
+
+
+def test_a_secret_written_as_json_escapes_is_hidden_too() -> None:
+    for text in ('{"p": "\\u00fc7-geheim"}', '{"p": "\\u00FC7-geheim"}'):
+        response = LLMResponse(content="", tool_calls=[], raw={"arguments": text})
+        redacted = redact_sensitive_response_taints(response, _settings_taints())
+        assert redacted.raw["arguments"] == f'{{"p": "{_HIDDEN}"}}'
+
+
+@pytest.mark.parametrize("numbers", [False, True])
+@pytest.mark.parametrize(
+    "written",
+    [
+        "PASSWORT=geheim-ü7",
+        "export PASSWORT='geheim-ü7';",
+        "PASSWORT=geheim-ü7 # für den Laden",
+        "passwort: geheim-ü7",
+        "- geheim-ü7",
+        "- passwort: geheim-ü7  # für den Laden",
+        "zugang: {name: anna, passwort: 'geheim-ü7'}",
+        'passwort = "geheim-ü7" # für den Laden',
+        '"passwort": "geheim-ü7",',
+        '"zugang": {"name": "anna", "passwort": "geheim-ü7"},',
+        '"zugang": {"name": "anna", "passwort": "geheim-ü7",',
+        '"geheim-ü7",',
+        "'passwort' => 'geheim-ü7',",
+        "//registry.example/:_authToken=geheim-ü7",
+        "ADRESSE=postgres://anna:geheim-ü7@db.example/laden",
+        "DB=Server=db.example;User=anna;Password=geheim-ü7;",
+        "adresse: https://db.example/laden?user=anna&password=geheim-ü7",
+        "Authorization: Bearer geheim-ü7",
+        "machine db.example login anna password geheim-ü7",
+        "https://geheim-ü7@git.example",
+        "<add key='zugang'><password>geheim-ü7</password></add>",
+        "PASSWORT=geheim-ü7 // für den Laden",
+        "zugang: [anna, geheim-ü7]",
+        "zugang: {name: anna, passwort: geheim-ü7}",
+        "db.example:5432:laden:anna:geheim-ü7",
+    ],
+)
+def test_the_value_alone_is_hidden_however_the_file_writes_it(written: str, numbers: bool) -> None:
+    lines = ["# Laden", "", written, "weiter"]
+    if numbers:
+        lines = [f"{number}: {line}" for number, line in enumerate(lines, start=9)]
+    result = {"path": ".env", "content": "\n".join(lines) + "\n"}
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, result)
+    call = ToolCall("c1", "shell_run", {"cmd": "echo geheim-ü7"})
+    answer = "Passwort geheim-ü7 im Laden, siehe passwort."
+    response = LLMResponse(content=answer, tool_calls=[call], raw={"text": answer})
+    redacted = redact_sensitive_response_taints(response, taints)
+    assert redacted.content == f"Passwort {_HIDDEN} im Laden, siehe passwort."
+    assert redacted.raw["text"] == redacted.content
+    assert redacted.tool_calls[0].arguments == {"cmd": f"echo {_HIDDEN}"}
+
+
+def test_a_password_with_the_signs_of_an_address_in_it_is_hidden() -> None:
+    content = "ADRESSE=https://anna:mein@wort/ä@db.example/laden\n"
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": content})
+    response = LLMResponse(content="anna hat mein@wort/ä.", tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == f"anna hat {_HIDDEN}."
+
+
+@pytest.mark.parametrize("numbers", [False, True])
+def test_everyday_words_of_a_longer_value_stay_readable(numbers: bool) -> None:
+    content = (
+        "TITEL=Der Laden an der Ecke, geöffnet bis 18 Uhr\n"
+        "git@github.example:laden/kasse\nREPO=ssh://git@github.example/laden.git\n"
+        "Authorization: Bearer abc-12345\n"
+        "zugang_nummer_2: {zugang_nummer_3: abc-12345}\n"
+    )
+    if numbers:
+        content = "".join(f"{number}: {line}\n" for number, line in enumerate(content.splitlines()))
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": content})
+    answer = "Der Laden hat bis 18 Uhr geöffnet, git kennt github.example, Bearer steht davor, zugang_nummer_2."
+    response = LLMResponse(content=answer, tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == answer
+
+
+def test_ordinary_settings_inside_a_longer_value_stay_readable() -> None:
+    content = (
+        "# siehe https://hilfe.example/?lang=en, seit 2026-12-30\n"
+        "DB_URL=postgresql://anna:geheim@db.example:5432/laden?schema=public&sslmode=prefer\n"
+        "DB=Server=localhost;Database=shop;User Id=anna;Password=abc;Encrypt=no;Timeout=30\n"
+        "hosts: [web, api, worker]\n"
+        "limits: {cpu: 2, memory: 512, mode: fast, max_tokens: 900}\n"
+    )
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": content})
+    answer = (
+        "The shop runs on localhost, port 5432, in fast mode, for anna. The web and api hosts have "
+        "no timeout; memory is 512 MB, 900 tokens, public schema, since 2026-12-30."
+    )
+    response = LLMResponse(content=answer, tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == answer
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "DB=Server=db.example;User=anna;Pwd=sömmer;Encrypt=no",
+        "adresse: https://db.example/laden?user=anna&access_token=sömmer&lang=de",
+        "zugang: {name: anna, password: sömmer}",
+        "eintrag: <zugang><secret>sömmer</secret></zugang>",
+    ],
+)
+def test_a_named_password_in_a_longer_value_is_hidden_when_it_is_a_word(line: str) -> None:
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": line})
+    response = LLMResponse(content="anna hat sömmer.", tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == f"anna hat {_HIDDEN}."
+
+
+def test_the_name_of_a_section_is_no_value() -> None:
+    content = (
+        '[core]\n\tbare = false\n[branch "main"]\n\tmerge = refs/heads/main\n'
+        '[branch "neu-2026-12"] ; seit heute\n[[server-2026]]\n[submodule "teile/v2-kasse"]\n'
+        '[url "https://geheim-ü7@git.example/"]\n\tinsteadOf = https://git.example/\n'
+        '["sömmer", "wïnter"]\n["frühling"]\n'
+    )
+    taints = collect_sensitive_response_taints(
+        "fs_read", {"path": ".git/config"}, {"text": content}
+    )
+    answer = "main.py for the domain, neu-2026-12, server-2026 and teile/v2-kasse."
+    response = LLMResponse(content=answer, tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == answer
+    for value in ("geheim-ü7", "sömmer", "wïnter", "frühling"):
+        response = LLMResponse(content=f"Es ist {value}.", tool_calls=[], raw={})
+        assert redact_sensitive_response_taints(response, taints).content == f"Es ist {_HIDDEN}."
+
+
+def test_a_short_number_in_json_hides_no_other_number() -> None:
+    content = (
+        '{\n  "timeout": 30,\n  "ports": [\n    80,\n    443\n  ],\n  "pin": 471,\n  "x": 4711,\n'
+    )
+    taints = collect_sensitive_response_taints("fs_read", {"path": "auth.json"}, {"text": content})
+    response = LLMResponse(content="30 s, Port 80. 471 und 4711.", tool_calls=[], raw={})
+    redacted = redact_sensitive_response_taints(response, taints)
+    assert redacted.content == f"30 s, Port 80. {_HIDDEN} und {_HIDDEN}."
+
+
+def test_deeply_nested_text_ends_no_turn() -> None:
+    result = {"content": "[" * 100_000}
+    assert collect_sensitive_response_taints("fs_read", {"path": ".env"}, result)
+
+
+def test_a_password_of_signs_alone_is_hidden() -> None:
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": "P=!?$%\n"})
+    response = LLMResponse(content="Es ist !?$%.", tool_calls=[], raw={})
+    assert redact_sensitive_response_taints(response, taints).content == f"Es ist {_HIDDEN}."
+
+
+def test_a_key_that_ends_in_equals_signs_is_hidden_without_them_hiding_code() -> None:
+    result = {"path": ".env", "content": 'schlüssel: Z2VoZWltw7w3==\nzeit: 10:30\n"an": "1",\n'}
+    taints = collect_sensitive_response_taints("fs_read", {"path": ".env"}, result)
+    response = LLMResponse(content='a == "1" um 8:30, Z2VoZWltw7w3==', tool_calls=[], raw={})
+    redacted = redact_sensitive_response_taints(response, taints)
+    assert redacted.content == f'a == "1" um 8:30, {_HIDDEN}'
+
+
+def test_the_values_of_a_long_line_are_found_in_a_time_that_grows_with_its_length() -> None:
+    started = time.monotonic()
+    for part in (
+        '"',
+        '\\"',
+        "1: ",
+        "://a:",
+        "=",
+        '": "',
+        " #",
+        "'x':",
+        "://a@",
+        ">a</",
+        "[a,",
+        "a=b;",
+    ):
+        content = part * (200_000 // len(part))
+        collect_sensitive_response_taints("fs_read", {"path": ".env"}, {"content": content})
+    assert time.monotonic() - started < 10

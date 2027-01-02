@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -225,13 +226,29 @@ def test_bridge_import_overlaps_only_the_first_session_source_read(world: _World
 def test_getting_ready_opens_nothing_and_the_first_session_is_the_same(world: _World) -> None:
     host = world.host()
     loaded = []
+    apps_read = threading.Event()
     host.agent._load_agent = lambda: loaded.append(True)
+    host.agent._load_apps = apps_read.set
     initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
     assert initialized["agentCapabilities"]["_meta"]["alysis"]["getReady"] == 1
     assert host.call("_alysis/ready", {}) == {}
     assert loaded == [True] and not host.sessions and host.agent._live_bridge is None
+    assert apps_read.wait(5)
     assert _model_option(_open(host))["currentValue"] == "auto"
     assert [_runs_on(session) for session in host.sessions] == [("alysis", "small")]
+
+
+def test_getting_ready_does_not_wait_for_the_connected_apps(world: _World) -> None:
+    host = world.host()
+    answered = threading.Event()
+    host.agent._load_apps = lambda: answered.wait(30)
+    host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
+    try:
+        started = time.monotonic()
+        assert host.call("_alysis/ready", {}) == {}
+        assert time.monotonic() - started < 15
+    finally:
+        answered.set()
 
 
 def test_what_fails_while_getting_ready_is_said_by_the_session(world: _World) -> None:
@@ -240,7 +257,7 @@ def test_what_fails_while_getting_ready_is_said_by_the_session(world: _World) ->
     def broken():
         raise ImportError("a damaged file")
 
-    host.agent._load_agent = broken
+    host.agent._load_agent = host.agent._load_apps = broken
     read = host.agent._source_catalog._read
     world.monkeypatch.setattr(host.agent._source_catalog, "_read", broken)
     host.call("initialize", {"protocolVersion": 1, "clientCapabilities": TAKES})
@@ -1078,7 +1095,8 @@ def _in_a_new_process(tmp_path: Path, *methods: str) -> tuple[dict[int, Any], st
 
     program = (
         "import sys, atexit; sys.argv = ['alysis', 'acp']\n"
-        "heavy = ('alysis_code.ide.stdio_bridge', 'alysis_code.agent.session')\n"
+        "heavy = ('alysis_code.ide.stdio_bridge', 'alysis_code.agent.session', "
+        "'alysis_code.mcp.client', 'alysis_code.session_reopen')\n"
         "atexit.register(lambda: print('LOADED', [n for n in heavy if n in sys.modules], "
         "file=sys.stderr))\n"
         "import runpy; runpy.run_module('alysis_code', run_name='__main__')\n"
@@ -1117,5 +1135,8 @@ def test_the_model_list_loads_nothing_a_session_needs(tmp_path: Path) -> None:
 def test_getting_ready_loads_what_a_session_needs_and_saves_no_chat(tmp_path: Path) -> None:
     answers, loaded = _in_a_new_process(tmp_path, "_alysis/ready")
     assert answers[2]["result"] == {}
-    assert "LOADED ['alysis_code.ide.stdio_bridge', 'alysis_code.agent.session']" in loaded
+    assert (
+        "LOADED ['alysis_code.ide.stdio_bridge', 'alysis_code.agent.session', "
+        "'alysis_code.mcp.client', 'alysis_code.session_reopen']" in loaded
+    )
     assert not list((tmp_path / "data").rglob("*.jsonl"))

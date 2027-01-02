@@ -1738,6 +1738,40 @@ def alysis_request_limit(err: BaseException) -> str | None:
     return "" if _EDGE_PAUSE.match(message) else None
 
 
+# How the gateway words its refusal of a model where the model's provider doesn't allow it to be
+# used: for answers, for reading pictures with the helper model, and for making pictures. Released
+# engines show the first two as sent.
+_NOT_OFFERED_HERE = {
+    "This model is not included in the models we can offer in your country or region,": (
+        "not_offered_here"
+    ),
+    "This model is not included in the models that can read images in your country or region.": (
+        "images_not_read_here"
+    ),
+    "Pictures are not available in your country or region,": "not_offered_here",
+}
+
+
+def alysis_not_offered_here(err: BaseException) -> str | None:
+    """What the hosted gateway refused because a model's provider doesn't allow its use where the
+    request came from: "not_offered_here", the model itself, or "images_not_read_here", only the
+    model that reads pictures for one that can't. The second still answers without the pictures.
+    Nothing was started or charged.
+
+    The gateway's own code is the one of a model outside the plan, so a turn's failure carries
+    "model_" and this instead (owls_failures.py, bots/failures.py).
+    """
+    if not isinstance(err, LLMError):
+        return None
+    error = _json_error_payload(_llm_error_body(err)).get("error")
+    if not isinstance(error, dict) or error.get("code") != "model_not_allowed":
+        return None
+    message = str(error.get("message"))
+    return next(
+        (refused for words, refused in _NOT_OFFERED_HERE.items() if message.startswith(words)), None
+    )
+
+
 # How the gateway words that its own servers have no room for the moment.
 _HOSTED_CAPACITY_BUSY = "Hosted model capacity is busy. Retry in "
 

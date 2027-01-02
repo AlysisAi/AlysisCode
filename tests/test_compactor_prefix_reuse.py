@@ -24,7 +24,7 @@ from alysis_code.compaction.settings import CompactionSettings
 from alysis_code.config import AppConfig
 from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
 from alysis_code.llm.gemini_generate_content import GeminiGenerateContentClient
-from alysis_code.llm.metadata import PROVIDER_METADATA_KEY
+from alysis_code.llm.metadata import JOINED_TOOLS_KEY, PROVIDER_METADATA_KEY
 from alysis_code.llm.openai_compat import OpenAICompatClient
 from alysis_code.llm.openai_responses import OpenAIResponsesClient
 from alysis_code.model_registry import ModelRegistry
@@ -350,6 +350,30 @@ def test_summary_request_reuses_actual_wire_prefix_and_current_tools(
         assert summarized.get("tool_choice") != "none"
     assert working == original
     assert TOOLS == original_tools
+
+
+def test_summary_reuses_a_history_that_says_where_a_tool_joined(tmp_path: Path) -> None:
+    main_requests: list[dict[str, Any]] = []
+    summary_requests: list[dict[str, Any]] = []
+    main = _client("responses", main_requests, supports_prompt_parts=True)
+    summary_client = _client("responses", summary_requests, supports_prompt_parts=True)
+    compactor = _compactor(tmp_path, main_client=main, compactor_client=summary_client)
+    working = _history(turns=2)
+    working[3][JOINED_TOOLS_KEY] = ["read_record"]
+
+    main.chat(messages=working[:5], tools=TOOLS, stream=False)
+    built = _prefix_request(compactor, working)
+    assert built is not None
+    messages, tools = built
+    assert compactor._call_compactor(prompt_messages=messages, tool_list=tools) is not None
+    [initial], [summarized] = main_requests, summary_requests
+    assert initial["input"][-2]["type"] == "additional_tools"
+    assert summarized["input"][: len(initial["input"])] == initial["input"]
+    assert summarized.get("tools") == initial.get("tools")
+
+    without = _client("responses", summary_requests)
+    compactor = _compactor(tmp_path, main_client=main, compactor_client=without)
+    assert _prefix_request(compactor, working) is None
 
 
 @pytest.mark.parametrize(

@@ -9,8 +9,8 @@ from unittest.mock import Mock
 
 import httpx
 import pytest
-from click import Abort
 from rich.console import Console
+from typer import Abort
 from typer.testing import CliRunner
 
 from alysis_code import cli as cli_mod

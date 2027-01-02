@@ -609,6 +609,9 @@ class ResolvedMcpServer:
     # tools are that session's working tools, so their schemas go with every request instead of
     # waiting behind tool_search like the person's many connected apps.
     schemas_up_front: bool = False
+    # How long one of this server's tools may take, where the host that mounted it says so: its
+    # tools end a long step themselves, later than ``call_timeout_s`` would give up on it.
+    tool_call_timeout_s: float | None = None
     # The ACP host bound this exact server to its private verified plugin mount.
     owl_plugin_id: str | None = None
 

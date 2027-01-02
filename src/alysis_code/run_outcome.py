@@ -84,6 +84,8 @@ def task_outcome_record(
             verification_failures["from_before_count"] = from_before
         if missing_programs := state.get("observed_programs_missing"):
             verification_failures["program_missing_count"] = missing_programs
+        if observed_failure and state.get("nothing_to_verify") is True:
+            verification_failures["nothing_to_verify"] = True
         call_id = state.get("last_observed_verification_failure_tool_call_id")
         if observed_failure and isinstance(call_id, str) and call_id:
             verification_failures["last_observed_tool_call_id"] = call_id
@@ -187,6 +189,8 @@ OUTCOME_NOTES = {
     "incomplete": "The task is incomplete.",
     "checks_failed": "Not verified: required or observed checks failed.",
     "observed_checks_failed": "The result is unverified. {count} observed checks failed and remain unresolved.",
+    # The turn changed nothing, so the failure is what a check found, not an open point of its work.
+    "checks_run_failed": "{count} checks that were run failed.",
     "links_unchecked": "Link availability has not been verified.",
     "other_checks_open": "Required checks also failed or could not be confirmed.",
     "requirements_open": "Observed checks passed; complete task requirements remain unconfirmed.",
@@ -208,7 +212,12 @@ _ONLY_TESTS_UNRUN = frozenset(
 )
 _MAX_NOTE_ITEMS = 10
 _MAX_NOTE_ITEM_CHARS = 80
-_ONE_CHECK_FAILED = "The result is unverified. One observed check failed and remains unresolved."
+_ONE_CHECK = {
+    "observed_checks_failed": (
+        "The result is unverified. One observed check failed and remains unresolved."
+    ),
+    "checks_run_failed": "One check that was run failed.",
+}
 
 
 # What a turn's files and the tests around a change showed, said below the reply: the line for one
@@ -350,7 +359,7 @@ def _outcome_notes(
 
 def _note_line(note: dict[str, Any]) -> str:
     if note.get("count") == 1:
-        return _ONE_CHECK_FAILED
+        return _ONE_CHECK[note["note"]]
     items = "; ".join(f"“{item}”" for item in note.get("items", ()))
     return OUTCOME_NOTES[note["note"]].format(count=note.get("count"), items=items)
 
@@ -403,7 +412,12 @@ def _general_notes(record: dict[str, Any], *, owl: bool) -> list[tuple[str, int 
                 # unless another check passed.
                 missing_programs = failures.get("program_missing_count", 0)
                 if observed > missing_programs:
-                    return [("observed_checks_failed", observed - missing_programs), *links]
+                    note = (
+                        "checks_run_failed"
+                        if failures.get("nothing_to_verify")
+                        else "observed_checks_failed"
+                    )
+                    return [(note, observed - missing_programs), *links]
                 if missing_programs and record.get("material_paths"):
                     if not record.get("observed_passing_checks"):
                         return [("change_untested", None), *links]

@@ -87,7 +87,13 @@ def test_a_sensitive_file_says_whether_it_is_deleted_or_opened(tmp_path):
 @pytest.mark.parametrize(
     ("tool", "arguments", "title", "details"),
     [
-        ("fs_write", {"path": "ν.md", "content": "x"}, "Allow this file change?", {"File": "ν.md"}),
+        ("fs_write", {"path": "ν.md", "content": "x"}, "Create this file?", {"File": "ν.md"}),
+        (
+            "fs_write",
+            {"path": "a.txt", "content": "y"},
+            "Allow this file change?",
+            {"File": "a.txt"},
+        ),
         (
             "fs_move",
             {"source_path": "a.txt", "destination_path": "b/a.txt"},
@@ -228,7 +234,16 @@ def test_the_card_for_page_pictures_names_the_file_they_show():
     assert card["raw"]["operationId"] == "filePictures"
 
 
-def test_one_card_for_a_file_and_its_page_pictures_names_the_file_and_both_steps():
+@pytest.mark.parametrize(
+    ("new", "step", "operation"),
+    [
+        (False, "Allow this file change", "fileChangePictures"),
+        (True, "Create this file", "fileCreatePictures"),
+    ],
+)
+def test_one_card_for_a_file_and_its_page_pictures_names_the_file_and_both_steps(
+    new, step, operation
+):
     card = approval_card(
         {
             "approval_kind": "fs_write",
@@ -237,15 +252,14 @@ def test_one_card_for_a_file_and_its_page_pictures_names_the_file_and_both_steps
             "metadata": {
                 "purpose": "document_with_verification_files",
                 "source_artifact": "Πλάνο.docx",
+                **({"new_files": True} if new else {}),
             },
         },
         {},
     )
-    assert card["title"] == (
-        "Allow this file change, and save pictures of its pages to look at them?"
-    )
+    assert card["title"] == f"{step}, and save pictures of its pages to look at them?"
     assert card["details"] == [{"label": "File", "value": "Πλάνο.docx"}]
-    assert card["raw"]["operationId"] == "fileChangePictures"
+    assert card["raw"]["operationId"] == operation
 
 
 def _outside_card(access, tool: str, arguments: dict) -> dict:
@@ -449,3 +463,27 @@ def test_a_command_that_also_deletes_says_what_and_warns(access):
     assert rows["What it deletes"].startswith("Deletes 2 files for good: γ.txt, a;b.txt")
     assert rows["May read there"] == "For this step only" and rows["Command"] == command
     assert (card["intent"], card["warning"]) == ("destructive", "irreversible")
+
+
+def _patch(*names: tuple[str, bool]) -> str:
+    return "".join(
+        f"diff --git a/{name} b/{name}\n"
+        + ("new file mode 100644\n--- /dev/null\n" if new else f"--- a/{name}\n")
+        + f"+++ b/{name}\n"
+        + ("@@ -0,0 +1 @@\n+κείμενο\n" if new else "@@ -1 +1 @@\n-x\n+κείμενο\n")
+        for name, new in names
+    )
+
+
+@pytest.mark.parametrize(
+    ("names", "title", "operation"),
+    [
+        ([("νέο.txt", True)], "Create this file?", "fileCreate"),
+        ([("νέο.txt", True), ("新.txt", True)], "Create these files?", "filesCreate"),
+        ([("νέο.txt", True), ("a.txt", False)], "Allow these file changes?", "filesChange"),
+    ],
+)
+def test_only_a_step_whose_files_are_all_new_says_create(tmp_path, names, title, operation):
+    (tmp_path / "a.txt").write_text("x\n", encoding="utf-8")
+    card = _asked(tmp_path, "git_apply_patch", {"patch": _patch(*names)})
+    assert (card["title"], card["raw"]["operationId"]) == (title, operation)

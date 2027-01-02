@@ -487,6 +487,8 @@
         "title.planLimitWithoutReset",
         "title.planInactive",
         "title.providerNotConnected",
+        "title.modelNotOfferedHere",
+        "title.imagesNotReadHere",
         "title.providerSignedOut",
         "title.providerRateLimited",
         "title.providerOutage",
@@ -519,6 +521,7 @@
         "body.checkPlan",
         "body.choosePlan",
         "body.chooseModel",
+        "body.chooseModelForImages",
         "body.reconnectProvider",
         "body.tryInAMinute",
         "body.tryInFewMinutes",
@@ -1336,7 +1339,8 @@
           "enum": [
             "irreversible",
             "security",
-            "sharesData"
+            "sharesData",
+            "privateLink"
           ]
         },
         "raw": {
@@ -1442,7 +1446,8 @@
           "minItems": 0
         },
         "body": {
-          "type": "string"
+          "type": "string",
+          "x-owl-private-links": true
         },
         "version": {
           "type": "integer",
@@ -1493,6 +1498,11 @@
         },
         "sendable": {
           "type": "boolean"
+        },
+        "warning": {
+          "enum": [
+            "privateLink"
+          ]
         }
       },
       "required": [
@@ -2018,7 +2028,8 @@
           "maximum": 9007199254740991
         },
         "body": {
-          "type": "string"
+          "type": "string",
+          "x-owl-private-links": true
         }
       },
       "required": [

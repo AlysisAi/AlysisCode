@@ -362,7 +362,10 @@ def test_load_chat_resume_messages_uses_latest_compacted_snapshot(tmp_path: Path
     assert all("old raw" not in str(message.get("content") or "") for message in loaded)
 
 
-_SYNTHETIC_TOOL_RESULT_CONTENT = "[tool result unavailable after session resume]"
+_SYNTHETIC_TOOL_RESULT_CONTENT = (
+    "[tool result unavailable after session resume: the call was cut off and may or may not have "
+    "run; check before repeating it]"
+)
 
 
 def _assert_resume_tool_pairing(messages: list[dict[str, Any]]) -> None:

@@ -2106,3 +2106,56 @@ def test_a_refusal_of_a_short_conversation_teaches_no_ceiling(tmp_path: Path) ->
         assert compactor._input_budget(model) == advertised
     finally:
         session.close()
+
+
+def test_messages_moved_out_of_the_chat_are_stored_without_secrets(tmp_path: Path) -> None:
+    key = "sk-proj-aB3dE5gH7jK9mN1pQ3rS5tU7"
+    session = create_session(
+        cfg=_make_cfg(),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=4,
+        no_log=False,
+        api_key_override="x",
+        session_log_dir_override=tmp_path / "logs",
+        session_id_override="compaction-secrets",
+    )
+    session.client = _FakeMainClient()  # type: ignore[assignment]
+    assert session.conversation_compactor is not None
+    session.conversation_compactor.compactor_client = _FakeCompactorClient(  # type: ignore[assignment]
+        [_summary(decisions=["d1"])]
+    )
+    printed = json.dumps({"stdout": f"αρχή\nOPENAI_API_KEY={key}\nτέλος"}, ensure_ascii=False)
+    call = {"name": "shell_run", "arguments": json.dumps({"cmd": f"echo {key}"})}
+    try:
+        session.messages += [
+            {"role": "user", "content": f"Το κλειδί μου: {key} για το έργο"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": "c1", "type": "function", "function": call}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": printed},
+            {"role": "assistant", "content": "Έτοιμο."},
+        ]
+        _append_turns(session, count=7, prefix="old")
+        moved_out = list(session.messages)
+        session.messages, changed = session.conversation_compactor.compact_now(
+            messages=session.messages,
+            tool_list=session.tool_list,
+            main_model=session.client.model,
+        )
+    finally:
+        session.close()
+
+    assert changed is True
+    # Only the stored copy is changed, not what the chat still holds.
+    assert key in json.dumps(moved_out)
+    [chunk] = (_compaction_session_dir(session) / "history").glob("chunk_*.jsonl")
+    stored = chunk.read_text(encoding="utf-8")
+    assert key not in stored
+    rows = [json.loads(line)["message"] for line in stored.splitlines()]
+    assert {"role": "user", "content": "Το κλειδί μου: <redacted> για το έργο"} in rows
+    [result] = [row for row in rows if row["role"] == "tool"]
+    assert json.loads(result["content"]) == {"stdout": "αρχή\nOPENAI_API_KEY=<redacted>\nτέλος"}

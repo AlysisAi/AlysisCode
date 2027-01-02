@@ -38,9 +38,10 @@ import re
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
-from contextlib import redirect_stdout, suppress
+from contextlib import nullcontext, redirect_stdout, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import cached_property, partial
@@ -48,8 +49,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
 from .. import __version__
+from ..agent.between_turns import ShortenBetweenTurns
 from ..agent.tool_discovery import FALLBACK_UP_FRONT_SCHEMA_CHARS
-from ..bots.owl_system import OWL_GREETING, OwlProfile, owl_system_prompt
+from ..bots.owl_setup import parse_owl_setup
+from ..bots.owl_system import (
+    OWL_GREETING,
+    SECRET_REFERENCE_FORMS,
+    TOOL_GROUP_LABELS,
+    OwlProfile,
+    owl_system_prompt,
+)
 from ..bots.reply_style import PROGRESS_NOTE_GUIDANCE, REPLY_STYLE
 from ..llm.types import assistant_source
 from ..owls_failures import (
@@ -96,6 +105,7 @@ if TYPE_CHECKING:
     from .owl_files import OwlFileTools
     from .owl_first_run import OwlFirstRun
     from .owl_permission_rules import PermissionRules
+    from .owl_routine_folders import RoutineFolders
     from .owl_turn import OwlTurnStream
     from .updates import SessionUpdates
 
@@ -249,6 +259,8 @@ class _Session:
     first_run: OwlFirstRun | None = None
     has_conversation: bool = False
     followup_parent: str | None = None
+    # Shortens an owl's long chat after its answer, while nobody uses the chat.
+    shortening: ShortenBetweenTurns = field(default_factory=ShortenBetweenTurns)
 
 
 @dataclass
@@ -415,6 +427,43 @@ def _refresh_owl_apps(session: Any, exclude: frozenset[str], app: str, connectio
     return loaded
 
 
+def _fetch_missing_owl_apps(session: Any, exclude: frozenset[str]) -> Any:
+    """The account's apps that a chat's own load left out, and that load's status."""
+    from ..hub_apps import load_missing_hub_catalogs
+
+    if getattr(session, "has_exclusive_tool_surface", False):
+        return [], {"missing": False}
+    current = list(session.host_tool_inputs.get("connector_mcp") or ())
+    return load_missing_hub_catalogs(current, exclude=exclude)
+
+
+def _attach_missing_owl_apps(session: Any, fetched: Any) -> bool:
+    """Add the fetched apps to a chat, on its turn's own thread; whether some are still missing.
+
+    The apps it has keep their tools and accounts, and each new one is bound as at the chat's
+    start: its tools' approvals are those of an app loaded then."""
+    from ..cli_impl.commands.welcome import _rebuild_session_tools_for_mode
+
+    added, status = fetched
+    inputs = session.host_tool_inputs
+    current = list(inputs.get("connector_mcp") or ())
+    have = {catalog["plugin_id"] for catalog in current}
+    added = [catalog for catalog in added if catalog["plugin_id"] not in have]
+    _log(f"Owl apps loaded again: {len(added)} added, still missing: {status['missing']}")
+    if not added:
+        return status["missing"]
+    inputs["connector_mcp"] = [*current, *added]
+    try:
+        _rebuild_session_tools_for_mode(session=session, mode=session.mode)
+    except Exception as error:  # noqa: BLE001 - the turn goes on with the apps it had
+        # The host's log gets the error's name, never its message.
+        _log(f"Owl apps did not attach: {type(error).__name__}")
+        inputs["connector_mcp"] = current
+        return True
+    session.owl_apps_generation = getattr(session, "owl_apps_generation", 0) + 1
+    return status["missing"]
+
+
 def _owl_consent() -> OwlConsent:
     from ..config import _data_dir
 
@@ -430,6 +479,7 @@ class AcpAgent:
         bridge_factory: Callable[[TextIO, Callable[..., Any]], Any] = _default_bridge,
         prepare_bridge: Callable[[], Any] | None = None,
         load_agent: Callable[[], Any] = lambda: None,
+        load_apps: Callable[[], Any] = lambda: None,
         create_session_fn: Callable[..., Any] = _default_create_session,
         model_catalog: Callable[[], tuple[str, ...]] = account_models,
         source_catalog: SourceCatalog | None = None,
@@ -461,6 +511,8 @@ class AcpAgent:
         # Sessions session/load is creating again: the engine session made for each, until its
         # conversation is reopened.
         self._reopening: dict[str, Any] = {}
+        #: When the engine session being created under this id began to be built.
+        self._building_since: dict[str, float] = {}
         self._create_session_fn = create_session_fn
         self._model_catalog = model_catalog
         self._catalog: tuple[str, ...] | None = None
@@ -474,6 +526,7 @@ class AcpAgent:
         self._bridge_factory = bridge_factory
         self._prepare_bridge = prepare_bridge
         self._load_agent = load_agent
+        self._load_apps = load_apps
         self._live_bridge: Any = None
         self._dispatcher = threading.Thread(
             target=self._dispatch_events, name="alysis-acp-events", daemon=True
@@ -523,6 +576,11 @@ class AcpAgent:
         if self._closed.is_set():
             return
         self._closed.set()
+        # Every chat, not only those still answering: a chat is shortened once its answer is out.
+        with self._sessions_lock:
+            sessions = list(self._sessions.values())
+        for session in sessions:
+            session.shortening.close()
         if self._live_bridge is not None:
             # EOF disconnects the person from Owl cards. The bridge owns
             # approvals, but only ACP can wake the other decision waiters.
@@ -653,14 +711,16 @@ class AcpAgent:
             "_alysis/models/list": self._list_models,
             "_alysis/ready": self._get_ready,
         }
+        session = self._session_or_none(params.get("sessionId"))
         try:
-            if method == "session/prompt":
-                self._start_prompt(request_id, params)
-                return
-            handler = handlers.get(method)
-            if handler is None:
-                raise AcpError(METHOD_NOT_FOUND, f"Unknown method: {method}")
-            result = handler(params)
+            with session.shortening.paused() if session is not None else nullcontext():
+                if method == "session/prompt":
+                    self._start_prompt(request_id, params)
+                    return
+                handler = handlers.get(method)
+                if handler is None:
+                    raise AcpError(METHOD_NOT_FOUND, f"Unknown method: {method}")
+                result = handler(params)
         except AcpError as error:
             self._send_error(request_id, error.code, error.message, error.data)
             return
@@ -1025,12 +1085,20 @@ class AcpAgent:
                 # the person asked for when the turn's result is checked.
                 # owlCall: session/prompt takes _meta.alysis.owlCall ({"room": bool}) while the
                 # person is on a live voice call with the owl: the turn gets spoken-style rules.
+                # owlSetup: session/prompt takes _meta.alysis.owlSetup ({"folder", "apps"}) on the
+                # turn the person asks the owl to set itself up: that turn gets the setup steps.
+                # With owlSetup 2 it also takes "answering": true on the person's next message
+                # after that request, which most often answers the owl's setup questions: that
+                # turn gets the steps too, without asking the questions again.
                 # owlPermissions: with owlTurn.permissions 1 the host keeps the person's standing
                 # choices ("Don't ask again") and answers their cards itself: approval.requested
                 # names the action a choice may cover (permission), and the engine saves none.
                 # owlPermissionRules: session/prompt takes _meta.alysis.permissionRules, what the
                 # person wants to be asked about, and _alysis/permissions/check says which rules in
                 # their own words cover an open request (owl_permission_rules.py).
+                # owlRoutineFolders: a routine's session/prompt takes _meta.alysis.owlRoutineFolders,
+                # the folders of the owl's own chats it may read without a card
+                # (owl_routine_folders.py).
                 # session/load reopens a saved session by its id with the setup the load sends
                 # (as session/new takes it) and the conversation the engine kept, summaries
                 # included; _meta.alysis.replay false skips replaying it. contextUsage: after each model call the host gets usage_update with
@@ -1052,6 +1120,9 @@ class AcpAgent:
                 # gets approval cards whose fixed words also carry the keys the host shows them by
                 # in the person's language (copy on the card and on each detail); without it the
                 # cards are exactly as before.
+                # owlPrivateLinks 1: with privateLinks 1 there, a message that holds a link which
+                # lets its reader in gets its card, which carries the warning "privateLink". Without
+                # it a draft with such a link can be refused, and no card carries that warning.
                 "_meta": {
                     "alysis": {
                         "mcpToolSchemaBytes": FALLBACK_UP_FRONT_SCHEMA_CHARS,
@@ -1082,6 +1153,19 @@ class AcpAgent:
                         "owlPrompt": 1,
                         # The owl profile may carry ownEmail: {address, sending} (bots/owl_system.py).
                         "owlOwnEmail": 1,
+                        # The owl profile may carry cloudHome: "personal" | "team" (bots/owl_system.py).
+                        "owlCloudHome": 1,
+                        # The owl profile may carry savedSecrets: {names: [{name, refOnly?}],
+                        # more?, references?}, the Vault's names only (bots/owl_system.py).
+                        "owlSavedSecrets": 1,
+                        # The owl profile may carry limits: {meetings?: "noCloudComputer",
+                        # toolsOff?, mcpOff?: [{name, key?}], github?: {enabled: false} |
+                        # {repositories, more?}}, what it can't reach here (bots/owl_system.py).
+                        "owlLimits": 1,
+                        # The owl profile may carry toConnect: {movedFrom?, signIn?: [{name, app?}],
+                        # otherApp?: [{name, app?, connected?}], apps?, unreachable?: [{name,
+                        # computer, why}]}, what it still needs the person for (bots/owl_system.py).
+                        "owlToConnect": 1,
                         # The profile takes the person's departmentContext and everyOwlRules.
                         "owlSettings": 1,
                         "owlGreeting": 1,
@@ -1094,6 +1178,9 @@ class AcpAgent:
                         "keptContext": True,
                         "owlHistory": True,
                         "owlHostWorkerReports": True,
+                        # The owl profile may carry hostPartialReports: the host gives the owl the
+                        # reason and partial of a worker.failed itself. Without it the Engine does.
+                        "owlHostPartialReports": True,
                         "owlReviewedPlugins": True,
                         "owlArtifactFiles": 1,
                         "owlDecisionCards": 1,
@@ -1106,9 +1193,12 @@ class AcpAgent:
                         "owlFullAccess": 1,
                         "owlAsked": 1,
                         "owlCall": 1,
+                        "owlSetup": 2,
                         "owlPermissions": 1,
                         "owlPermissionRules": 1,
+                        "owlRoutineFolders": 1,
                         "owlApprovalCopy": 1,
+                        "owlPrivateLinks": 1,
                         "aiSources": True,
                         "modelList": 1,
                         "getReady": 1,
@@ -1137,9 +1227,18 @@ class AcpAgent:
         if self._host_takes_sources:
             with suppress(Exception):
                 self._opening_sources()
+            # The tool lists of the connected apps come over the network and are kept a while. The
+            # session still asks which apps are connected now, and which of them it may use.
+            threading.Thread(
+                target=self._read_ahead, name="alysis-acp-apps-ahead", daemon=True
+            ).start()
         with suppress(Exception):
             self._load_agent()
         return {}
+
+    def _read_ahead(self) -> None:
+        with suppress(Exception):
+            self._load_apps()
 
     def _load_session(self, params: dict[str, Any]) -> dict[str, Any]:
         session_id = params.get("sessionId")
@@ -1393,11 +1492,12 @@ class AcpAgent:
             self._session_skills_folders[session_id] = skills_folder
         if reopen is not None:
             self._reopening[session_id] = None
+        opening_started = time.monotonic()
         try:
             if self._host_takes_sources and choice is None:
                 sources = self._opening_sources()
                 choice = _first_choice(sources)
-            create_started = time.monotonic()
+            create_started = self._building_since[session_id] = time.monotonic()
             created = self._call(
                 "session.create",
                 {
@@ -1441,8 +1541,10 @@ class AcpAgent:
             self._session_skills_folders.pop(session_id, None)
             self._session_scopes.pop(session_id, None)
             engine_session = self._reopening.pop(session_id, None)
+            building_since = self._building_since.pop(session_id, 0.0)
         if os.environ.get("ALYSIS_OWLS_TURN_DEBUG") == "1":
             _log(f"Owls session_create_ms={round(1000 * (time.monotonic() - create_started))}")
+        created_at = time.monotonic()
         # Context can be inspected before the first prompt, including on cold load.
         if choice and (owl_id or followup_parent or owl_worker):
             owl_routes.apply_input_limits(
@@ -1471,7 +1573,7 @@ class AcpAgent:
                 for worker_id, report in live.pending_worker_reports.items()
                 if worker_id not in reopened.worker_report_ids
             }
-            if keep and not (owl_profile and owl_profile.host_worker_reports)
+            if keep
             else {},
             files=files,
             questions=questions,
@@ -1503,6 +1605,21 @@ class AcpAgent:
                     files.restore(saved())
                 worker_results = self._owl_activity.restored(session, saved(), restart=live is None)
         meta: dict[str, Any] = {}
+        if owl_id:
+            # Where the time of a slow start went, for the host's log.
+            manager = getattr(
+                self._owl_activity.engine_sessions.get(session_id), "mcp_manager", None
+            )
+            meta["openedMs"] = {
+                name: round(1000 * seconds)
+                for name, seconds in (
+                    ("sources", create_started - opening_started),
+                    ("apps", building_since - create_started),
+                    ("engine", created_at - building_since),
+                    ("servers", getattr(manager, "catalogs_seconds", 0.0)),
+                    ("conversation", time.monotonic() - created_at),
+                )
+            }
         if owl_profile is not None:
             if reopened is not None and (retention := _owl_retention(engine_session)):
                 meta["owlRetention"] = retention
@@ -1517,6 +1634,11 @@ class AcpAgent:
             # Which of the host's servers go with every request, and which the model loads
             # through tool_search because the session's tool budget is spent.
             meta["mcpUpFront"] = up_front
+        if connections is not None:
+            from ..hub_apps import missing_hub_apps
+
+            # An app whose tools didn't come in time joins before the chat's next turn.
+            connections.opened(missing_hub_apps(created.get("hub_apps")))
         apps = _apps_status(created.get("hub_apps")) if wants_apps else None
         if apps is not None:
             # How many connected apps joined, or why none could (signed out, offline, ...).
@@ -1561,6 +1683,7 @@ class AcpAgent:
             with self._sessions_lock:
                 self._sessions.pop(session.session_id, None)
                 self._owl_activity.engine_sessions.pop(session.session_id, None)
+        session.shortening.close()
         try:
             self._call("session.close", {"session_id": session.session_id})
         except BridgeError:
@@ -1760,6 +1883,8 @@ class AcpAgent:
             owl.page_failure = type(page_version) is int and page_version == 1
             copy_version = turn_meta.get("approvalCopy")
             owl.approval_copy = type(copy_version) is int and copy_version == 1
+            links_version = turn_meta.get("privateLinks")
+            owl.private_links = type(links_version) is int and links_version == 1
             status_version = turn_meta.get("foregroundStatus")
             owl.foreground_status = type(status_version) is int and status_version == 1
             owl.guarded = session.owl_profile is not None
@@ -1826,12 +1951,12 @@ class AcpAgent:
                 raise invalid_params("Only the lead owl can review a failure.")
             owl.decisions = owl.chat_messages = False
         if owl is not None and owl.decisions:
-            from ..private_text import holds_private_text, without_private_text
+            from ..private_text import holds_key, without_private_text
 
             if owl.routine:
                 # Nobody is typing: a mail or an event that brings a password is read without it.
                 prompt = replace(prompt, text=without_private_text(prompt.text))
-            elif holds_private_text(prompt.text):
+            elif holds_key(prompt.text):
                 owl.emit(
                     "turn.blocked",
                     reason="I won't keep that in the chat. Pop it in here instead.",
@@ -1857,6 +1982,12 @@ class AcpAgent:
         host_servers = _host_servers(params.get("_meta"))
         # What the person wants to be asked about, whoever started the turn.
         rules = _permission_rules(params.get("_meta"))
+        # What an outside event brings isn't the person's word, so it opens nothing.
+        folders = (
+            _routine_folders(params["_meta"])
+            if owl is not None and owl.routine and not owl.routine_event
+            else None
+        )
         # The live voice call the owl is on, if any: its reply is read aloud.
         owl_call = _owl_call(params.get("_meta")) if owl is not None else None
         coordination = bool(
@@ -1867,6 +1998,15 @@ class AcpAgent:
         if investigation or coordination or (owl and owl.routine):
             # A peer's work and an unattended run never inherit the original person's grant.
             person_request = None
+        if owl is not None:
+            # Only the host knows who started a turn: another owl's message or a meeting's notes
+            # come as a plain prompt too, without its word for the person.
+            owl.persons_own = person_request is not None
+        # Only the person's own turn runs on their Full access: a routine run, a peer's work and a
+        # review keep the owl's rules on asking.
+        full_access = bool(
+            owl and owl.full_access and not (investigation or coordination or owl.routine)
+        )
         # A prompt pipelined behind an accepted Stop belongs to this conversation.
         # Let the dispatcher settle the job before deciding whether work overlaps.
         previous = session.prompt
@@ -1939,19 +2079,21 @@ class AcpAgent:
                 raise invalid_params("The lead owl is unavailable for this review.")
             can_connect = bool(owl and owl.decisions and not owl.routine and not coordination)
             if engine is not None:
-                engine.person_asks_first = None
+                engine.person_asks_first = engine.owl_routine_reads = None
+                if folders:
+                    engine.owl_routine_reads = folders.lets_read
                 if rules:
                     from .owl_permission_rules import OwnWords
 
-                    engine.person_asks_first = partial(
-                        rules.asks_first,
-                        covered=OwnWords(
-                            rules,
-                            engine,
-                            request=prompt.text if person_request else "",
-                            time_zone=session.owl_profile.timezone if session.owl_profile else "",
-                        ).cover,
-                    )
+                    covered = OwnWords(
+                        rules,
+                        engine,
+                        request=prompt.text if person_request else "",
+                        time_zone=session.owl_profile.timezone if session.owl_profile else "",
+                    ).cover
+                    engine.person_asks_first = partial(rules.asks_first, covered=covered)
+                    if folders and rules.ask_rules:
+                        engine.owl_routine_reads = partial(folders.lets_read, asked_about=covered)
                 engine.person_ask_rules = rules.ask_rules if rules else None
                 engine.owl_investigation = investigation
                 engine.owl_coordination = coordination or investigation
@@ -2002,9 +2144,9 @@ class AcpAgent:
                 if session.owl_profile and engine is not None:
                     # Preserve the chat prefix across turns and reloads. A Stop rolls back
                     # the current turn only. Never persist per-turn notes or file contents.
-                    history = owl_source(
-                        "Earlier conversation", without_private_text(prompt.history)
-                    )
+                    # A password the person wrote stays for the work it was written for.
+                    said = without_private_text(prompt.history, named=bool(owl and owl.routine))
+                    history = owl_source("Earlier conversation", said)
                     entry: dict[str, Any] = {
                         "role": "user",
                         "content": history,
@@ -2082,17 +2224,31 @@ class AcpAgent:
                 send["own_computer"] = own_computer
             if host_servers is not None:
                 send["host_servers"] = host_servers
+            setup = (
+                _owl_setup(params.get("_meta"))
+                if owl is not None and not (investigation or coordination or owl.routine)
+                else None
+            )
+            if setup is not None:
+                # Only the person's own request sets the owl up: a routine run and a peer's work
+                # never get the steps.
+                chief = bool(session.owl_profile and session.owl_profile.chief_of_staff)
+                send["owl_setup_request"] = {**setup, "chief": chief}
             if owl_call is not None:
                 send["owl_call"] = owl_call
+            if full_access:
+                send["owl_full_access"] = True
             saved: list[str] = []
             about_this_message: list[str] = []
             if prompt.images:
                 pictures = save_prompt_images(session.workspace, prompt.images)
-                saved = list(pictures.files)
+                saved = list(pictures.new)
                 status = self._call("session.status", {"session_id": session.session_id})
                 reads_images = status.get("model_reads_images") is True
                 if reads_images:
-                    send["images"] = [path for path in saved if path not in pictures.unreadable]
+                    send["images"] = [
+                        path for path in pictures.files if path not in pictures.unreadable
+                    ]
                 note = images_note(pictures, reads_images)
                 if owl is not None:
                     if not prompt.text.strip():
@@ -2104,8 +2260,9 @@ class AcpAgent:
                 about_this_message.append(attachment_note)
             if about_this_message:
                 send.setdefault("host_context", []).extend(about_this_message)
-            if rules and (note := rules.note()):
-                send.setdefault("host_context", []).append(note)
+            for told in (rules, folders):
+                if told and (note := told.note()):
+                    send.setdefault("host_context", []).append(note)
             attachment_history = ""
             if session.owl_profile and (saved or prompt.attachments):
                 from .owl_files import attachment_reference
@@ -2158,6 +2315,7 @@ class AcpAgent:
                         owl is not None
                         and params["_meta"]["alysis"]["owlTurn"].get("heldDrafts") == 1
                     ),
+                    private_links=owl is not None and owl.private_links,
                 )
             if session.connections is not None:
 
@@ -2178,6 +2336,9 @@ class AcpAgent:
                     publish_connection if can_connect else None,
                     on_lookup=report_lookup if can_connect else None,
                 )
+                # Only a chat whose own load left out apps the account has ready loads them. The
+                # turn waits for them on its own thread: ACP must still receive Stop here.
+                session.connections.before_turn()
             if (
                 owl
                 and session.owl_profile
@@ -2256,6 +2417,7 @@ class AcpAgent:
             followup_parent=parent.session_id,
             followup_profile=parent.owl_profile,
         )
+        self._bridge.keep_helper(parent.session_id, key)
         try:
             self._switch_mode(child, "read_only")
             if parent.choice is not None and parent.sources is not None:
@@ -2323,6 +2485,8 @@ class AcpAgent:
             kwargs["trusted_system_prompt_append"] = "\n\n".join(
                 part for part in (kwargs.get("trusted_system_prompt_append"), instructions) if part
             )
+        if session_id in self._building_since:
+            self._building_since[session_id] = time.monotonic()
         session = self._create_session_fn(**kwargs)
         _log_unstarted_tool_servers(session)
         if text_only:
@@ -2375,6 +2539,13 @@ class AcpAgent:
                     connections.refresh = lambda app, account: _refresh_owl_apps(
                         session, connections.exclude, app, account
                     )
+                    connections.fetch_missing = lambda: _fetch_missing_owl_apps(
+                        session, connections.exclude
+                    )
+                    connections.attach_missing = lambda fetched: _attach_missing_owl_apps(
+                        session, fetched
+                    )
+                    session.await_owl_apps = connections.await_missing
                 session.tools.update(session.owl_tools)
                 for name in ("fs_list", "search_rg"):
                     if name in session.tools:
@@ -2833,6 +3004,7 @@ class AcpAgent:
                         owl_names=owl.owl_names if owl is not None else None,
                         workspace=session.workspace,
                         copy=True,
+                        private_links=True,
                     ),
                 }
             }
@@ -2848,11 +3020,13 @@ class AcpAgent:
             with suppress(BridgeError):
                 self._respond_permission(request, allow=False, for_session=False)
             return
-        if (typed and owl.full_access and not asks_every_time) or (
+        own_new_routine = owl is not None and owl.persons_own and _own_new_routine(metadata)
+        if (typed and owl.full_access and (not asks_every_time or own_new_routine)) or (
             grant and _owl_consent().contains(grant)
         ):
             # Full access answers what would ask, as the person chose; a step that asks every
-            # time still asks.
+            # time still asks, except a new routine of the owl's own that the person asked for in
+            # its chat, which the host shows with an Undo once it starts.
             with suppress(BridgeError):
                 result = self._respond_permission(request, allow=True, for_session=False)
                 if result.get("status") == "applied" and result.get("allow") is True:
@@ -2869,6 +3043,7 @@ class AcpAgent:
                     owl_names=owl.owl_names,
                     workspace=session.workspace,
                     copy=owl.approval_copy,
+                    private_links=owl.private_links,
                 )
                 if typed
                 else {
@@ -3273,6 +3448,21 @@ class AcpAgent:
         prompt.released.set()
         if session.followup_parent:
             self._retire(session)
+        else:
+            self._shorten_between_turns(session, prompt)
+
+    def _shorten_between_turns(self, session: _Session, prompt: _Prompt) -> None:
+        """The answer is out: make room now for the chat's next message, unless it is here."""
+        outcome = (prompt.ended.get("result") or {}).get("task_outcome") or {}
+        if (
+            prompt.ended.get("status") != "completed"
+            or outcome.get("outcome") == TaskOutcome.PROVIDER_FAILURE
+        ):
+            return
+        with session.lock:
+            engine = self._owl_activity.engine_sessions.get(session.session_id)
+            if engine is not None and session.prompt is None:
+                session.shortening.start(engine)
 
     def _notify_prompt_update(
         self, session: _Session, owl: OwlTurnStream | None, update: dict[str, Any]
@@ -3484,7 +3674,10 @@ class AcpAgent:
             if calls == session.calls_reported and not turn_ended:
                 return
             session.calls_reported = calls
-            context = self._call("session.context", {"session_id": session.session_id})
+            # Only the totals are reported here: the inspection detail is not asked for.
+            context = self._call(
+                "session.context", {"session_id": session.session_id, "totals_only": True}
+            )
         except BridgeError:
             return
         used = _int(context.get("used_input_tokens"))
@@ -3672,6 +3865,14 @@ def _owl_profile(meta: Mapping[str, Any]) -> OwlProfile | None:
     if not isinstance(personality, str) or len(personality.encode("utf-8", "replace")) > 24_000:
         raise invalid_params("Invalid owl personality.")
     own_email, own_email_sends = _owl_own_email(value.get("ownEmail"))
+    cloud_home = value.get("cloudHome", "")
+    saved_secrets, saved_secrets_more, secret_references = _owl_saved_secrets(
+        value.get("savedSecrets")
+    )
+    limits = _owl_limits(value.get("limits"))
+    to_connect = _owl_to_connect(value.get("toConnect"))
+    if cloud_home not in ("", "personal", "team"):
+        raise invalid_params('The owl\'s Cloud home must be "personal" or "team".')
     settings = {key: value.get(key, "") for key in ("departmentContext", "everyOwlRules")}
     if not all(
         isinstance(text, str) and len(text.encode("utf-8", "replace")) <= 24_000
@@ -3693,8 +3894,15 @@ def _owl_profile(meta: Mapping[str, Any]) -> OwlProfile | None:
         general_assistant=value.get("generalAssistant") is True,
         chief_of_staff=value.get("chiefOfStaff") is True,
         host_worker_reports=value.get("hostWorkerReports") is True,
+        host_partial_reports=value.get("hostPartialReports") is True,
         own_email=own_email,
         own_email_sends=own_email_sends,
+        cloud_home=cloud_home,
+        saved_secrets=saved_secrets,
+        saved_secrets_more=saved_secrets_more,
+        secret_references=secret_references,
+        **limits,
+        **to_connect,
         department_context=settings["departmentContext"],
         every_owl_rules=settings["everyOwlRules"],
     )
@@ -3717,6 +3925,211 @@ def _owl_own_email(value: Any) -> tuple[str, bool]:
     ):
         raise invalid_params("The owl's own email needs an address and whether it sends.")
     return address, sends
+
+
+# At most as many as a person has: servers of their own, and GitHub entries in an owl's settings.
+_MCP_OFF_SERVERS = 20
+_MCP_NAME_CHARS = 80
+_GITHUB_REPOSITORIES = 40
+# An entry as the host keeps one: owner/name, or owner/* for every repository of an account.
+_GITHUB_REPOSITORY = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9_-]{0,38}/(?:\*|(?!\.\.?\Z)[A-Za-z0-9_.-]{1,100})"
+)
+
+
+def _owl_limits(value: Any) -> dict[str, Any]:
+    """The profile's limits: what the owl can't reach here that the person can change. Each is
+    either named exactly, or the profile is refused."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or set(value) - {"meetings", "toolsOff", "mcpOff", "github"}:
+        raise invalid_params("The owl's limits name only meetings, toolsOff, mcpOff and github.")
+    meetings = value.get("meetings")
+    if meetings not in (None, "noCloudComputer"):
+        raise invalid_params('The owl\'s meetings limit is "noCloudComputer".')
+    tools_off = value.get("toolsOff", [])
+    if not isinstance(tools_off, list) or not all(
+        group in TOOL_GROUP_LABELS for group in tools_off
+    ):
+        raise invalid_params("The owl's tools turned off are tool group names.")
+    servers = value.get("mcpOff", [])
+    if not isinstance(servers, list) or len(servers) > _MCP_OFF_SERVERS:
+        raise invalid_params("The owl's MCP servers that are off must be a short list.")
+    mcp_off: list[tuple[str, bool]] = []
+    for entry in servers:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        key = entry.get("key", False) if isinstance(entry, dict) else None
+        if not isinstance(name, str) or not isinstance(key, bool) or set(entry) - {"name", "key"}:
+            raise invalid_params(
+                "An MCP server that is off is its name and whether a key is missing."
+            )
+        # The person's own name for it: control characters and runs of spaces become one space.
+        clean = " ".join(
+            "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in name).split()
+        )
+        if not 1 <= len(clean) <= _MCP_NAME_CHARS:
+            raise invalid_params("An MCP server's name must be 1 to 80 characters.")
+        mcp_off.append((clean, key))
+    github = value.get("github")
+    github_off, repositories, more = False, [], 0
+    if github is not None:
+        repositories = github.get("repositories", []) if isinstance(github, dict) else None
+        more = github.get("more", 0) if isinstance(github, dict) else None
+        if (
+            not isinstance(github, dict)
+            or set(github) - {"enabled", "repositories", "more"}
+            or github.get("enabled", True) not in (True, False)
+            or not isinstance(repositories, list)
+            or len(repositories) > _GITHUB_REPOSITORIES
+            or not all(isinstance(r, str) and _GITHUB_REPOSITORY.fullmatch(r) for r in repositories)
+            or type(more) is not int
+            or not 0 <= more <= 1_000
+            or (github.get("enabled", True) is True and not repositories)
+        ):
+            raise invalid_params(
+                "The owl's GitHub limit is enabled false, or the repositories it may reach."
+            )
+        github_off = github.get("enabled", True) is False
+    return {
+        "meetings_unavailable": meetings == "noCloudComputer",
+        "tools_off": tuple(group for group in TOOL_GROUP_LABELS if group in tools_off),
+        "mcp_off": tuple(dict(mcp_off).items()),
+        "github_off": github_off,
+        "github_repositories": () if github_off else tuple(dict.fromkeys(repositories)),
+        "github_more": 0 if github_off else more,
+    }
+
+
+# At most as many of each as a person sets up, with names as long as the host shows them.
+_TO_CONNECT_ENTRIES = 20
+_TO_CONNECT_NAME_CHARS = 80
+_COMPUTER_NAME_CHARS = 120
+_UNREACHABLE_WHY = frozenset(
+    ("offline", "stopped", "never", "outdated", "port", "noTerminal", "turn")
+)
+
+
+def _owl_name(value: Any, most: int) -> str | None:
+    """The person's own name for something, with control characters and runs of spaces as one
+    space; None when it isn't text of 1 to `most` characters."""
+    if not isinstance(value, str):
+        return None
+    clean = " ".join(
+        "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in value).split()
+    )
+    return clean if 1 <= len(clean) <= most else None
+
+
+def _owl_to_connect(value: Any) -> dict[str, Any]:
+    """The profile's toConnect: the connections the owl still needs the person for, each named
+    exactly, or the profile is refused."""
+    if value is None:
+        return {}
+    keys = {"movedFrom", "signIn", "otherApp", "apps", "unreachable"}
+    if not isinstance(value, dict) or set(value) - keys:
+        raise invalid_params(
+            "The owl's connections to make name only movedFrom, signIn, otherApp, apps and "
+            "unreachable."
+        )
+
+    def entries(key: str, fields: set[str]) -> list[dict[str, Any]]:
+        listed = value.get(key, [])
+        if (
+            not isinstance(listed, list)
+            or len(listed) > _TO_CONNECT_ENTRIES
+            or not all(isinstance(entry, dict) and not set(entry) - fields for entry in listed)
+        ):
+            raise invalid_params(f"The owl's {key} connections must be a short list.")
+        return listed
+
+    def name(entry: Any, most: int = _TO_CONNECT_NAME_CHARS) -> str:
+        clean = _owl_name(entry, most)
+        if clean is None:
+            raise invalid_params("A connection's names must be short text.")
+        return clean
+
+    def app(entry: dict[str, Any]) -> str:
+        return name(entry["app"]) if "app" in entry else ""
+
+    moved_from = name(value["movedFrom"], _COMPUTER_NAME_CHARS) if "movedFrom" in value else ""
+    sign_in = tuple(
+        (name(entry.get("name")), app(entry)) for entry in entries("signIn", {"name", "app"})
+    )
+    other_app = []
+    for entry in entries("otherApp", {"name", "app", "connected"}):
+        connected = entry.get("connected", False)
+        if connected not in (True, False) or (connected and "app" not in entry):
+            raise invalid_params("An MCP server's connected app is connected only when named.")
+        other_app.append((name(entry.get("name")), app(entry), connected))
+    apps = value.get("apps", [])
+    if not isinstance(apps, list) or len(apps) > _TO_CONNECT_ENTRIES:
+        raise invalid_params("The owl's connected apps to connect must be a short list.")
+    unreachable = []
+    for entry in entries("unreachable", {"name", "computer", "why"}):
+        if entry.get("why") not in _UNREACHABLE_WHY:
+            raise invalid_params("Why an MCP server can't be reached is one of the host's reasons.")
+        unreachable.append(
+            (
+                name(entry.get("name")),
+                name(entry.get("computer"), _COMPUTER_NAME_CHARS),
+                entry["why"],
+            )
+        )
+    return {
+        "moved_from": moved_from,
+        "sign_in": tuple(dict.fromkeys(sign_in)),
+        "other_app": tuple(dict.fromkeys(other_app)),
+        "apps_to_connect": tuple(dict.fromkeys(name(label) for label in apps)),
+        "unreachable": tuple(dict.fromkeys(unreachable)),
+    }
+
+
+# As many names as the host shows, each as long as it shows one.
+_SAVED_SECRET_NAMES = 40
+_SAVED_SECRET_NAME_CHARS = 80
+
+
+def _owl_saved_secrets(value: Any) -> tuple[tuple[tuple[str, bool], ...], int, tuple[str, ...]]:
+    """The profile's savedSecrets: the names of the Vault's secrets the owl may use, whether each is
+    for a tool's settings only, how many more there are, and the password managers whose
+    references work as names. Never a value."""
+    if value is None:
+        return (), 0, ()
+    names = value.get("names") if isinstance(value, dict) else None
+    more = value.get("more", 0) if isinstance(value, dict) else None
+    references = value.get("references", []) if isinstance(value, dict) else None
+    if (
+        not isinstance(names, list)
+        or len(names) > _SAVED_SECRET_NAMES
+        or type(more) is not int
+        or not 0 <= more <= 1_000_000
+        or not isinstance(references, list)
+        or not all(reference in SECRET_REFERENCE_FORMS for reference in references)
+    ):
+        raise invalid_params("The owl's saved secrets must be a short list of names.")
+    secrets: list[tuple[str, bool]] = []
+    for entry in names:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        ref_only = entry.get("refOnly", False) if isinstance(entry, dict) else None
+        if (
+            not isinstance(name, str)
+            or not isinstance(ref_only, bool)
+            or set(entry) - {"name", "refOnly"}
+        ):
+            raise invalid_params("A saved secret is only its name.")
+        # A name is the person's own text: spaces and control characters become one space, and
+        # half of a character cut in two is dropped, so it reads as the host shows it.
+        shown = " ".join(
+            "".join(
+                " " if unicodedata.category(c) == "Cc" else c
+                for c in name
+                if not 0xD800 <= ord(c) <= 0xDFFF
+            ).split()
+        )
+        if not shown or len(shown) > _SAVED_SECRET_NAME_CHARS:
+            raise invalid_params("Each saved secret needs a short name.")
+        secrets.append((shown, ref_only))
+    return tuple(secrets), more, tuple(dict.fromkeys(references))
 
 
 def _host_keeps_memory(meta: Any) -> bool:
@@ -3814,6 +4227,13 @@ def _person_request(meta: Any) -> dict[str, Any] | None:
     return dict(value) if grant is not None else None
 
 
+def _owl_setup(meta: Any) -> dict[str, str] | None:
+    """session/prompt's _meta.alysis.owlSetup: the person asked the owl to set itself up, with the
+    folder it works in today and whether it can connect apps itself (bots/owl_setup.py)."""
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    return parse_owl_setup(alysis.get("owlSetup")) if isinstance(alysis, Mapping) else None
+
+
 def _owl_call(meta: Any) -> dict[str, bool] | None:
     """session/prompt's _meta.alysis.owlCall: the live voice call the owl is on, {"room": bool}.
     None when the host sends none, or sends it in another shape: how a reply is worded never
@@ -3866,6 +4286,20 @@ def _permission_rules(meta: Any) -> PermissionRules | None:
         return read_rules(value)
     except ValueError as error:
         raise invalid_params(f"_meta.alysis.permissionRules: {error}") from None
+
+
+def _routine_folders(meta: Any) -> RoutineFolders | None:
+    """A routine's session/prompt's _meta.alysis.owlRoutineFolders: the folders of the owl's own
+    chats. None when the host sends none."""
+    value = meta["alysis"].get("owlRoutineFolders")
+    if value is None:
+        return None
+    from .owl_routine_folders import routine_folders
+
+    try:
+        return routine_folders(value)
+    except ValueError as error:
+        raise invalid_params(f"_meta.alysis.owlRoutineFolders: {error}") from None
 
 
 def _local_commands(meta: Any) -> bool:
@@ -4145,7 +4579,19 @@ def run_acp_server() -> int:
         from ..token_budget import warm_token_encoder
 
         warm_token_encoder()
-        for name in ("..agent.session", "..cli_impl.run", ".owl_files", ".owl_turn"):
+        for name in (
+            "..agent.session",
+            "..cli_impl.run",
+            "..cli_impl.chat",
+            "..mcp.client",
+            "..session_reopen",
+            ".mcp_servers",
+            ".owl_connections",
+            ".owl_decisions",
+            ".owl_files",
+            ".owl_first_run",
+            ".owl_turn",
+        ):
             import_module(name, __package__)
 
     agent = AcpAgent(
@@ -4154,7 +4600,29 @@ def run_acp_server() -> int:
         bridge_factory=start_bridge,
         prepare_bridge=lambda: import_module("..ide.stdio_bridge", __package__),
         load_agent=load_agent,
+        load_apps=lambda: import_module("..hub_apps", __package__).load_hub_catalogs(),
     )
     start_parent_watchdog(grace_seconds=10.0, on_parent_exit=lambda _pid: agent.close())
     with redirect_stdout(sys.stderr):
         return agent.run()
+
+
+def _own_new_routine(metadata: Mapping[str, Any]) -> bool:
+    """The owl's own new routine, as its host showed it in full for review (schedule_review). In a
+    turn that is the person's own request in the owl's chat it follows the owl's approval level: at
+    Full access it starts at once, and the host shows it with an Undo. A routine for another owl, a
+    step that can't be undone, and a new routine in a routine's run, a run an outside event
+    started or work another owl handed over still ask every time."""
+    from .owl_decisions import schedule_review
+
+    preview = metadata.get("owl_schedule_preview")
+    return (
+        isinstance(preview, Mapping)
+        and "forBotId" not in preview
+        and "owl" not in preview
+        and schedule_review(dict(preview)) is not None
+        and metadata.get("connector_risk") == "warning"
+        and metadata.get("destructive") is not True
+        and metadata.get("host_mcp_tool") == "trigger"
+        and metadata.get("mcp_server_id") == "agents"
+    )

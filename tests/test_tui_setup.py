@@ -725,7 +725,7 @@ def test_flow_hosted_alysis_offers_login(monkeypatch, tmp_path):
             "Approve it in your browser:",
             "  https://alysis.test/activate",
         ]
-        return SimpleNamespace(email="me@example.com")
+        return SimpleNamespace(email="me@example.com", model="glm-5.3-flash")
 
     monkeypatch.setattr(account_login, "login", login)
 
@@ -746,6 +746,7 @@ def test_flow_hosted_alysis_offers_login(monkeypatch, tmp_path):
     _drive_busy(flow)  # logging_in -> complete
     assert flow.stage == "complete"
     assert "me@example.com" in flow.login_summary
+    assert "Model      glm-5.3-flash" in [text for text, _tone in flow._summary_lines()]
 
 
 # --------------------------------------------------------------------------- flow: cancel / back

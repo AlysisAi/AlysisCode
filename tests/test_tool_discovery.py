@@ -466,6 +466,23 @@ def test_discovery_loads_only_results_and_preserves_registration():
         tools["tool_search"].run({"names": ["not_authorized"]})
 
 
+def test_a_name_that_does_not_exist_is_answered_with_the_tools_that_come_close():
+    tools = {name: tool(name) for name in ("ledger_output", "ledger_wait", "weather_today")}
+    tools["ledger_run"] = tool("ledger_run", tool_type="builtin")
+    install_tool_discovery(tools)
+    with pytest.raises(ValueError) as refused:
+        tools["tool_search"].run({"names": ["ledger_poll"]})
+    said = str(refused.value)
+    assert "unavailable" in said and "ledger_poll" in said
+    assert all(name in said for name in ("ledger_output", "ledger_wait", "ledger_run"))
+    assert "weather_today" not in said
+    # Nothing was loaded by a request that failed.
+    assert "ledger_output" not in names(tools)
+    with pytest.raises(ValueError) as refused:
+        tools["tool_search"].run({"names": ["άγνωστο"]})
+    assert str(refused.value).endswith("άγνωστο")
+
+
 def test_asking_for_a_tool_already_offered_says_so_instead_of_calling_it_unknown():
     # A host's server partly up front: the model asks for its tools by name, one of which it
     # already has. Told that one was unknown, a model concluded the action couldn't be done.
@@ -901,32 +918,36 @@ def test_a_search_says_which_tools_it_names_were_offered_from_the_start(query, n
     assert "already_available" not in tools["tool_search"].run({"query": "download"})
 
 
-def owl_catalog_with_app_settings(*, offered: bool):
-    """An owl's host catalog larger than its up-front budget, with app_settings among the rest."""
+def owl_catalog_with(action: str, description: str, *, offered: bool):
+    """An owl's host catalog larger than its up-front budget, with ``action`` among the rest."""
     tools = {}
     for index in range(53):
-        action = f"owl_action_{index:02d}"
-        name = f"mcp__agents__{action}"
+        other = f"owl_action_{index:02d}"
+        name = f"mcp__agents__{other}"
         tools[name] = tool(
             name,
             f"Owl operation {index}: manage this owl's settings, routines or files.",
             schema_up_front=True,
             mcp_server_id="agents",
-            host_mcp_tool=action,
+            host_mcp_tool=other,
         )
-    name = "mcp__agents__app_settings"
+    name = f"mcp__agents__{action}"
     tools[name] = tool(
-        name,
-        "The app's own settings: appearance, language and more. places: where something is in "
-        "the app, by its real name.",
-        schema_up_front=True,
-        mcp_server_id="agents",
-        host_mcp_tool="app_settings",
+        name, description, schema_up_front=True, mcp_server_id="agents", host_mcp_tool=action
     )
     if offered:
         # Put it first in the host's order, so it goes up front.
         tools = {name: tools.pop(name), **tools}
     return tools
+
+
+def owl_catalog_with_app_settings(*, offered: bool):
+    return owl_catalog_with(
+        "app_settings",
+        "The app's own settings: appearance, language and more. places: where something is in "
+        "the app, by its real name.",
+        offered=offered,
+    )
 
 
 @pytest.mark.parametrize("offered", [False, True])
@@ -1101,3 +1122,25 @@ def test_a_new_engine_offers_the_tools_the_chat_had_found(tmp_path, monkeypatch)
         later = RecordingClient([answer("Τρέχει.")])
         chat = run(later, "Ξεκίνα τον πάλι.", resume=chat)
         assert "shell_background" in later.offered[0]
+
+
+@pytest.mark.parametrize("offered", [False, True])
+@pytest.mark.parametrize("query", ["hide_secret", "hide a password"])
+def test_an_owl_reaches_hide_secret_by_the_name_its_rules_give(offered, query):
+    # The owl rules send an owl to hide_secret, through tool_search when it did not go up front,
+    # as soon as the person writes a password in the chat: searching for it must find it.
+    name = "mcp__agents__hide_secret"
+    tools = owl_catalog_with(
+        "hide_secret",
+        "Hide a password, code, key or card number the person wrote to you, for good, everywhere "
+        "this chat is kept. text: exactly the secret as they wrote it, nothing around it.",
+        offered=offered,
+    )
+    install_tool_discovery(tools, compact_owl_catalog=True)
+    assert tools[name].metadata["schema_up_front"] is offered
+    result = tools["tool_search"].run({"query": query})
+    if offered:
+        assert [entry["name"] for entry in result["already_available"]][:1] == [name]
+    else:
+        assert [entry["name"] for entry in result["tools"]][:1] == [name]
+        assert tools[name].metadata["schema_loaded"]

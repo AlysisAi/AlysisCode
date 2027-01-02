@@ -58,6 +58,9 @@ def test_the_prompt_says_the_session_runs_no_commands_here() -> None:
     # session without one (a background task, an owl with no computer) isn't told that it has it.
     assert "A computer of your own is apart from it" in line
     assert "if you have a tool that runs commands there, it works" in line
+    # An owl took "on your computer" from its person for the person's own.
+    assert 'the one the person means by "your computer"' in line
+    assert "The person's own computer is another one" in line
 
 
 def _repo_summary_of(root: Path, *, local_commands: bool) -> str:

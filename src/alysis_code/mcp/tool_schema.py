@@ -28,6 +28,37 @@ def portable_tool_schema(schema: dict[str, Any]) -> dict[str, Any]:
     return _with_array_items(portable)
 
 
+def arguments_without_default(schema: dict[str, Any]) -> tuple[str, ...]:
+    """The arguments a call can't go without: required, described, and with no default.
+
+    Some generators also list as required what the server fills in with its default.
+    """
+    properties, required = _object_members(schema, document=schema, followed=set())
+    return tuple(
+        name
+        for name in required
+        if isinstance(properties.get(name), dict)
+        and not _has_default(properties[name], document=schema, followed=set())
+    )
+
+
+def _has_default(schema: Any, *, document: dict[str, Any], followed: set[str]) -> bool:
+    """Whether a value has a default, written on it or on a definition it refers to.
+
+    ``followed`` holds the references already read, so one that leads back to itself ends.
+    """
+    if not isinstance(schema, dict):
+        return False
+    if "default" in schema:
+        return True
+    parts = [item for key in ("allOf", "anyOf", "oneOf") for item in _listed(schema.get(key))]
+    reference = schema.get("$ref")
+    if isinstance(reference, str) and reference not in followed:
+        followed.add(reference)
+        parts.append(_local_reference(reference, document))
+    return any(_has_default(item, document=document, followed=followed) for item in parts)
+
+
 def _object_members(
     schema: dict[str, Any], *, document: dict[str, Any], followed: set[str]
 ) -> tuple[dict[str, Any], list[str]]:

@@ -57,7 +57,7 @@ def _role_models_from_cfg(cfg: AppConfig) -> dict[str, str]:
     return out
 
 
-def _allowed_model_for_active_profile(cfg: AppConfig, candidate: str) -> str:
+def allowed_model_for_active_profile(cfg: AppConfig, candidate: str) -> str:
     """Keep auth-profile role overrides inside the connected account catalog."""
 
     normalized = str(candidate or "").strip()
@@ -80,6 +80,11 @@ def _allowed_model_for_active_profile(cfg: AppConfig, candidate: str) -> str:
     return normalized if any(item.id == normalized for item in models) else ""
 
 
+def model_named_for_this_run(cfg: AppConfig, role: str) -> str:
+    """The model that the environment names for ``role``. It wins over every setting."""
+    return allowed_model_for_active_profile(cfg, str(env_get(ROLE_ENV_VARS[role]) or ""))
+
+
 def resolve_model_for_role(
     *,
     cfg: AppConfig,
@@ -91,18 +96,17 @@ def resolve_model_for_role(
     if role_key not in ROLE_ENV_VARS:
         raise ConfigError(f"Unknown model role: {role}")
 
-    env_key = ROLE_ENV_VARS[role_key]
-    env_value = _allowed_model_for_active_profile(cfg, str(env_get(env_key) or ""))
+    env_value = model_named_for_this_run(cfg, role_key)
     if env_value:
         return env_value
 
     plan_models = _role_models_from_plan(plan)
-    plan_model = _allowed_model_for_active_profile(cfg, plan_models.get(role_key) or "")
+    plan_model = allowed_model_for_active_profile(cfg, plan_models.get(role_key) or "")
     if plan_model:
         return plan_model
 
     cfg_models = _role_models_from_cfg(cfg)
-    cfg_model = _allowed_model_for_active_profile(cfg, cfg_models.get(role_key) or "")
+    cfg_model = allowed_model_for_active_profile(cfg, cfg_models.get(role_key) or "")
     if cfg_model:
         return cfg_model
 
@@ -121,5 +125,5 @@ def resolve_model_for_role(
 
     raise ConfigError(
         "Model is not set for role "
-        f"'{role_key}'. Set {env_key}, role_models.{role_key}, or default model."
+        f"'{role_key}'. Set {ROLE_ENV_VARS[role_key]}, role_models.{role_key}, or default model."
     )

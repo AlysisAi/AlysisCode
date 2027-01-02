@@ -86,6 +86,26 @@ test("authored text can quote an error and name an address whose password is hid
   assert.throws(() => parseTurnEvent({ ...reply(1), text: "postgres://app:secret@localhost:5432/app" }), { code: "unsafe_text" });
 });
 
+test("a message for sending can hold a link that lets its reader in, and nothing else private; no other text can", () => {
+  const draft = (body) => parseTurnEvent(frame("draft.created", 1, {
+    draftId: "d", version: 1, channel: "email", kind: "message", from: "Mail", to: ["maria@example.test"], body, warning: "privateLink",
+  }));
+  const edit = (body) => parseClientCommand({ type: "draft.edit", draftId: "d", version: 1, body });
+  const signed = `https://files.example.org/a.pdf?X-Amz-Credential=${"AKIA"}ABCDEFGHIJKLMNOP%2F20261229&X-Amz-Signature=0123456789abcdef`;
+  for (const link of [signed, "https://x.example/#access_token=abcdefgh12345678", "x.example/r?access_token=abcdefgh12345678&u=1"]) {
+    for (const body of ["Hier: " + link, "这是链接：" + link + "，谢谢"]) {
+      assert.equal(draft(body).body, body);
+      assert.equal(edit(body).body, body);
+      assert.throws(() => parseTurnEvent({ ...reply(1), text: body }), { code: "unsafe_text" });
+      for (const key of [" access_token: abcdefgh12345678", " password: abcdefgh12345678", ` ${"AKIA"}ABCDEFGHIJKLMNOP`, " https://maria:geheim@x.example/"]) {
+        assert.throws(() => draft(body + key), { code: "unsafe_text" });
+        assert.throws(() => edit(body + key), { code: "unsafe_text" });
+      }
+    }
+  }
+  assert.throws(() => draft("https://x.example/r?access_token=abcdefgh12345678&api_key=abcdefgh12345678"), { code: "unsafe_text" });
+});
+
 test("control labels reject tool references and diagnostics, and all fields reject credentials", () => {
   for (const label of ["Calling mcp__files__open now", "Tool tool_call_17", "Traceback (most recent call last):", "at render (app.js:10:5)"]) {
     assert.throws(() => parseTurnEvent(frame("step.started", 1, { stepId: "read", label })), { code: "unsafe_text" });

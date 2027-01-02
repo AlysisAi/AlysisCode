@@ -10,7 +10,7 @@ from contextlib import ExitStack
 
 import pytest
 
-from alysis_code.bots.human_input import HumanInput
+from alysis_code.bots.human_input import HumanInput, InputUnconfirmed
 
 
 @pytest.mark.skipif(
@@ -103,9 +103,23 @@ flush stdout
 
         human({"kind": "key", "keys": ["F7"]})
         assert line(editor.stdout) == b"unfocused"
-        with pytest.raises(ValueError, match="paste was not confirmed"):
-            human({"kind": "text", "text": "no editor has focus"})
-        # A failed helper cannot replay the paste or poison a later handoff.
+        # The computer says that nothing took it: an answer, not a failure of its input.
+        ignored = human({"kind": "text", "text": "no editor has focus"})
+        assert ignored == {"dispatched": True, "taken": False}
+        # The unread text is gone, and the same helper takes the next gesture.
+        helper = human._process
+        human({"kind": "pointer", "x": 20, "y": 20, "buttons": 1})
+        assert line(editor.stdout) == b"down"
+        human({"kind": "pointer", "x": 20, "y": 20, "buttons": 0})
+        assert line(editor.stdout) == b"up"
+        assert human._process is helper
+        assert human({"kind": "release"}) == {"dispatched": True}
+        # A helper that ends without an answer is still a failure.
+        human({"kind": "pointer", "x": 20, "y": 20, "buttons": 0})
+        human._process.kill()
+        human._process.wait(5)
+        with pytest.raises((InputUnconfirmed, OSError)):
+            human({"kind": "text", "text": "lost"})
         assert human({"kind": "release"}) == {"dispatched": True}
 
 

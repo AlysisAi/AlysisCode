@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
+import unicodedata
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 
@@ -217,6 +219,36 @@ def build_git_process_env(env: Mapping[str, str] | None = None) -> dict[str, str
         source,
         [(key, value) for key, value in _HOST_GIT_CONFIG if effective.get(key.lower()) != value],
     )
+
+
+def git_spelling(path: str) -> str:
+    """``path`` as Git itself writes it.
+
+    A Mac's disk can store an accented letter as a letter and an accent. Git reads such a name
+    from the disk and from its command line as one letter, and so its answers name it. Only what
+    it reads from ``--stdin`` it takes as it is. Elsewhere the two are different names.
+    """
+    return unicodedata.normalize("NFC", path) if sys.platform == "darwin" else path
+
+
+def check_ignore_input(paths: Iterable[str]) -> bytes:
+    """What ``git check-ignore --stdin -z`` reads to judge these paths of a repository.
+
+    A folder is asked for without a slash behind it: Git looks at what is there, so that "build/"
+    still means folders alone. With the slash, an empty line of an ignore file with Windows line
+    ends matches every folder, and "docs/*" matches the folder itself. "./" in front keeps a
+    name such as ":!a" from being read as a pattern, for which Git answers nothing at all.
+    """
+    return b"".join(b"./" + os.fsencode(git_spelling(path.rstrip("/"))) + b"\0" for path in paths)
+
+
+def check_ignore_output(output: bytes, paths: Iterable[str]) -> set[str]:
+    """Those of ``paths`` that Git ignores, spelled as they are there, without a slash behind.
+
+    Git gives them back as ``check_ignore_input`` wrote them.
+    """
+    ignored = {os.fsdecode(path).removeprefix("./") for path in output.split(b"\0") if path}
+    return {name for path in paths if git_spelling(name := path.rstrip("/")) in ignored}
 
 
 def build_git_cmd(

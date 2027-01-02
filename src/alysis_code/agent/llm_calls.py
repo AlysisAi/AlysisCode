@@ -30,7 +30,7 @@ from ..internal_artifacts import provider_history_messages
 from ..language_policy import DEFAULT_REPLY_LANGUAGE, DEFAULT_REPLY_SCRIPT
 from ..llm.base import effective_tools_for_client
 from ..llm.image_input import fitted_image_url, reads_text_only, request_image_limits
-from ..llm.metadata import REQUEST_CONTEXT_MESSAGE_KEY
+from ..llm.metadata import REQUEST_CONTEXT_MESSAGE_KEY, REQUEST_ONLY_MESSAGE_KEY
 from ..llm.types import LLMError
 from .model_images import without_shown_picture_notes
 from .prompt_context import _INLINE_CODE_SPAN_RE
@@ -774,13 +774,16 @@ def _request_messages_with_volatile_suffix(
     trailing_user_contexts: list[str] | tuple[str, ...] | None = None,
     step_system_prompts: list[str] | tuple[str, ...] | None = None,
     turn_request: dict[str, Any] | None = None,
+    kept_user_context: str = "",
 ) -> list[dict[str, Any]]:
     """Preserve transcript order and add transient context for this request.
 
     The turn's user contexts (what a host added beside the person's message) go just before
     ``turn_request``, the person's own message for this turn, so that message stays the latest
     thing the person said: a model reads the last user message as the one to answer, in its
-    language. Without a request to anchor to they follow the history, as before.
+    language. Without a request to anchor to they follow the history, as before. The one that
+    equals ``kept_user_context`` joins the history there after the turn; the others are marked as
+    meant for this request only, like the system prompts.
 
     ``trailing_user_contexts`` (what a host asked to have after the conversation) go after the
     history, as user messages marked as context for this request only: a provider caches a
@@ -801,7 +804,18 @@ def _request_messages_with_volatile_suffix(
     if anchor is not None:
         messages = [
             *messages[:anchor],
-            *({"role": "user", "content": content} for content in cleaned_turn_user),
+            *(
+                {
+                    "role": "user",
+                    "content": content,
+                    **(
+                        {}
+                        if content == kept_user_context.strip()
+                        else {REQUEST_ONLY_MESSAGE_KEY: True}
+                    ),
+                }
+                for content in cleaned_turn_user
+            ),
             *messages[anchor:],
         ]
         cleaned_turn_user = []
@@ -828,9 +842,16 @@ def _request_messages_with_volatile_suffix(
             for content in cleaned_trailing_user
             if content
         ),
-        *({"role": "system", "content": prompt} for prompt in cleaned_turn_system if prompt),
-        *({"role": "user", "content": content} for content in cleaned_turn_user if content),
-        *({"role": "system", "content": prompt} for prompt in cleaned_step_system if prompt),
+        *(
+            {"role": role, "content": content, REQUEST_ONLY_MESSAGE_KEY: True}
+            for role, contents in (
+                ("system", cleaned_turn_system),
+                ("user", cleaned_turn_user),
+                ("system", cleaned_step_system),
+            )
+            for content in contents
+            if content
+        ),
     ]
 
 

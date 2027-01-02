@@ -10,7 +10,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 | --- | ---: |
 | `blocked_until_security_model` | 10 |
 | `experimental_with_gate` | 0 |
-| `implemented_in_bridge_only` | 44 |
+| `implemented_in_bridge_only` | 45 |
 | `implemented_in_extension` | 307 |
 | `intentionally_cli_only` | 55 |
 | `not_applicable_to_ide` | 28 |
@@ -21,7 +21,7 @@ This report is generated from `docs/generated/ide_cli_parity_matrix.json` and th
 - Backend action metadata entries: 103
 - CLI chat slash commands: 34
 - CLI commands and groups: 140
-- IDE bridge methods: 177
+- IDE bridge methods: 178
 - VS Code package/chat commands: 45
 - VS Code slash commands and aliases: 38
 
@@ -61,6 +61,13 @@ _No entries._
 - Features: `session.close`
 - Rationale: Optional typed idle-session retirement confirms worker settlement, queued-prompt cancellation and resource cleanup before an engine process is reused.
 - Bridge-only rationale: The desktop chat engine pool consumes this lifecycle receipt. VS Code has the typed client method but no session-retirement UI route.
+
+### ide.method.session_prepare
+
+- Surface: `ide_bridge_method`
+- Features: `session.prepare`
+- Rationale: An engine started before it is needed loads what its first session needs, so that session opens sooner. It changes nothing and is never required.
+- Bridge-only rationale: The desktop chat engine pool asks for it. VS Code starts its engine for a session it opens at once, where loading ahead gains nothing.
 
 ### ide.method.bridge_shutdown
 

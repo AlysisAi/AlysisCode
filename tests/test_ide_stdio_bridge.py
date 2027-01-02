@@ -23,6 +23,7 @@ from alysis_code.ide.stdio_bridge import StdioBridge
 from alysis_code.ide.structured_state import DurableStructuredState
 from alysis_code.llm.factory import make_llm_client
 from alysis_code.llm.openai_compat import OpenAICompatClient
+from alysis_code.message_redaction import redact_message
 from alysis_code.profiles import (
     SUBSCRIPTION_SELECTION_REQUIRED_KEY,
     ProfileSpec,
@@ -1030,6 +1031,74 @@ def test_generic_code_review_runs_as_bounded_session_job_and_returns_structured_
     assert result["result"]["summary"]["verdict"] == "approve"
     assert result["result"]["diff"]["changed_files"] == ["src/demo.py"]
     assert observed == [(tmp_path.resolve(), "working_tree")]
+
+
+@pytest.mark.parametrize("review_models", [None, [{"model": "cheap"}, {"model": "strong"}]])
+def test_generic_code_review_gives_the_change_to_one_of_the_review_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, review_models: list[dict[str, str]] | None
+) -> None:
+    from alysis_code.cli_impl.tui import review_client
+    from alysis_code.llm.types import LLMResponse
+
+    monkeypatch.delenv("ALYSIS_MODEL_REVIEW", raising=False)
+    monkeypatch.setattr(review_client, "evaluate_active_model_metadata_policy", lambda **_: None)
+    asked: list[tuple[str, str]] = []
+    closed: list[str] = []
+
+    class Client:
+        def __init__(self, model: str) -> None:
+            self.model = model
+
+        def chat(self, *, messages: list[dict[str, Any]], **_kwargs: Any) -> LLMResponse:
+            choosing = "Reviewer 1 is the ordinary one" in messages[-1]["content"]
+            asked.append((self.model, "chooses" if choosing else "reviews"))
+            answer: dict[str, Any] = {"verdict": "comment", "overview": "Read.", "findings": []}
+            if choosing:
+                answer = {"reviewer": 2, "reason": "Es geht um Geld."}
+            return LLMResponse(json.dumps(answer), [], {})
+
+        def close(self) -> None:
+            closed.append(self.model)
+
+    keys: list[str] = []
+
+    def make(*, model: str, api_key: str, **_kwargs: Any) -> Client:
+        keys.append(api_key)
+        return Client(model)
+
+    monkeypatch.setattr(review_client, "make_llm_client", make)
+    out, bridge, session_id = _create_review_session(tmp_path, monkeypatch, lambda *_: 0)
+    subprocess.run(["git", "init", "-q", os.fspath(tmp_path)], check=True, capture_output=True)
+    (tmp_path / "pay.py").write_text("fee = 2\n", encoding="utf-8")
+    agent_session = bridge._sessions[session_id].agent_session
+    agent_session.client, agent_session.api_key = Client("chat"), "synthetic-test-only"
+    agent_session.cfg = AppConfig(model="chat")
+    if review_models is not None:
+        agent_session.cfg.extra_fields = {"review_models": review_models}
+    try:
+        started = _send_bridge_request(
+            bridge,
+            out,
+            "code.review.start",
+            {"session_id": session_id, "scope": "working_tree", "workspace_trusted": True},
+        )
+        _wait_for_job_workers(bridge)
+        answer = _send_bridge_request(
+            bridge, out, "code.review.result", {"job_id": started["result"]["job_id"]}
+        )
+    finally:
+        bridge.close()
+
+    result = answer["result"]
+    assert result["status"] == "completed" and result["summary"]["overview"] == "Read."
+    if review_models is None:
+        # Nothing changes for whoever doesn't use the setting, and no client knows a new field.
+        assert asked == [("chat", "reviews")] and not closed
+        assert "reviewer" not in result
+    else:
+        assert asked == [("cheap", "chooses"), ("strong", "reviews")]
+        assert result["reviewer"] == {"name": "strong", "reason": "Es geht um Geld."}
+        assert closed == ["cheap", "strong"] and set(keys) == {"synthetic-test-only"}
 
 
 def test_generic_code_review_rejects_untrusted_and_invalid_revision_requests(
@@ -2725,6 +2794,97 @@ def test_stdio_bridge_session_context_reports_unavailable_when_context_left_has_
     assert context["result"]["token_breakdown"]["total_tokens"] > 0
 
 
+@pytest.mark.parametrize("measured", [True, False])
+def test_stdio_bridge_session_context_totals_only_gives_the_same_totals_without_the_detail(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    measured: bool,
+) -> None:
+    if measured:
+        monkeypatch.setattr(
+            stdio_bridge,
+            "_call_context_left",
+            lambda _session: SimpleNamespace(
+                model_name="test-model",
+                max_input_tokens=1800,
+                used_input_tokens=123,
+                effective_input_budget=1500,
+                context_window_tokens=2000,
+                token_count_source="provider_response",
+                token_count_confidence="reported",
+            ),
+        )
+    # Each of these goes over the whole conversation.
+    passes: list[str] = []
+    estimate = stdio_bridge.estimate_request_token_breakdown
+    categories = stdio_bridge.context_categories
+
+    def counted_estimate(**kwargs: Any) -> Any:
+        passes.append("estimate")
+        return estimate(**kwargs)
+
+    def counted_categories(*args: Any, **kwargs: Any) -> Any:
+        passes.append("categories")
+        return categories(*args, **kwargs)
+
+    monkeypatch.setattr(stdio_bridge, "estimate_request_token_breakdown", counted_estimate)
+    monkeypatch.setattr(stdio_bridge, "context_categories", counted_categories)
+    out = io.StringIO()
+    artifact_root = tmp_path / "session-artifacts"
+    artifact_root.mkdir()
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    monkeypatch.setattr(stdio_bridge, "load_config", lambda: AppConfig(model="test-model"))
+
+    class FakeStore:
+        session_artifact_root = artifact_root
+
+    class FakeSession:
+        store = FakeStore()
+
+        def __init__(self, **kwargs: Any) -> None:
+            self.cfg = kwargs["cfg"]
+            self.messages = [{"role": "user", "content": "hello context"}]
+            self.tool_list: list[dict[str, Any]] = []
+            self.pinned_prefix_len = 0
+            self.conversation_compactor = SimpleNamespace(compactions_applied=2)
+
+        def close(self) -> None:
+            pass
+
+    bridge = StdioBridge(stdout=out, create_session_fn=lambda **kwargs: FakeSession(**kwargs))
+    create = _send_bridge_request(
+        bridge,
+        out,
+        "session.create",
+        {"workspace": os.fspath(tmp_path), "mode": "readonly"},
+    )
+    session_id = create["result"]["session_id"]
+    passes.clear()
+
+    full = _send_bridge_request(bridge, out, "session.context", {"session_id": session_id})
+    assert passes == ["estimate", "categories"]
+    passes.clear()
+    totals = _send_bridge_request(
+        bridge, out, "session.context", {"session_id": session_id, "totals_only": True}
+    )
+
+    detail = {"context_categories", "provider_usage", "token_breakdown"}
+    assert detail <= set(full["result"])
+    assert totals["result"] == {
+        key: value for key, value in full["result"].items() if key not in detail
+    }
+    assert totals["result"]["used_input_tokens"] > 0
+    assert totals["result"]["compactions_applied"] == 2
+    # The estimate is the total only when no measured context gives one.
+    assert passes == ([] if measured else ["estimate"])
+
+    refused = _send_bridge_request(
+        bridge, out, "session.context", {"session_id": session_id, "totals_only": "yes"}
+    )
+    assert refused["ok"] is False
+    assert refused["error"]["code"] == "invalid_field"
+
+
 def test_stdio_bridge_session_model_info_is_structured_and_redacted(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -3605,7 +3765,7 @@ def test_resume_hides_secrets_inside_a_tool_call_and_keeps_the_rest_of_it() -> N
     result = {"role": "tool", "content": json.dumps({"ok": True, "content": settings})}
     plain = {"role": "tool", "content": "SECRET_KEY=must-not-leak done"}
 
-    clean = stdio_bridge._redact_resume_message([assistant, result, plain])
+    clean = redact_message([assistant, result, plain])
 
     assert "must-not-leak" not in json.dumps(clean)
     first, nested, same, repaired, empty = [
@@ -3630,7 +3790,7 @@ def test_resume_hides_a_private_key_read_line_by_line_and_a_secret_in_a_name() -
     result = {"role": "tool", "content": json.dumps({"path": "a.pem", "matches": matches})}
     named = {"arguments": json.dumps({"https://user:must-not-leak@example.com/a": "kept"})}
 
-    clean = stdio_bridge._redact_resume_message([result, named])
+    clean = redact_message([result, named])
 
     assert "must-not-leak" not in json.dumps(clean)
     shown = json.loads(clean[0]["content"])
@@ -3649,14 +3809,14 @@ def test_resume_reads_the_environment_once_for_a_result_with_many_texts(
     names = [f"folder/file{index}.txt" for index in range(500)]
     message = {"role": "tool", "content": json.dumps({"entries": names})}
 
-    assert stdio_bridge._redact_resume_message(message) == message
+    assert redact_message(message) == message
     # Reading it for every name took seconds in a chat with a few long lists.
     assert len(reads) < 10
 
     # A long task leaves thousands of messages, and an app that opens the chat again waits.
     reads.clear()
     history = [message, {"role": "assistant", "content": "Έτοιμο."}] * 500
-    assert stdio_bridge._redact_resume_message(history) == history
+    assert redact_message(history) == history
     assert len(reads) < 10
 
 
@@ -3674,7 +3834,7 @@ def test_resume_leaves_a_pictures_data_alone_and_still_hides_the_text_beside_it(
             {"type": "text", "text": f"{picture} και {key}"},
         ],
     }
-    content = stdio_bridge._redact_resume_message(message)["content"]
+    content = redact_message(message)["content"]
     assert content[0]["image_url"]["url"] == picture
     assert key not in content[1]["text"]
     assert key not in content[2]["text"]

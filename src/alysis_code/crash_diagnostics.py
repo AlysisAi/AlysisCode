@@ -90,6 +90,7 @@ _NESTED_ALLOWED_FIELDS = {
     "finalization_reserve_seconds",
     "adaptive_retry_llm",
     "compaction_llm",
+    "answer_check_llm",
     "exploration_tool",
     "local_final_summary",
     "main_llm",
@@ -257,7 +258,7 @@ def _model_failure_fields(error: BaseException) -> dict[str, Any]:
     # Only a failed turn needs these, so starting the engine doesn't load them.
     import httpx
 
-    from .llm.openai_compat import alysis_request_limit
+    from .llm.openai_compat import alysis_not_offered_here, alysis_request_limit
     from .llm.types import LLMMalformedReplyError, LLMStreamNoProgressError
     from .provider_failure_diagnostics import provider_failure_diagnostic
 
@@ -272,6 +273,10 @@ def _model_failure_fields(error: BaseException) -> dict[str, Any]:
         if limit := alysis_request_limit(item):
             # The account's own limit, which no provider is to blame for.
             fields["model_failure"] = f"own_requests_{limit}"
+            break
+        if refused := alysis_not_offered_here(item):
+            # The model's provider doesn't allow it where the person is; another model can answer.
+            fields["model_failure"] = refused
             break
     diagnostic = provider_failure_diagnostic(error)
     now = int(time.time())

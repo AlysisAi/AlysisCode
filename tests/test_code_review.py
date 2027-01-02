@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from alysis_code.code_review import (
+    REVIEW_RESPONSE_SCHEMA,
     ChatReviewerClient,
     CodeReviewEngine,
     GitReviewError,
@@ -402,7 +403,7 @@ def test_chat_reviewer_adapter_uses_existing_chat_client_contract() -> None:
 
     assert isinstance(raw, str)
     assert chat_client.kwargs["temperature"] == 0.0
-    assert chat_client.kwargs["stream"] is False
+    assert chat_client.kwargs["stream"] is True
     assert chat_client.kwargs["response_format"]["type"] == "json_schema"
     assert chat_client.kwargs["messages"][0] == {"role": "system", "content": "system"}
 
@@ -432,3 +433,20 @@ def test_chat_reviewer_adapter_falls_back_when_structured_formats_are_unsupporte
         "json_object",
         None,
     ]
+
+
+def test_a_model_that_takes_no_answer_format_is_told_every_field(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    (repo / "app.py").write_text("value = 2\n", encoding="utf-8")
+    chat_client = FallbackChatClient()
+
+    CodeReviewEngine(repo, ChatReviewerClient(chat_client)).review(ReviewRequest.working_tree())  # type: ignore[arg-type]
+
+    assert chat_client.kwargs["response_format"] is None
+    said = chat_client.kwargs["messages"][0]["content"]
+    finding = REVIEW_RESPONSE_SCHEMA["properties"]["findings"]["items"]
+    for name in (*REVIEW_RESPONSE_SCHEMA["required"], *finding["required"]):
+        assert f'"{name}"' in said
+    for shape in (REVIEW_RESPONSE_SCHEMA["properties"], finding["properties"]):
+        for field in shape.values():
+            assert all(f'"{value}"' in said for value in field.get("enum", ()))

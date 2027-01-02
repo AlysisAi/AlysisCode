@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +18,10 @@ from test_batching_guidance_delivery import (
 from test_inferred_verification_authority import _ScriptedClient
 
 import alysis_code.agent.turn.core as turn_core
+from alysis_code.agent import blast_radius
 from alysis_code.agent import session as session_mod
 from alysis_code.agent.blast_radius import RepoTestIndex, absent_agent_created_tests
+from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
 from alysis_code.config import AppConfig
 from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.session_store import read_session_events
@@ -321,3 +324,111 @@ def test_broken_leaf_symlink_and_existing_test_are_not_retired(
         )
         == ()
     )
+
+
+@pytest.fixture
+def slow_walk(monkeypatch: pytest.MonkeyPatch) -> list[float | None]:
+    """A walk that is only over once the end of the turn waits for it; returns every wait."""
+    asked: list[float | None] = []
+    end_of_turn = threading.Event()
+    build = blast_radius.build_repo_test_index
+    index = blast_radius.RepoTestIndexReader.index
+
+    def held_build(root: Path, **kwargs: Any) -> RepoTestIndex:
+        # Only the walk beside the turn; a check's own folder is still looked at directly.
+        if threading.current_thread().name == "test-index":
+            assert end_of_turn.wait(60)
+        return build(root, **kwargs)
+
+    def noted_index(self: Any, *, wait_seconds: float | None, **kwargs: Any) -> Any:
+        asked.append(wait_seconds)
+        if wait_seconds is None:
+            end_of_turn.set()
+        return index(self, wait_seconds=wait_seconds, **kwargs)
+
+    monkeypatch.setattr(blast_radius, "build_repo_test_index", held_build)
+    monkeypatch.setattr(blast_radius.RepoTestIndexReader, "index", noted_index)
+    monkeypatch.setattr(turn_core, "INDEX_WAIT_SECONDS", 0.05)
+    return asked
+
+
+@pytest.mark.parametrize("preexisting_deleted", [False, True], ids=["own", "existing"])
+def test_a_slow_walk_holds_up_one_step_and_no_test_is_forgotten(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slow_walk: list[float | None],
+    preexisting_deleted: bool,
+) -> None:
+    run = _exercise(tmp_path, monkeypatch, one_shot=False, preexisting_deleted=preexisting_deleted)
+    assert slow_walk[0] == 0.05
+    assert set(slow_walk[1:-1]) == {0}
+    assert slow_walk[-1] is None
+    scope = run["state"].blast_radius_scope.paths
+    assert "tests/test_app.py" in scope
+    # Removed while the walk was still going on: an existing test stays an obligation.
+    assert (_TEMPORARY in scope) is preexisting_deleted
+
+
+@pytest.mark.parametrize("name", ["work.log", "Σημειώσεις.md", "data.csv"])
+def test_a_changed_text_does_not_walk_the_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    root = tmp_path / "repo"
+    (root / "tests").mkdir(parents=True)
+    (root / "tests/test_app.py").write_text(_ORIGINAL_TEST)
+    (root / name).write_text("one\n", encoding="utf-8")
+    walks: list[Path] = []
+    build = blast_radius.build_repo_test_index
+    monkeypatch.setattr(
+        blast_radius, "build_repo_test_index", lambda root: walks.append(root) or build(root)
+    )
+    touched: list[set[str]] = []
+    record = turn_core._record_tool_effect
+
+    def observe(**kwargs: Any) -> None:
+        record(**kwargs)
+        touched.append(set(kwargs["state"].turn_touched_repo_paths))
+
+    monkeypatch.setattr(turn_core, "_record_tool_effect", observe)
+    final = LLMResponse(content="Done.", tool_calls=[], raw={})
+    responses = [_call("fs_write", "change", path=name, content="one\ntwo\n"), *[final] * 5]
+    monkeypatch.setattr(
+        session_mod,
+        "_make_session_llm_client",
+        lambda **kwargs: _ScriptedClient(responses, **kwargs),
+    )
+    session = session_mod.create_session(
+        cfg=AppConfig(
+            model="offline-scope-lifecycle-model", routing_mode="code_only", skills_enabled=False
+        ),
+        root=root,
+        mode="auto",
+        yes=True,
+        max_steps=6,
+        no_log=False,
+        api_key_override="unused-offline-key",
+        session_log_dir_override=tmp_path / "sessions",
+        surface=NoopSurface(),
+        enable_compaction=False,
+        subagents_enabled=False,
+    )
+    try:
+        session.run_turn(f"Add a second line to {name}.")
+    finally:
+        session.close()
+    assert name in touched[-1]
+    assert walks == []
+
+
+def test_a_stop_ends_the_wait_for_the_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    release = threading.Event()
+    monkeypatch.setattr(blast_radius, "build_repo_test_index", lambda root: release.wait(60))
+    stop = threading.Event()
+    reader = blast_radius.RepoTestIndexReader(tmp_path)
+    threading.Timer(0.2, stop.set).start()
+    try:
+        with pytest.raises(CooperativeCancellationError):
+            reader.index(wait_seconds=None, cancellation_token=EventCancellationToken(stop))
+        assert reader.index(wait_seconds=0) is None
+    finally:
+        release.set()

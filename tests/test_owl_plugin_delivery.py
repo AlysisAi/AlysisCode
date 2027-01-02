@@ -103,7 +103,8 @@ def test_owl_hub_evidence(tmp_path, client, monkeypatch, kind):
         result = tools["mcp__hub_mail__fetch_messages"].run({"query": "Αθήνα"})
         assert result["is_error"] is (kind == "error")
         assert tools["mcp__hub_mail__fetch_messages"].metadata["owl_hub_read"]
-    assert len(calls) == len(surface.requests) == 1
+    # Full access runs a read without asking; a change still asks every time.
+    assert len(calls) == 1 and len(surface.requests) == int(kind == "write")
     assert "[MCP_UNTRUSTED_TEXT]" in result["text"]
     result["text"].encode("utf-8")
     if kind in {"partial", "write", "legacy"}:
@@ -303,7 +304,8 @@ def test_approved_read_can_page_a_cut_reply_in_the_same_owl_turn(tmp_path, clien
         session.run_turn("Revisa los registros.")
     finally:
         session.close()
-    assert len(sent) == len(surface.requests) == 1
+    # Full access runs a read without asking.
+    assert len(sent) == 1 and not surface.requests
     assert [r[0] for r in receipts] == ["fetch", "inspect", "next"]
     assert all(r[2:] == (None, False, {"kind": "read"}) for r in receipts)
     assert replies[0]["offloaded"] and "partial" in replies[0]["preview"]

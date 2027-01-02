@@ -424,15 +424,18 @@ stands in the real folder. Two cases keep the drive: the engine's fixed
 workers, which see nothing above their folders, and a folder the
 application manages inside its own data. That data folder is hidden from
 the command, PowerShell cannot stand in a folder whose parents it cannot
-see, and a program started there found itself in the root of the drive. In
-such a folder `$PWD` is still `Alysis:\`; `(Get-Location).ProviderPath`
-gives the real path. Before PowerShell deletes, moves or renames something on
+see, and a program started there found itself in the root of the drive.
+PowerShell still stands on the drive there, but `$PWD`, `Get-Location` and
+`Resolve-Path` give the folder's real path, as a text that keeps the properties
+`Path`, `ProviderPath`, `Drive` and `Provider`: .NET and other programs refuse
+`Alysis:\`. `Set-Location` and `Push-Location` take a real path in the folder
+back to the drive. Before PowerShell deletes, moves or renames something on
 the current drive it looks at every folder above it, so `Remove-Item`,
 `Move-Item` and `Rename-Item` ended there with "Access is denied". On the drive
-the three are functions around the same commands that pass the path without a
-drive (`FileSystem::C:\...`), where PowerShell doesn't look. A script that names
-the cmdlet with its module (`Microsoft.PowerShell.Management\Remove-Item`)
-bypasses them.
+the three pass the path without a drive (`FileSystem::C:\...`), where PowerShell
+doesn't look. All of these are functions around PowerShell's own commands; a
+script that names the cmdlet with its module
+(`Microsoft.PowerShell.Management\Remove-Item`) bypasses them.
 
 Still not reachable from the sandbox, measured, and the model is told so:
 

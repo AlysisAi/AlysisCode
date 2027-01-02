@@ -1296,8 +1296,10 @@ def test_everyday_git_changes_run_and_a_refused_rebase_leaves_nothing_behind(sco
     assert tracking.returncode == 0 and tracking.stdout.strip()
     head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout
     rebased = command("git rebase feature")
-    assert rebased.returncode != 0
-    assert "rebase" in rebased.sandbox_policy["guidance"]
+    # Git can exit 0 although it was refused, so its message and the policy tell, not the code.
+    assert rebased.stderr.strip()
+    assert "rebase" in rebased.sandbox_policy["git_metadata"]
+    assert not rebased.returncode or "rebase" in rebased.sandbox_policy["guidance"]
     assert not (root / ".git" / "rebase-merge").exists()
     assert (
         subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True).stdout == head

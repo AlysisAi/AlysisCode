@@ -10,6 +10,9 @@ const object = (required, optional = {}) => ({
   additionalProperties: false,
 });
 const text = { type: "string" };
+// A message a person reads and sends themselves: it may hold a link that lets its reader in, and
+// the card says so.
+const message = { ...text, "x-owl-private-links": true };
 const nonempty = { ...text, minLength: 1 };
 const display = { ...nonempty, "x-owl-display": true };
 const plain = { ...display, "x-owl-plain": true };
@@ -84,15 +87,17 @@ const definitions = {
   // action's label stay as the English text for clients without a translation.
   CopyKey: enumeration(
     "title.planLimitReached", "title.planLimitWithoutReset", "title.planInactive",
-    "title.providerNotConnected", "title.providerSignedOut", "title.providerRateLimited",
-    "title.providerOutage", "title.apiKeyInvalid", "title.apiKeyQuotaExceeded",
+    "title.providerNotConnected", "title.modelNotOfferedHere", "title.imagesNotReadHere",
+    "title.providerSignedOut",
+    "title.providerRateLimited", "title.providerOutage", "title.apiKeyInvalid", "title.apiKeyQuotaExceeded",
     "title.apiKeyQuotaWithoutProvider", "title.networkOffline", "title.networkInterrupted",
     "title.appNeedsSignIn", "title.appUnavailable", "title.fileGenerationFailed", "title.toolFailed",
     "title.pageUnavailable", "title.timeout", "title.safetyBlocked", "title.unknown", "title.tooLarge", "title.fileNotSaved",
     "title.stopEnded", "title.stopUnconfirmed", "title.actionHeld", "title.actionNotApproved",
     "title.noResult", "title.unverified", "title.unverifiedChange", "title.secretInChat",
     "title.modelTimeout", "title.connectionLost",
-    "body.resetsAt", "body.checkPlan", "body.choosePlan", "body.chooseModel", "body.reconnectProvider",
+    "body.resetsAt", "body.checkPlan", "body.choosePlan", "body.chooseModel",
+    "body.chooseModelForImages", "body.reconnectProvider",
     "body.tryInAMinute", "body.tryInFewMinutes", "body.tryInAMoment", "body.updateKey", "body.addCredit",
     "body.sendWhenBack", "body.checkConnection", "body.reconnectApp", "body.nothingSaved",
     "body.checkDetails", "body.tryAgainOrSmaller", "body.tryDifferentRequest",
@@ -160,7 +165,8 @@ event("ApprovalRequested", "approval.requested", {
   canAlwaysAllow: bool,
   expiresAt: instant,
 }, {
-  warning: enumeration("irreversible", "security", "sharesData"), raw: ref("ApprovalRaw"), action: label,
+  // privateLink: see DraftCreated.
+  warning: enumeration("irreversible", "security", "sharesData", "privateLink"), raw: ref("ApprovalRaw"), action: label,
   // Full access would let this step run without asking; sent to hosts whose turn says owlTurn.fullAccess 1.
   fullAccessAllows: bool,
   // Sent to hosts whose turn says owlTurn.permissions 1. A step without it asks every time.
@@ -168,11 +174,13 @@ event("ApprovalRequested", "approval.requested", {
   copy: ref("ApprovalCopy"),
 });
 event("DraftCreated", "draft.created", {
-  draftId: id, channel: id, from: display, to: list(display), body: text,
+  draftId: id, channel: id, from: display, to: list(display), body: message,
 }, {
   version: { ...counter, minimum: 1 }, cc: list(display), bcc: list(display), replaces: id,
   kind: enumeration("email", "reply", "message"), subject: display, attachments: list(ref("DraftAttachment")),
   sendable: bool,
+  // The message holds a link that lets whoever has it in. Only for a turn whose owlTurn says privateLinks 1.
+  warning: enumeration("privateLink"),
 });
 event("ConnectRequested", "connect.requested", {
   app: ref("AppRef"), benefit: display, reason: enumeration("notConnected", "needsSignIn"),
@@ -199,7 +207,7 @@ const commands = {
   }),
   DraftSend: object({ type: literal("draft.send"), draftId: id }, { version: { ...counter, minimum: 1 } }),
   DraftDiscard: object({ type: literal("draft.discard"), draftId: id }, { version: { ...counter, minimum: 1 } }),
-  DraftEdit: object({ type: literal("draft.edit"), draftId: id, version: { ...counter, minimum: 1 }, body: text }),
+  DraftEdit: object({ type: literal("draft.edit"), draftId: id, version: { ...counter, minimum: 1 }, body: message }),
   ConnectCompleted: object({ type: literal("connect.completed"), app: ref("AppRef") }, { requestId: id }),
   ConnectStart: object({ type: literal("connect.start"), requestId: id }),
   ConnectDismiss: object({ type: literal("connect.dismiss"), requestId: id }),

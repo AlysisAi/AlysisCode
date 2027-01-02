@@ -120,6 +120,8 @@ class CacheCapabilitySpec:
     model_family_overrides: tuple[tuple[str, CacheCapabilitySpec], ...] = ()
     endpoint_overrides: tuple[tuple[str, CacheCapabilitySpec], ...] = ()
     request_wide_system_notes_in_prefix: bool | None = None
+    # The route takes tools that join inside the conversation instead of in the list before it.
+    supports_prompt_parts: bool | None = None
 
     def __post_init__(self) -> None:
         strategy = normalize_cache_strategy(
@@ -198,6 +200,10 @@ class CacheCapabilitySpec:
                 value.get("request_wide_system_notes_in_prefix"),
                 field_name=f"{source} cache request_wide_system_notes_in_prefix",
             ),
+            supports_prompt_parts=_optional_bool(
+                value.get("supports_prompt_parts"),
+                field_name=f"{source} cache supports_prompt_parts",
+            ),
             reports_cache_read_tokens=_optional_bool(
                 value.get("reports_cache_read_tokens"),
                 field_name=f"{source} cache reports_cache_read_tokens",
@@ -253,6 +259,7 @@ class CacheCapabilitySpec:
             "supports_cache_control",
             "supports_explicit_cached_content",
             "request_wide_system_notes_in_prefix",
+            "supports_prompt_parts",
             "reports_cache_read_tokens",
             "reports_cache_write_tokens",
             "emits_request_fields",
@@ -310,6 +317,7 @@ class EffectiveCacheCapability:
     notes: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     request_wide_system_notes_in_prefix: bool = False
+    supports_prompt_parts: bool = False
 
     @property
     def status(self) -> str:
@@ -368,6 +376,7 @@ class _CacheCapabilityState:
     source: str
     notes: tuple[str, ...]
     request_wide_system_notes_in_prefix: bool = False
+    supports_prompt_parts: bool = False
 
 
 _CACHE_TRANSPORT_ENDPOINTS = {
@@ -503,6 +512,7 @@ def resolve_effective_cache_capability(
         supports_cache_control=CACHE_CONTROL_FIELD in allowed_fields,
         supports_explicit_cached_content=CACHED_CONTENT_FIELD in allowed_fields,
         request_wide_system_notes_in_prefix=state.request_wide_system_notes_in_prefix,
+        supports_prompt_parts=state.supports_prompt_parts,
         reports_cache_read_tokens=state.reports_cache_read_tokens,
         reports_cache_write_tokens=state.reports_cache_write_tokens,
         emits_request_fields=state.emits_request_fields,
@@ -571,6 +581,7 @@ def _coerce_spec(
             supports_cache_control=value.supports_cache_control,
             supports_explicit_cached_content=value.supports_explicit_cached_content,
             request_wide_system_notes_in_prefix=value.request_wide_system_notes_in_prefix,
+            supports_prompt_parts=value.supports_prompt_parts,
             reports_cache_read_tokens=value.reports_cache_read_tokens,
             reports_cache_write_tokens=value.reports_cache_write_tokens,
             emits_request_fields=value.emits_request_fields,
@@ -813,6 +824,10 @@ def _apply_spec(
         request_wide_system_notes_in_prefix=_merge_bool(
             state.request_wide_system_notes_in_prefix,
             spec.request_wide_system_notes_in_prefix,
+        ),
+        supports_prompt_parts=_merge_bool(
+            state.supports_prompt_parts,
+            spec.supports_prompt_parts,
         ),
         reports_cache_read_tokens=_merge_bool(
             state.reports_cache_read_tokens,

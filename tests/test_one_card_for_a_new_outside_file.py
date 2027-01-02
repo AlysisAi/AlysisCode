@@ -134,7 +134,7 @@ def test_a_new_file_takes_one_card_that_shows_everything(tmp_path, monkeypatch, 
     assert f"Create a new file outside this task's folder: {target}" in card.reason
     assert f"change files in: {chat.outside}" in card.reason
     assert "for this step only" in card.reason
-    assert all(f"+{line}\n" in card.preview for line in TEXT.splitlines())
+    assert json.loads(card.preview)["diff"][3:] == [f"+{line}" for line in TEXT.splitlines()]
     assert json.dumps(str(chat.outside), ensure_ascii=False) in card.preview
     assert str(target) in card.files
     assert card.metadata["allow_for_session_disabled"] is True
@@ -151,7 +151,8 @@ def test_a_long_document_is_saved_and_changed_after_cards_that_show_all_of_it(
 
     assert target.read_text(encoding="utf-8").startswith(text)
     assert chat.person.kinds == ["sandbox_access", "sandbox_access", "fs_edit"]
-    assert all(f"+{line}\n" in chat.person.requests[0].preview for line in text.splitlines())
+    shown = json.loads(chat.person.requests[0].preview)["diff"][3:]
+    assert shown == [f"+{line}" for line in text.splitlines()]
     assert "Γραμμή 2999: 報告" in chat.person.requests[1].command
 
 

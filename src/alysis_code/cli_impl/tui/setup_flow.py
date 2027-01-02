@@ -1522,7 +1522,10 @@ class SetupFlow:
             self._report("\n".join(shown))
 
         try:
-            result = account_login.login(self.cfg, output_write=show, choose_source=True)
+            # Nobody was asked for the model of this setup (_hosted_alysis).
+            result = account_login.login(
+                self.cfg, output_write=show, choose_source=True, model_chosen=False
+            )
         except Exception as exc:  # noqa: BLE001 - login failures are non-fatal here
             # Non-fatal: setup is already saved; the summary row (in warn tone)
             # carries the message, so we don't also raise a redundant status line.
@@ -1530,6 +1533,8 @@ class SetupFlow:
             self.login_summary = f"not connected ({exc}). Run `alysis login` later."
             self._goto("complete")
             return
+        if self.model_result is not None:
+            self.model_result = replace(self.model_result, model=result.model)
         who = f" as {result.email}" if getattr(result, "email", None) else ""
         self.login_ok = True
         self.login_summary = f"connected{who} — Alysis Code account ready"

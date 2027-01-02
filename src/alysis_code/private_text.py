@@ -7,9 +7,9 @@ a word that stands alone, are the password. An ordinary word in the middle of a 
 told from the sentence, so that is the one password this lets through.
 
 Logs and reports use ``ide.protocol.redact_secrets`` instead, which hides more than it has to. Here
-a wrong guess would stop what a person says. ``shared/alysis/private-text.ts`` in Owls judges the
-message box by the same rules, and both are held to the same examples
-(``tests/fixtures/private_text.json``). Change them together.
+a wrong guess would lose what an owl says. Of what a person writes to an owl only a key is kept out
+(``holds_key``). ``shared/alysis/private-text.ts`` in Owls judges by the same rules, and both are
+held to the same examples (``tests/fixtures/private_text.json``). Change them together.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from bisect import bisect
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 
+from .github_tokens import GITHUB_TOKEN
 from .ide import protocol
 
 Span = tuple[int, int]
@@ -38,8 +39,7 @@ _KEY = re.compile(
     r"|LLM\|[0-9]{6,}\|[A-Za-z0-9_-]{16,}"
     r"|hf_[A-Za-z0-9]{30,}"
     r"|pypi-AgE[A-Za-z0-9_-]{82,}"
-    r"|gh[pousr]_[A-Za-z0-9]{20,}"
-    r"|github_pat_[A-Za-z0-9_]{20,}"
+    rf"|{GITHUB_TOKEN}"
     r"|gl(?:pat|dt|rtr?)-[A-Za-z0-9_-]{20,}"
     r"|xox[abposr]-[A-Za-z0-9-]{20,}"
     r"|xapp-[0-9]-[A-Za-z0-9-]{20,}"
@@ -78,6 +78,13 @@ _LINK = re.compile(
     r"(?:[a-z][a-z0-9+.-]{1,31}://|www\.)[^\s\"'<>\\^`{|}，。、；！？「」]+"
     r"|(?:(?:[^\W_][\w-]{0,62}\.){1,8}[^\W\d_]{2,24}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?"
     r"[/?#][^\s\"'<>\\^`{|}，。、；！？「」]*",
+    re.I,
+)
+# The part of a link's address that lets its reader in, by the names services give it. The app's
+# contract for cards has the same ones (contracts/owls-turn-events/contract.mjs).
+_LINK_WAY_IN = re.compile(
+    r"([?&#;][A-Za-z0-9_.-]{0,40}(?:tokens?|jwt|sig|signatures?|auth|authorization|credentials?"
+    r"|tickets?|access[_-]?key[_-]?id)=)[^&#;\s]{12,}",
     re.I,
 )
 _ACCESS_KEY = re.compile(r"(?<![A-Za-z0-9_])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Za-z0-9_])")
@@ -606,12 +613,17 @@ def _is_user_and_password(encoded: str) -> bool:
 
 
 def private_spans(
-    text: str, *, unfinished: bool = False, secrets: Iterable[str] | None = None
+    text: str,
+    *,
+    unfinished: bool = False,
+    named: bool = True,
+    secrets: Iterable[str] | None = None,
 ) -> list[Span]:
     """Where ``text`` holds a key or a password, in order and apart from each other.
 
     ``unfinished`` says that more is being written, so that a last word isn't taken for one that
-    stands alone.
+    stands alone. ``named`` counts what stands behind the name of one, as in "password: ...": without
+    it only what is a key by its own shape does.
     """
     spans: list[Span] = []
     for value in protocol._env_secret_values() if secrets is None else secrets:
@@ -650,7 +662,7 @@ def private_spans(
         word = next(_words(text, match.end(), match.end() + 1), None)
         if word and word.shape == "mixed" and _made(word.core, 8):
             spans.append((word.start, word.end))
-    names = _names(text)
+    names = _names(text) if named else []
     attached = [match.start() for match in _ATTACHED.finditer(text)]
     until = 0
     for index, name in enumerate(names):
@@ -687,12 +699,33 @@ def holds_private_text(text: str, *, secrets: Iterable[str] | None = None) -> bo
     return bool(private_spans(text, secrets=secrets))
 
 
-def without_private_text(text: str) -> str:
+def without_ways_in(text: str) -> str:
+    """``text`` with what lets a link's reader in taken out of each link."""
+    return _LINK.sub(lambda link: _LINK_WAY_IN.sub(r"\1", link[0]), text)
+
+
+def holds_private_link(text: str) -> bool:
+    """Whether a link in ``text`` opens something for whoever has it."""
+    # A value that is hidden by now was one too. The signs around its mark would end the link.
+    text = text.replace(protocol.REDACTED_VALUE, "•" * 12)
+    return any(_LINK_WAY_IN.search(link[0]) for link in _LINK.finditer(text))
+
+
+def holds_key(text: str) -> bool:
+    """Whether a person's message holds what is a key wherever it stands.
+
+    A password is no such thing. Whoever writes one in a chat wants it used, and no list of names
+    finds it in every language: the owl hides it in the chat once it has used it.
+    """
+    return bool(private_spans(text, named=False))
+
+
+def without_private_text(text: str, *, named: bool = True) -> str:
     """``text`` with its keys and passwords hidden, and everything else as it was written.
 
     Hiding one can leave another behind its name, so it is read again until there is none.
     """
-    while spans := private_spans(text):
+    while spans := private_spans(text, named=named):
         parts: list[str] = []
         at = 0
         for start, end in spans:

@@ -207,9 +207,17 @@ class OwlMode:
     effort: str
     alternates: tuple[OwlRoute, ...]
     worker_only: tuple[OwlRoute, ...] = ()
+    # The main Owl's model only where the plan offers neither the main model nor an alternate, as
+    # where their providers don't allow them (GPT-6 Luna and Claude Haiku in China). Never a worker.
+    last_resort: tuple[OwlRoute, ...] = ()
 
     def available(
-        self, plan_id: str | None, models: Sequence[SourceModel], *, for_workers: bool = False
+        self,
+        plan_id: str | None,
+        models: Sequence[SourceModel],
+        *,
+        for_workers: bool = False,
+        last_resort: bool = False,
     ) -> list[PlanModel]:
         """Product preferences never grant access or follow a model into a higher tier."""
         offered = {
@@ -220,6 +228,8 @@ class OwlMode:
         routes = (self.main, *self.alternates)
         if for_workers:
             routes += self.worker_only
+        if last_resort:
+            routes += self.last_resort
         return [
             model
             for route in routes
@@ -234,12 +244,14 @@ _FLASH = OwlRoute("deepseek-v4.1-flash", "economy")
 _SONNET = OwlRoute("claude-sonnet-5-5", "premium")
 _SOL = OwlRoute("gpt-6.2-sol", "premium")
 _NEON = OwlRoute("gemini-4-neon", "premium")
+# Every plan's first model. Its providers (Together AI, Z.ai) name no countries it may not be used in.
+_GLM_FLASH = OwlRoute("glm-5.3-flash", "economy")
 
 _HIGHEST_PLAN = "plan_15"
 OWL_MODES = {
-    ("plan_5", AUTO): OwlMode(_LUNA, "medium", (_HAIKU,)),
+    ("plan_5", AUTO): OwlMode(_LUNA, "medium", (_HAIKU,), last_resort=(_GLM_FLASH,)),
     ("plan_5", MAXI): OwlMode(_LUNA, "high", (_HAIKU, _TERRA), worker_only=(_FLASH,)),
-    ("plan_15", AUTO): OwlMode(_LUNA, "high", (_HAIKU, _TERRA, _FLASH)),
+    ("plan_15", AUTO): OwlMode(_LUNA, "high", (_HAIKU, _TERRA, _FLASH), last_resort=(_GLM_FLASH,)),
     ("plan_15", MAXI): OwlMode(_TERRA, "medium", (_LUNA, _HAIKU, _SONNET, _SOL, _NEON)),
 }
 
@@ -272,7 +284,7 @@ def route_plan(plan: AiSource, pick: str, *, images: bool = False) -> str | None
         if not priced:
             return None
         need_vision = images and any(m.reads_images for m in priced)
-        for model in mode.available(plan_id, priced):
+        for model in mode.available(plan_id, priced, last_resort=True):
             if need_vision and not model.reads_images:
                 continue
             if model.id == mode.main.model or model.tier == _EVERYDAY_TIER:

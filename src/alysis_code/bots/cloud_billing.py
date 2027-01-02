@@ -198,7 +198,7 @@ class BillingSession:
     def _beat(self):
         """One heartbeat: "allowed", "denied" (billing said no), "stopped" (the provider says
         the computer no longer runs) or "unconfirmed" (the provider or the billing could not
-        be asked); "ended" once the session is closed."""
+        be asked); "ended" once the session is closed, or another one meters the computer."""
         with self._lock:
             if self._ended:
                 return "ended"
@@ -214,7 +214,13 @@ class BillingSession:
                 return "stopped"
             try:
                 if self._unconfirmed_since is None:
-                    allowed = self.account.request("tick", session=self.id)["can_run"]
+                    answer = self.account.request("tick", session=self.id)
+                    if answer.get("reason") == "ended":
+                        # A newer session of the same computer ended this one: the process that
+                        # began it looks after the computer now. That is no word on its credits.
+                        self._ended = True
+                        return "ended"
+                    allowed = answer["can_run"]
                 else:
                     allowed = self._resume()
             except Exception:

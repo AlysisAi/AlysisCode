@@ -21,14 +21,19 @@ from ..process_reaping import (
     PreparationTimeout,
     runner_takes_cancel_check,
 )
+from ..read_only_commands import git_shows_named_secret
 from ..sandbox_runner import execution_scope_fingerprint
 from ..sandbox_workspace import contains_workspace_path, runner_workspace_roots
+from ..secret_changes import without_secret_changes
+from ..sensitive_paths import secret_files_note
+from ..shell_command_lexer import ShellDialect
 from .errors import ShellError
 from .process_outcome import PROCESS_OUTCOME_TOOLS as PROCESS_OUTCOME_TOOLS
 from .process_outcome import command_outcome as command_outcome
 
 CANCELLED_COMMAND_MESSAGE = "Command stopped because the run was cancelled."
 _OUTPUT_LIMIT = 20000
+SECRET_CHANGES_NOTE = "Name one in the Git command if the task needs its changes."
 # UTF-8 takes at most four bytes for a character.
 _OUTPUT_MAY_BE_PARTIAL = KEPT_BYTES // 4 - 10
 
@@ -158,7 +163,9 @@ def shell_run(
     cancel_check: Callable[[], bool] | None = None,
     timeout_guidance: str | None = None,
     git_whole_metadata: bool = False,
+    dialect: ShellDialect | None = None,
 ) -> dict[str, Any]:
+    """Run ``cmd``. ``dialect`` is that of the shell it runs in, by default the host's own."""
     base = root.resolve()
     if cwd:
         cwd_path = (base / cwd).resolve()
@@ -192,7 +199,7 @@ def shell_run(
     def _run(command_text: str) -> tuple[Any, list[int] | None, str]:
         metadata_withheld = False
         if os.name == "nt":
-            from ..git_native import shell_git_route
+            from ..git_native import route_past_the_reader, shell_git_route
             from ..sandbox_runner import LazyShellRunner
             from ..windows_mxc import WindowsMxcRunner
 
@@ -225,6 +232,7 @@ def shell_run(
                 kind, argv = route
                 roots = [base, *(Path(p).resolve() for p in runner_workspace_roots(runner))]
                 granted_root = next(p for p in roots if cwd_path.is_relative_to(p))
+                past_the_reader = None
                 if kind == "reader":
                     from ..contained_read_tools import ContainedReadTools
 
@@ -236,26 +244,42 @@ def shell_run(
                         cancel_check=cancel_check,
                         timeout_s=max(1, int(timeout_s)),
                     )
-                    completed = subprocess.CompletedProcess(
-                        command_text, result["exit_code"], result["stdout"], result["stderr"]
-                    )
-                    completed.inspection_truncated = result["truncated"]
-                    completed.inspection_backend = "contained-readonly-git"
-                    return completed, [completed.returncode], completed.stderr
-                from ..git_native import run
+                    if result.get("ask_git"):
+                        past_the_reader = route_past_the_reader(command_text, argv)
+                        if past_the_reader is None:
+                            result["stderr"] += (
+                                "With --stat or --name-only, this question goes to Git itself.\n"
+                            )
+                    if past_the_reader is None:
+                        completed = subprocess.CompletedProcess(
+                            command_text, result["exit_code"], result["stdout"], result["stderr"]
+                        )
+                        completed.inspection_truncated = result["truncated"]
+                        completed.inspection_backend = "contained-readonly-git"
+                        return completed, [completed.returncode], completed.stderr
+                    kind, argv = past_the_reader
+                if kind != "shell":
+                    from ..git_native import run
+                    from ..git_shell_inspection import diff_without_secrets, shows_text
 
-                completed = run(
-                    settings=actual_runner.settings,
-                    root=granted_root,
-                    cwd=cwd_path,
-                    argv=argv,
-                    timeout_s=max(1, int(timeout_s)),
-                    cancel_check=cancel_check,
-                    # A person decided on this command (the caller says so).
-                    **({"inspection": True} if kind == "native-read" else {}),
-                    **({"whole_metadata": True} if git_whole_metadata else {}),
-                )
-                return completed, [completed.returncode], completed.stderr
+                    def run_git(words):
+                        return run(
+                            settings=actual_runner.settings,
+                            root=granted_root,
+                            cwd=cwd_path,
+                            argv=words,
+                            timeout_s=max(1, int(timeout_s)),
+                            cancel_check=cancel_check,
+                            # A person decided on this command (the caller says so).
+                            **({"inspection": True} if kind == "native-read" else {}),
+                            **({"whole_metadata": True} if git_whole_metadata else {}),
+                        )
+
+                    if past_the_reader and shows_text(argv):
+                        completed = diff_without_secrets(run_git, cwd_path, argv)
+                    else:
+                        completed = run_git(argv)
+                    return completed, [completed.returncode], completed.stderr
         run_cmd = (
             build_pipeline_status_capture_command(command_text) if wants_capture else command_text
         )
@@ -285,11 +309,17 @@ def shell_run(
             return completed, status, cleaned_stderr
         return completed, None, (completed.stderr or "")
 
+    def shown(printed: str) -> tuple[str, list[str]]:
+        # A person decided on a command that names such a file.
+        if git_shows_named_secret(cmd, dialect=dialect):
+            return printed, []
+        return without_secret_changes(printed)
+
     def _cancelled(e: CommandCancelledError) -> ShellError:
         # Reported with what the command printed before it was stopped, as a
         # cancelled ``shell_wait`` reports its output; the turn then ends.
-        partial_stdout, stdout_truncated = _truncate(str(e.stdout or ""))
-        partial_stderr, stderr_truncated = _truncate(str(e.stderr or ""))
+        partial_stdout, stdout_truncated = _truncate(shown(str(e.stdout or ""))[0])
+        partial_stderr, stderr_truncated = _truncate(shown(str(e.stderr or ""))[0])
         return ShellError(
             CANCELLED_COMMAND_MESSAGE,
             result_payload={
@@ -304,8 +334,8 @@ def shell_run(
         )
 
     def _cleanup_failed(e: CommandCleanupError) -> ShellError:
-        partial_stdout, stdout_truncated = _truncate(e.stdout)
-        partial_stderr, stderr_truncated = _truncate(e.stderr)
+        partial_stdout, stdout_truncated = _truncate(shown(e.stdout)[0])
+        partial_stderr, stderr_truncated = _truncate(shown(e.stderr)[0])
         return ShellError(
             str(e),
             result_payload={
@@ -326,8 +356,8 @@ def shell_run(
                 value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value or ""
             )
 
-        stdout, stdout_truncated = _truncate(output_text(e.stdout))
-        stderr, stderr_truncated = _truncate(output_text(e.stderr))
+        stdout, stdout_truncated = _truncate(shown(output_text(e.stdout))[0])
+        stderr, stderr_truncated = _truncate(shown(output_text(e.stderr))[0])
         message = f"Command timed out after {timeout_s:g}s"
         if isinstance(e, PreparationTimeout):
             message = f"{e}."
@@ -359,8 +389,11 @@ def shell_run(
         raise ShellError(f"Failed to run command: {e}") from e
 
     effective_cmd = cmd
-    stdout, stdout_truncated = _truncate(cp.stdout or "")
-    stderr, stderr_truncated = _truncate(stderr_text)
+    # Before the output is cut: its rest wouldn't say to which file it belongs.
+    printed, secret_files = shown(cp.stdout or "")
+    stdout, stdout_truncated = _truncate(printed)
+    complained, more_secret_files = shown(stderr_text)
+    stderr, stderr_truncated = _truncate(complained)
     truncated = stdout_truncated or stderr_truncated or getattr(cp, "inspection_truncated", False)
 
     # A plain command (no top-level pipe) has a one-element status list equal to
@@ -378,6 +411,7 @@ def shell_run(
         "stdout": stdout,
         "stderr": stderr,
         "truncated": truncated,
+        **secret_files_note([*secret_files, *more_secret_files], instead=SECRET_CHANGES_NOTE),
         **_held_names_note(runner, base, stdout),
         **(_commit_name_note(cmd) if cp.returncode == 0 else {}),
         **({"sandbox_policy": cp.sandbox_policy} if getattr(cp, "sandbox_policy", None) else {}),

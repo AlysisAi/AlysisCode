@@ -5,16 +5,26 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, TypeAlias
 
 from ..atomic_io import is_disk_full, is_disk_read_only
 from ..command_redaction import (
+    CHANGED_LINES,
     COMMAND_APPROVAL_KINDS,
     COMMAND_FIELDS,
     CommandShell,
     HiddenCommand,
     SecretPattern,
     hide_in_command,
+)
+from ..github_tokens import GITHUB_TOKEN
+from ..program_secrets import (
+    hide_after_names,
+    hide_quoted_settings,
+    hide_settings_in_texts,
+    is_open_text,
+    is_plain_default,
 )
 from ..unicode_text import well_formed_json
 
@@ -37,11 +47,17 @@ _SECRET_WORDS = (
 )
 _SECRET_KEY_PATTERN = re.compile(rf"({_SECRET_WORDS}|authorization)", re.I)
 _SECRET_VALUE_MIN_LENGTH = 6
+# In a text written inside another one, "\\n" stands before a key that begins a line.
+_KEY_START = r"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))"
 # A name or a token is read from its first character only. Trying again at every hyphen and dot in
 # it finds nothing more and takes minutes for a long run without spaces, such as encoded data.
 _GENERIC_SECRET_PATTERNS = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b"),
+    re.compile(rf"{_KEY_START}sk-[A-Za-z0-9_-]{{12,}}\b"),
+    # GitHub's tokens come before what is only signed: some of them end in a signed part.
+    re.compile(rf"{_KEY_START}{GITHUB_TOKEN}"),
     re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b"),
+    # The names of Amazon's access keys.
+    re.compile(rf"{_KEY_START}(?:AKIA|ASIA)[0-9A-Z]{{16}}(?![A-Za-z0-9_])"),
 )
 # A name is read once, from the start of its run of name signs to its last secret word and on to the
 # end of the run. Trying every place of a long run again took time that grew with the square of its
@@ -62,23 +78,28 @@ _SECRET_NAME = (
 )
 # A model writes the name in bold or as code ("**Password:** …", "`token`: …"): the marks around it
 # belong to the name, or they would be hidden in place of the value behind them.
-_SECRET_ASSIGNMENT_PATTERN = re.compile(
-    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}"
-    r"[*`]{0,3}\s*(?:=>|={1,3}|:=?)(?:[*_`]{1,3}[^\S\n]+|\s*))"
-    r"((?:\"[^\"\n]*\"|'[^'\n]*')[^\s,;&]*|[^\s,;&]+)"
+_NAME_AND_SIGN = (
+    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}[*`]{{0,3}}\s*(?:=>|={{1,3}}|:=?)(?:[*_`]{{1,3}}[^\S\n]+|"
 )
+_ASSIGNED_VALUE = r"((?:\"[^\"\n]*\"|'[^'\n]*')[^\s,;&]*|[^\s,;&]+)"
+_SECRET_ASSIGNMENT_PATTERN = re.compile(rf"{_NAME_AND_SIGN}\s*)){_ASSIGNED_VALUE}")
 # Where a type stands between the name and the text: 'password: str = "…"', 'let key: &str = "…"'.
+# No type is read further than one can be long: a line without spaces, such as a program made small,
+# would be read to its end once for each name in it.
 _TYPED_ASSIGNMENT_PATTERN = re.compile(
-    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}"
-    r"\s*:[^\S\n]*[^\s=,;|]++(?:[^\S\n]*\|[^\S\n]*[^\s=,;|]++)*[^\S\n]+=[^\S\n]*)"
+    rf"(?i)(?<![A-Z0-9_.-])({_SECRET_NAME}\s*:[^\S\n]*[^\s=,;|]{{1,100}}+"
+    r"(?:[^\S\n]*\|[^\S\n]*[^\s=,;|]{1,100}+){0,8}[^\S\n]+=[^\S\n]*)"
     r"([A-Z]{0,2}(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`))"
 )
 # As settings files have it: '{"password": "…"}', also as a text inside another one, where each
 # quote has a backslash. The quotes stay, or the file could no longer be read as one.
 # Between quotes the name can be in any script.
 _QUOTED_SECRET_NAME = _SECRET_NAME.replace("[A-Z0-9_.-]", r"[^\s\"'\\:,;{}()?!]")
+_QUOTED_NAME_AND_SIGN = (
+    rf"(?i)((?<!\\)(?P<mark>\\*+[\"']){_QUOTED_SECRET_NAME}(?P=mark)\s*(?:=>|={{1,3}}|:=?)"
+)
 _QUOTED_NAME_PATTERN = re.compile(
-    rf"(?i)((?<!\\)(?P<mark>\\*+[\"']){_QUOTED_SECRET_NAME}(?P=mark)\s*(?:=>|={{1,3}}|:=?)\s*)"
+    rf"{_QUOTED_NAME_AND_SIGN}\s*)"
     r"(?:(?P<open>\\*+[\"'])(?P<text>(?:\\{3}[\"']|(?!(?P=open))(?:\\.|[^\n]))++)"
     r"|(?P<bare>[^\s,;&}\[{\"'\\][^\s,;&}]*))"
 )
@@ -126,10 +147,76 @@ _VERSION_PATTERN = re.compile(
     rf"(?!\d\d?\.\d\d?\.\d\d{_CODE_END})\d{{1,3}}(?:\.\d{{1,3}}){{2,}}{_CODE_END}"
 )
 _TOKEN_COUNT_PATTERN = re.compile(rf"\d{{1,7}}{_CODE_END}")
-_AUTHORIZATION_VALUE_PATTERN = re.compile(
-    r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?[A-Za-z0-9._~+/=-]{8,}"
+# In a patch the text is known to be code, and more can be told apart there. A number about tokens
+# is a count ("max_output_tokens": 384_000) or a price ("input_cost_per_token": 0.00000044); a price
+# has a decimal point or an exponent, so a code of digits alone stays hidden. A value can also be a
+# type ("cancellation_token: Any") or another name for the same thing ("p_token: claim.token").
+_WRITTEN_TOKEN_COUNT_PATTERN = re.compile(rf"\d{{1,3}}(?:_\d{{3}}){{1,3}}{_CODE_END}")
+_TOKEN_PRICE_NAME_PATTERN = re.compile(r"(?i)(?:cost|price|rate)[A-Z0-9_.-]*tokens?\Z")
+_TOKEN_PRICE_PATTERN = re.compile(
+    rf"(?i)\d{{1,3}}(?:\.[\d_]{{1,15}}(?:e[+-]?\d{{1,2}})?|e[+-]?\d{{1,2}}){_CODE_END}"
 )
-_BEARER_TOKEN_PATTERN = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}")
+_CODE_TYPE_PATTERN = re.compile(
+    rf"(?:Any|any|unknown|object|String|int|integer|number|float|void|char){_CODE_END}"
+)
+_SECRET_NAMED_AGAIN_PATTERN = re.compile(
+    rf"(?i)(?:[^\W\d]+\.)*+(?=[^\W\d]*(?:token|api_?key)s?{_CODE_END})[^\W\d]++"
+)
+# A workflow file takes the secret from elsewhere: "api_key: ${{ secrets.API_KEY }}".
+_FILLED_IN_WORKFLOW_PATTERN = re.compile(rf"\$\{{\{{[^{{}}\"'`\n]{{1,200}}\}}\}}{_CODE_END}")
+_OR_ELSE = r"(?:[^\S\n]{1,8}or[^\S\n]{1,8}|[^\S\n]{0,8}(?:\|\||\?\?)[^\S\n]{0,8})"
+# In code and in patches a value can stand on the next line, where a patch has its own sign first.
+# But not when that line begins with a name of its own: then the value is missing.
+_NEXT_LINE = (
+    r"[^\S\n]*(?:\r?\n[-+ ]?+[^\S\n]*+"
+    r"(?!\r?\n|[-\w.$\"']{1,80}[^\S\n]*(?::(?!:)|=(?!=))))?"
+)
+_ASSIGNMENT_IN_CODE_PATTERN = re.compile(
+    rf"{_NAME_AND_SIGN}{_NEXT_LINE}))(\$\{{\{{[^{{}}\n]{{1,200}}\}}\}}|{_ASSIGNED_VALUE[1:]}"
+)
+# 'get("SECRET_KEY", "…")', 'env.API_KEY || "…"': the secret is what a look-up gives when it finds
+# nothing, whatever the result is called.
+_LOOK_UP_DEFAULT_PATTERN = re.compile(
+    rf"(?i)(\w\({_NEXT_LINE}(?P<mark>[\"'`]){_QUOTED_SECRET_NAME}(?P=mark)"
+    rf"[^\S\n]{{0,8}},{_NEXT_LINE}(?:[A-Z_]{{1,30}}[^\S\n]?=[^\S\n]?)?"
+    rf"|(?P<key>[\"'`]){_QUOTED_SECRET_NAME}(?P=key)[)\]]{{1,2}}{_OR_ELSE}"
+    rf"|(?<![A-Z0-9_.-]){_SECRET_NAME}[)\]]{{0,2}}{_OR_ELSE})"
+    r"(?P<open>[\"'`])(?P<text>[^\"'`\s\\]{6,})(?P=open)"
+)
+# The name and the sign alone, for program code: what belongs to the value is read there as code.
+_PROGRAM_PATTERNS = (
+    re.compile(rf"{_NAME_AND_SIGN}{_NEXT_LINE}))(?=[^\s,;&])"),
+    _TYPED_ASSIGNMENT_PATTERN,
+    re.compile(rf"{_QUOTED_NAME_AND_SIGN}{_NEXT_LINE})(?=[^\s,;&])"),
+    _FALLBACK_PATTERN,
+)
+# A line of settings in a text of a program: "password = sunshine".
+_SETTING_LINE_PATTERN = re.compile(
+    rf"(?im)^[-+ ]?[^\S\n]*(?:export[^\S\n]+)?{_NAME_AND_SIGN.removeprefix('(?i)')}[^\S\n]*))"
+    rf"(?!{_CODE_WORD_PATTERN.pattern})(?P<word>[^\W\d_]+(?:-[^\W\d_]+)*)"
+    r"(?=[^\S\n]*(?:$|\r|[\"'`]))"
+)
+# The same in a text about code: "`password: sunshine`" and "`Server=db;Password=sunshine`". With
+# spaces around its sign, or in brackets, it is code.
+_QUOTED_SETTING_PATTERN = re.compile(
+    rf"(?i)(?<![^\s;`])({_SECRET_NAME}(?:=|:[^\S\n]*(?=[^\s;`]+`)))"
+    rf"(?!{_CODE_WORD_PATTERN.pattern})(?P<word>[^\W\d_]+(?:-[^\W\d_]+)*)(?![^\s;`])"
+)
+# "Authorization: authHeader" and "Bearer authentication" name something, a key has digits.
+_NAMED_IN_PROGRAM = r"(?![^\W\d]+(?:\.[^\W\d]+)*(?![\w~+/=-]))"
+_AUTHORIZATION_SIGN = r"(?i)(authorization\s*[:=]\s*)(?:bearer\s+)?"
+_KEY_SIGNS = r"[A-Za-z0-9._~+/=-]{8,}"
+_AUTHORIZATION_VALUE_PATTERN = re.compile(f"{_AUTHORIZATION_SIGN}{_KEY_SIGNS}")
+_BEARER_TOKEN_PATTERN = re.compile(rf"(?i)\bbearer\s+{_KEY_SIGNS}")
+_AUTHORIZATION_IN_PROGRAM_PATTERN = re.compile(
+    f"{_AUTHORIZATION_SIGN}{_NAMED_IN_PROGRAM}{_KEY_SIGNS}"
+)
+_BEARER_IN_PROGRAM_PATTERN = re.compile(rf"(?i)\bbearer\s+{_NAMED_IN_PROGRAM}{_KEY_SIGNS}")
+# A text in quotes that is a whole header value holds the key itself, also one without digits.
+_AUTHORIZATION_TEXT_PATTERN = re.compile(
+    rf"(?i)(?<=[\"'`])((?:authorization\s*[:=]\s*)(?:bearer\s+)?|bearer\s+)({_KEY_SIGNS})"
+    r"(?=\\?[\"'`])"
+)
 # Whatever stands before the host of a web address, and for any other scheme (a database's, say) a
 # name with a password: the plain name in ssh://git@host is no secret. No scheme is that long.
 URL_USERINFO_PATTERN = re.compile(
@@ -139,6 +226,8 @@ URL_USERINFO_PATTERN = re.compile(
 _HIDDEN_URL_USERINFO_PATTERN = re.compile(
     URL_USERINFO_PATTERN.pattern.replace("([^/@", "((?!<redacted>)[^/@")
 )
+# "https://{user}:{password}@host" puts them in while the program runs.
+_FILLED_IN_USERINFO_PATTERN = re.compile(r"(?:[$#%]?\{[^{}]*\}?|:)+")
 _PRIVATE_KEY_BLOCK_PATTERNS = (
     re.compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
@@ -187,6 +276,10 @@ class ProtocolRequest:
     protocol_version: str = PROTOCOL_VERSION
 
 
+def is_secret_name(name: str) -> bool:
+    return _SECRET_KEY_PATTERN.search(name) is not None
+
+
 def _env_secret_values() -> tuple[str, ...]:
     values: list[str] = []
     for key, value in os.environ.items():
@@ -197,7 +290,31 @@ def _env_secret_values() -> tuple[str, ...]:
     return tuple(dict.fromkeys(values))
 
 
-def _hide_assigned_secret(match: re.Match[str]) -> str:
+def _numbers_about_tokens(name: str) -> tuple[re.Pattern[str], ...]:
+    """The counts and prices that can stand behind this name in a file of a project."""
+    if _CHOSEN_NAME_PATTERN.search(name):
+        return ()
+    numbers: list[re.Pattern[str]] = []
+    if name.lower().endswith("tokens"):
+        numbers += (_TOKEN_COUNT_PATTERN, _WRITTEN_TOKEN_COUNT_PATTERN)
+    if _TOKEN_PRICE_NAME_PATTERN.search(name):
+        numbers.append(_TOKEN_PRICE_PATTERN)
+    return tuple(numbers)
+
+
+def _shown_in_code(name: str) -> tuple[re.Pattern[str], ...]:
+    """What else can stand behind this name in program code without being a secret."""
+    if _CHOSEN_NAME_PATTERN.search(name):
+        return (_FILLED_IN_WORKFLOW_PATTERN,)
+    return (
+        _FILLED_IN_WORKFLOW_PATTERN,
+        _CODE_TYPE_PATTERN,
+        _SECRET_NAMED_AGAIN_PATTERN,
+        *_numbers_about_tokens(name),
+    )
+
+
+def _hide_assigned_secret(match: re.Match[str], *, in_code: bool = False) -> str:
     if match[2].startswith(REDACTED_VALUE):
         # Hidden before. What stands behind it is no part of the value.
         return match[0]
@@ -217,15 +334,23 @@ def _hide_assigned_secret(match: re.Match[str]) -> str:
             shown += (_COMPARED_NAME_PATTERN, _COMPARED_NUMBER_PATTERN)
         if spaced:
             shown.append(_ASSIGNED_CALL_PATTERN)
-    if name_and_sign.rstrip(":= \t*`").lower().endswith("tokens"):
+    name = name_and_sign.rstrip(":= \t*`")
+    if name.lower().endswith("tokens"):
         shown.append(_TOKEN_COUNT_PATTERN)
+    if in_code:
+        shown += _shown_in_code(name)
+        if (text := match[2][1:-1]) and match[2] in (f'"{text}"', f"'{text}'"):
+            if is_open_text(text, name):
+                return match[0]
     if any(pattern.match(match.string, match.start(2)) for pattern in shown):
         return match[0]
     return f"{match[1]}{REDACTED_VALUE}"
 
 
-def _hide_quoted_secret(match: re.Match[str]) -> str:
+def _hide_quoted_secret(match: re.Match[str], *, in_code: bool = False) -> str:
     if match["open"]:
+        if in_code and is_open_text(match["text"], match[1].strip("=:> \t\r\n\"'\\")):
+            return match[0]
         return f"{match[1]}{match['open']}{REDACTED_VALUE}"
     # Without quotes of its own the value is a number, a word like null, or code.
     shown = [
@@ -234,38 +359,93 @@ def _hide_quoted_secret(match: re.Match[str]) -> str:
         _DOTTED_CALL_PATTERN,
         _ASSIGNED_CALL_PATTERN,
     ]
-    if match[1].rstrip("=:> \t\r\n\"'\\").lower().endswith("tokens"):
+    name = match[1].rstrip("=:> \t\r\n\"'\\")
+    if name.lower().endswith("tokens"):
         shown.append(_TOKEN_COUNT_PATTERN)
+    if in_code:
+        shown += _shown_in_code(name)
     if any(pattern.match(match.string, match.start("bare")) for pattern in shown):
         return match[0]
     return f"{match[1]}{match['mark']}{REDACTED_VALUE}{match['mark']}"
 
 
-def redact_private_keys(text: str) -> str:
+def redact_private_keys(text: str, *, keep_lines: bool = False) -> str:
+    """``keep_lines`` leaves the line ends of a hidden key, so that line numbers still fit."""
     for pattern in _PRIVATE_KEY_BLOCK_PATTERNS:
-        text = pattern.sub(REDACTED_PRIVATE_KEY, text)
+        text = pattern.sub(
+            lambda key: REDACTED_PRIVATE_KEY + "\n" * (key[0].count("\n") if keep_lines else 0),
+            text,
+        )
     return text
 
 
-def secret_text_redactor(*, extra_secrets: tuple[str, ...] = ()) -> Callable[[str], str]:
+def secret_text_redactor(
+    *,
+    extra_secrets: tuple[str, ...] = (),
+    in_code: bool = False,
+    in_program: bool = False,
+    in_markdown: bool = False,
+) -> Callable[[str], str]:
     """Hide secrets in many texts of one payload. The environment is read here, once: reading it
-    for each text costs more than most answers."""
+    for each text costs more than most answers. ``in_code`` is for files of a project and patches
+    of them, ``in_program`` for those in a programming language, where a value without quotes is
+    an expression and no text. ``in_markdown`` is for a text about code, with the code between
+    backticks."""
+    hide_assigned = partial(_hide_assigned_secret, in_code=in_code)
+    hide_quoted = partial(_hide_quoted_secret, in_code=in_code)
+    assignment = _ASSIGNMENT_IN_CODE_PATTERN if in_code else _SECRET_ASSIGNMENT_PATTERN
+    authorization = (
+        _AUTHORIZATION_IN_PROGRAM_PATTERN if in_program else _AUTHORIZATION_VALUE_PATTERN
+    )
+    bearer = _BEARER_IN_PROGRAM_PATTERN if in_program else _BEARER_TOKEN_PATTERN
     secrets = tuple(secret for secret in (*_env_secret_values(), *extra_secrets) if secret)
+
+    def hide_userinfo(address: re.Match[str]) -> str:
+        if in_program and _FILLED_IN_USERINFO_PATTERN.fullmatch(address[2]):
+            return address[0]
+        return f"{address[1]}{REDACTED_VALUE}@{address[3]}"
+
+    def hide_default(look_up: re.Match[str]) -> str:
+        if is_plain_default(look_up["text"]):
+            return look_up[0]
+        return f"{look_up[1]}{look_up['open']}{REDACTED_VALUE}{look_up['open']}"
+
+    def hide_header(header: re.Match[str]) -> str:
+        if is_open_text(header[2], "token"):
+            return header[0]
+        return f"{header[1]}{REDACTED_VALUE}"
 
     def _redact_text(text: str) -> str:
         redacted = text
         for secret in secrets:
             redacted = redacted.replace(secret, REDACTED_VALUE)
-        redacted = _AUTHORIZATION_VALUE_PATTERN.sub(rf"\1{REDACTED_VALUE}", redacted)
-        redacted = _BEARER_TOKEN_PATTERN.sub(f"Bearer {REDACTED_VALUE}", redacted)
-        redacted = _SECRET_ASSIGNMENT_PATTERN.sub(_hide_assigned_secret, redacted)
-        redacted = _TYPED_ASSIGNMENT_PATTERN.sub(_hide_assigned_secret, redacted)
-        redacted = _QUOTED_NAME_PATTERN.sub(_hide_quoted_secret, redacted)
-        for pattern in (_FALLBACK_PATTERN, _CALL_DEFAULT_PATTERN):
-            redacted = pattern.sub(rf"\1\g<open>{REDACTED_VALUE}\g<open>", redacted)
+        if in_program:
+            redacted = _AUTHORIZATION_TEXT_PATTERN.sub(hide_header, redacted)
+        redacted = authorization.sub(rf"\1{REDACTED_VALUE}", redacted)
+        redacted = bearer.sub(f"Bearer {REDACTED_VALUE}", redacted)
+        if in_program:
+            redacted = hide_settings_in_texts(_SETTING_LINE_PATTERN, redacted, REDACTED_VALUE)
+            for pattern in _PROGRAM_PATTERNS:
+                redacted = hide_after_names(
+                    pattern,
+                    redacted,
+                    REDACTED_VALUE,
+                    numbers=_numbers_about_tokens,
+                    in_markdown=in_markdown,
+                )
+            if in_markdown:
+                redacted = hide_quoted_settings(_QUOTED_SETTING_PATTERN, redacted, REDACTED_VALUE)
+        else:
+            redacted = assignment.sub(hide_assigned, redacted)
+            redacted = _TYPED_ASSIGNMENT_PATTERN.sub(hide_assigned, redacted)
+            redacted = _QUOTED_NAME_PATTERN.sub(hide_quoted, redacted)
+            for pattern in (_FALLBACK_PATTERN, _CALL_DEFAULT_PATTERN):
+                redacted = pattern.sub(rf"\1\g<open>{REDACTED_VALUE}\g<open>", redacted)
+        if in_code:
+            redacted = _LOOK_UP_DEFAULT_PATTERN.sub(hide_default, redacted)
         redacted = (
             _HIDDEN_URL_USERINFO_PATTERN if REDACTED_VALUE in text else URL_USERINFO_PATTERN
-        ).sub(rf"\1{REDACTED_VALUE}@\3", redacted)
+        ).sub(hide_userinfo, redacted)
         redacted = redact_private_keys(redacted)
         for pattern in _GENERIC_SECRET_PATTERNS:
             redacted = pattern.sub(REDACTED_VALUE, redacted)
@@ -296,6 +476,20 @@ def command_redactor(
     )
 
 
+def _hide_in_diff(lines: list[str]) -> list[str]:
+    """Hide secrets in the text of a diff. Each line stays, with the sign it begins with: a person
+    who is asked sees every line that comes or goes, and where a part of it is hidden."""
+    lines = "\n".join(lines).split("\n")
+    text = "\n".join(line[1:] for line in lines)
+    for pattern in _PRIVATE_KEY_BLOCK_PATTERNS:
+        text = pattern.sub(lambda key: re.sub(r"[^\n]+", REDACTED_PRIVATE_KEY, key[0]), text)
+    redact = secret_text_redactor()
+    shown = redact(text).split("\n")
+    if len(shown) != len(lines):  # What was hidden went on over the end of a line.
+        shown = [redact(line) for line in text.split("\n")]
+    return [line[:1] + rest for line, rest in zip(lines, shown, strict=True)]
+
+
 def hide_in_command_preview(preview: str, *, shell: CommandShell | None = None) -> HiddenCommand:
     """The preview of a request to run commands: the commands, or JSON with them in it."""
     if preview.lstrip().startswith("{"):
@@ -304,7 +498,11 @@ def hide_in_command_preview(preview: str, *, shell: CommandShell | None = None) 
         except ValueError:
             fields = None
         if isinstance(fields, dict):
-            return HiddenCommand(json.dumps(redact_secrets(fields), ensure_ascii=False))
+            shown = redact_secrets(fields)
+            diff = fields.get(CHANGED_LINES)
+            if isinstance(diff, list) and all(isinstance(line, str) for line in diff):
+                shown[CHANGED_LINES] = _hide_in_diff(diff)
+            return HiddenCommand(json.dumps(shown, ensure_ascii=False))
     return command_redactor(shell=shell)(preview)
 
 

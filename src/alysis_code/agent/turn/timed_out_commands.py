@@ -9,7 +9,7 @@ from .exploration import _tool_call_retry_key
 
 # Like any call that failed twice with the same arguments (MAX_IDENTICAL_TOOL_CALL_FAILURES).
 MAX_TIME_OUTS = 2
-_QUESTIONS = frozenset({"request_user_input", "wait_user_input"})
+QUESTIONS = frozenset({"request_user_input", "wait_user_input"})
 
 
 class TimedOutCommands:
@@ -33,7 +33,7 @@ class TimedOutCommands:
 
     def note(self, name: str, arguments: Any, result: Any) -> None:
         """Take in how a call that ran has ended."""
-        if name in _QUESTIONS and isinstance(result, dict) and result.get("status") == "answered":
+        if name in QUESTIONS and isinstance(result, dict) and result.get("status") == "answered":
             self.clear()
             return
         command = self._command(name, arguments)

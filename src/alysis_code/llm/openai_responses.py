@@ -69,6 +69,7 @@ from .output_limit import (
     fit_request_output,
     plan_limited_output,
 )
+from .prompt_parts import JoinedTools, joined_tools, prompt_with_joined_tools
 from .protocols import (
     OPENAI_RESPONSES_PROTOCOL,
     get_provider_protocol_capabilities,
@@ -225,6 +226,15 @@ _RESPONSES_REFUSED_EFFORTS: set[tuple[str, str]] = set()
 # it for the rest of the process instead of failing every request.
 _RESPONSES_OMIT_INCLUDE_ENDPOINTS: set[str] = set()
 
+# Endpoints (base_url + model) that refused tools inside the conversation (prompt_parts.py). That
+# only saves money and time, so the request goes with all its tools in front.
+_RESPONSES_REFUSED_JOINED_TOOLS: set[str] = set()
+_JOINED_TOOLS_REFUSED_TOKENS = (
+    "additional_tools",
+    # The hosted gateway's words for an item it doesn't know.
+    "unsupported input item",
+)
+
 _INCLUDE_UNSUPPORTED_STATUS_MARKERS = ("error 400", "error 422", "web_search unsupported")
 _INCLUDE_VALUE_CONTEXT_TOKENS = (
     "web_search_call.action.sources",
@@ -282,6 +292,13 @@ def _responses_endpoint_model_key(base_url: str, model: str) -> str:
 
 def _responses_temperature_omit_key(base_url: str, model: str) -> str:
     return _responses_endpoint_model_key(base_url, model)
+
+
+def _responses_joined_tools_unsupported(err: Exception) -> bool:
+    text = str(err).casefold()
+    return getattr(err, "provider_status_code", None) in {400, 422} and any(
+        token in text for token in _JOINED_TOOLS_REFUSED_TOKENS
+    )
 
 
 def _responses_include_unsupported(err: Exception) -> bool:
@@ -797,6 +814,25 @@ def _responses_input_from_messages(messages: list[dict[str, Any]]) -> list[dict[
 
 # One response can hold several messages, such as a remark on the way and then the answer.
 _BETWEEN_MESSAGES = "\n\n"
+
+
+def _responses_prompt(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    joined: JoinedTools,
+    tool_choice: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The request's input, and the tools in the list before it."""
+    if not joined:
+        return _responses_input_from_messages(messages), tools
+    choice = _responses_tool_choice(tool_choice)
+    return prompt_with_joined_tools(
+        messages,
+        tools,
+        joined,
+        input_items=_responses_input_from_messages,
+        forced_tool=str(choice.get("name") or "") if isinstance(choice, dict) else "",
+    )
 
 
 def _assistant_output_parts(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2137,6 +2173,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         stream_no_progress_timeout_s: float = 240.0,
         stream_progress_clock: Callable[[], float] | None = None,
         inflight_deadline_grace_s: float = 10.0,
+        supports_prompt_parts: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -2188,6 +2225,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             else None
         )
         self.provider_auth = provider_auth
+        self.supports_prompt_parts = supports_prompt_parts
         self.session_id = str(session_id or "").strip() or None
         self.usage_contract = usage_contract or type(self).usage_contract
         # Auth adapters can target a narrower endpoint surface than the public
@@ -2212,6 +2250,17 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         )
         self._provider_retry_wall_clock_cap_seconds = _PROVIDER_RETRY_WALL_CLOCK_CAP_SECONDS
         self._wire_request_diagnostics = WireRequestDiagnostics()
+
+    @property
+    def joins_tools_in_conversation(self) -> bool:
+        """Whether a later tool can join where it was found, with the list before it unchanged."""
+        return (
+            self.supports_prompt_parts is True
+            # An adapter rewrites the request for a narrower endpoint.
+            and self.provider_auth is None
+            and _responses_endpoint_model_key(self.base_url, self.model)
+            not in _RESPONSES_REFUSED_JOINED_TOOLS
+        )
 
     def _reasoning_summary_support_key(self) -> str:
         return _responses_temperature_omit_key(self.base_url, self.model)
@@ -2403,6 +2452,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             or self._input_token_count_available is False
         ):
             return None
+        joined = joined_tools(messages) if self.joins_tools_in_conversation else ()
         messages = gate_messages_for_provider_route(
             _request_context_as_developer(messages), self.route_identity
         )
@@ -2412,12 +2462,13 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             adapter=self.web_search_adapter,
             provider_key=self.provider_key,
         )
-        payload: dict[str, Any] = {
-            "model": self.model,
-            "input": _responses_input_from_messages(messages),
-        }
+        input_items, front_tools = _responses_prompt(
+            messages, tool_mapping.tools, joined, tool_choice
+        )
+        payload: dict[str, Any] = {"model": self.model, "input": input_items}
+        if front_tools:
+            payload["tools"] = front_tools
         if tool_mapping.tools:
-            payload["tools"] = tool_mapping.tools
             payload["tool_choice"] = (
                 "auto"
                 if tool_choice is None
@@ -2436,6 +2487,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         url = f"{self.base_url}/responses/input_tokens"
 
         def _send_request() -> InputTokenCount | None:
+            nonlocal joined
             auth_refresh_used = False
             while True:
                 try:
@@ -2463,7 +2515,17 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                     self._input_token_count_available = False
                     return None
                 if response.status_code >= 400:
-                    raise self._llm_error_from_response(response)
+                    err = self._llm_error_from_response(response)
+                    if joined and _responses_joined_tools_unsupported(err):
+                        _RESPONSES_REFUSED_JOINED_TOOLS.add(
+                            _responses_endpoint_model_key(self.base_url, self.model)
+                        )
+                        joined = ()
+                        payload["input"] = _responses_input_from_messages(messages)
+                        if tool_mapping.tools:
+                            payload["tools"] = tool_mapping.tools
+                        continue
+                    raise err
                 try:
                     data = response.json()
                 except Exception as exc:  # noqa: BLE001
@@ -2538,8 +2600,14 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             and (self.prompt_cache_key or self.prompt_cache_retention)
         ):
             plan = plan.with_cache(default_cache)
+        messages = plan.message_list()
+        joined = (
+            joined_tools(messages)
+            if self.joins_tools_in_conversation and plan.cache.mode != "off"
+            else ()
+        )
         messages = gate_messages_for_provider_route(
-            _request_context_as_developer(plan.message_list()), self.route_identity
+            _request_context_as_developer(messages), self.route_identity
         )
         tools = plan.tool_list()
         tool_choice = plan.tool_choice
@@ -2569,7 +2637,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             adapter=self.web_search_adapter,
             provider_key=self.provider_key,
         )
-        mapped_tools = tool_mapping.tools
+        full_input, mapped_tools = _responses_prompt(
+            messages, tool_mapping.tools, joined, tool_choice
+        )
         temp_omit_key = _responses_temperature_omit_key(self.base_url, self.model)
         include_omit_key = _responses_endpoint_model_key(self.base_url, self.model)
         reasoning_summary_support_key = self._reasoning_summary_support_key()
@@ -2594,7 +2664,6 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
             reasoning_effort=(reasoning or {}).get("effort"),
         )
         text_config = _responses_text_config(response_format)
-        full_input = _responses_input_from_messages(messages)
         continuation = _responses_continuation_from_messages(messages)
         previous_response_id: str | None = None
         sent_input = full_input
@@ -2608,6 +2677,9 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
         if self.provider_key == "alysis":
             # Hosted credits meter the complete request. Shared upstream storage
             # must never be addressable by another Alysis account.
+            supports_previous_response_id = False
+        if joined:
+            # Where a tool joined is documented to be kept by sending it again at that place.
             supports_previous_response_id = False
         if continuation is not None and supports_previous_response_id:
             # With previous_response_id the API appends the sent input items to the
@@ -2664,6 +2736,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 payload["reasoning"] = copy.deepcopy(reasoning)
             if mapped_tools:
                 payload["tools"] = mapped_tools
+            if tool_mapping.tools:
                 payload["tool_choice"] = (
                     "auto"
                     if tool_choice is None
@@ -2855,7 +2928,7 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
 
         def _send_request() -> LLMResponse:
             nonlocal input_mode, payload, previous_response_id, reasoning
-            nonlocal request_plan_metadata, sent_input
+            nonlocal request_plan_metadata, sent_input, full_input
             url = f"{self.base_url}/responses"
             previous_response_fallback_used = False
             reasoning_summary_fallback_used = False
@@ -2867,6 +2940,18 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                 telemetry.set_request_plan(request_plan_metadata)
                 telemetry.set_request_shape(_request_shape_metadata(payload))
                 telemetry.set_token_reconciliation(_token_reconciliation_metadata(payload))
+
+            def _retry_with_tools_in_front(err: Exception) -> bool:
+                nonlocal payload, joined, full_input, sent_input, mapped_tools
+                if not joined or not _responses_joined_tools_unsupported(err):
+                    return False
+                _RESPONSES_REFUSED_JOINED_TOOLS.add(include_omit_key)
+                joined = ()
+                mapped_tools = tool_mapping.tools
+                full_input = sent_input = _responses_input_from_messages(messages)
+                payload = _build_payload(sent_input, prior_response_id=None)
+                _refresh_request_metadata()
+                return True
 
             def _retry_without_include(err: Exception) -> bool:
                 nonlocal payload
@@ -2987,6 +3072,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                                         )
                                         _refresh_request_metadata()
                                         continue
+                                    if _retry_with_tools_in_front(err):
+                                        continue
                                     if _retry_without_reasoning_effort(err):
                                         continue
                                     if _retry_without_reasoning_summary(err):
@@ -3075,6 +3162,8 @@ class OpenAIResponsesClient(DeclaredOutputLimit):
                         input_mode = "full_retry_after_previous_response_id_rejected"
                         payload = _build_payload(sent_input, prior_response_id=None)
                         _refresh_request_metadata()
+                        continue
+                    if _retry_with_tools_in_front(err):
                         continue
                     if _retry_without_reasoning_effort(err):
                         continue

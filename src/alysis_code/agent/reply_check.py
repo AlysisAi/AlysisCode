@@ -33,6 +33,7 @@ from .connector_result_evidence import ConnectorLinkEvidence
 # The event the session log keeps for each tool call, and for its result.
 TOOL_CALL_EVENT = "tool_call"
 TOOL_RESULT_EVENT = "tool_result"
+PICTURES_SHOWN_EVENT = "asset_visual_delivered"
 
 # Receipts the reviewer reads: each argument set and result is cut to these sizes first, and the
 # oldest results are shortened further when the whole set would pass the budget. Every receipt
@@ -320,6 +321,7 @@ class Receipt:
     arguments: str = ""
     result: str | None = None
     succeeded: bool = False
+    pictures_shown: bool = False
 
     def to_dict(self, *, result_chars: int) -> dict[str, Any]:
         item: dict[str, Any] = {"tool": self.tool, "call_id": self.call_id}
@@ -329,6 +331,8 @@ class Receipt:
             item["result"] = "[no result recorded: the call did not finish]"
         else:
             item["result"] = _cut(self.result, result_chars)
+        if self.pictures_shown:
+            item["pictures_shown"] = True
         return item
 
 
@@ -360,6 +364,8 @@ def turn_receipts(events: Iterable[Mapping[str, Any]]) -> list[Receipt]:
                 receipts.append(receipt)
             receipt.result = result
             receipt.succeeded = payload.get("status") == "done"
+        elif kind == PICTURES_SHOWN_EVENT and call_id in by_id:
+            by_id[call_id].pictures_shown = True
     return receipts
 
 
@@ -384,6 +390,8 @@ def receipts_payload(
             "call_id": receipts[index].call_id,
             "result": "[result omitted from this review to fit its budget]",
         }
+        if receipts[index].pictures_shown:
+            items[index]["pictures_shown"] = True
         size -= before - _size([items[index]])
     return items
 

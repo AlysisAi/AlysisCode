@@ -3,21 +3,25 @@
 import json
 import threading
 from contextlib import closing
+from pathlib import Path
 
 import httpx
 import pytest
 
+from alysis_code.agent.tool_definition import ToolDef
 from alysis_code.compaction.conversation_compactor import MEMORY_MARKER, PINS_MARKER
 from alysis_code.ide import stdio_bridge
 from alysis_code.llm.openai_compat import OpenAICompatClient
+from alysis_code.llm.types import LLMResponse, ToolCall
 from alysis_code.request_estimation import estimate_request_tokens
 from tests.test_acp_agent import _owl_events, _owl_prompt
 from tests.test_acp_owl_reload import load, setup
 from tests.test_acp_resume_continuity import _offline as _offline
-from tests.test_acp_session_load import _Engine
+from tests.test_acp_session_load import _Engine, _Model
 from tests.test_acp_session_load import workspace as workspace
 from tests.test_acp_turn_readiness import _cancel
 from tests.test_conversation_compaction import _FakeCompactorClient, _summary
+from tests.test_hidden_words import HIDE, _hide_tool, _holds
 from tests.test_ide_stdio_bridge import _wait_for_job_workers
 from tests.test_owl_request_context import owned
 
@@ -152,6 +156,18 @@ def test_two_folds_live_reload_restart_and_smaller_window(wire):
             assert text.count(item) == 1
         assert not any(key in text for key in ("source-10", "reply-10", "_owl_source"))
     assert live["_meta"]["alysis"].get("owlRetention") == retention
+
+
+def test_opening_a_saved_chat_says_where_the_time_went(wire):
+    start, *_ = wire
+    with start() as host:
+        sid = host.call("session/new", setup(host))["sessionId"]
+        ask(host, sid, 1, "Hello")
+    with start() as host:
+        opened = load(host, sid, setup(host))["_meta"]["alysis"]["openedMs"]
+    assert set(opened) == {"sources", "apps", "engine", "servers", "conversation"}
+    assert all(type(ms) is int and 0 <= ms < 60_000 for ms in opened.values())
+    assert opened["servers"] <= opened["engine"]
 
 
 def test_interrupted_first_fold_never_replays_uncommitted_artifacts(wire, monkeypatch):
@@ -740,3 +756,66 @@ def test_full_owl_excerpt_id_survives_cold_reload_without_reaching_provider(wire
         ask(host, sid, "continue", "继续。")
         assert str(requests[-1]).count(CORRECTION) == 1
         assert "source-first" not in str(requests[-1])
+
+
+def test_a_conversation_shortened_after_a_hide_saves_no_hidden_words(
+    workspace, monkeypatch, tmp_path
+):
+    """The person's password, hidden early in a turn that then grows until it is shortened."""
+    config = stdio_bridge.load_config
+
+    def small_window():
+        cfg = config()
+        cfg.extra_fields["model_metadata_overrides"] = {
+            "models": {"test-model": {"context_window_tokens": 52000, "max_output_tokens": 1024}}
+        }
+        return cfg
+
+    monkeypatch.setattr(stdio_bridge, "load_config", small_window)
+    password = "Kalokairi2026!"
+    model = _Model("Σημειώθηκε.")
+    steps = []
+
+    def chat(*, messages, tools=None, **_kwargs):
+        calls = [steps.pop(0)] if steps else []
+        return LLMResponse(content="" if calls else "Έγινε.", tool_calls=calls, raw={})
+
+    model.chat = chat
+    hidden = []
+    with closing(_Engine(workspace, monkeypatch, model)) as host:
+        sid = host.call("session/new", setup(host))["sessionId"]
+        owl = session(host, sid)
+        owl.tools[HIDE] = _hide_tool(hidden)
+        owl.tools["look_it_up"] = ToolDef(
+            "look_it_up",
+            "Look it up",
+            {"type": "object", "properties": {"page": {"type": "integer"}}},
+            lambda arguments: {"text": notes(arguments["page"])},
+            {"eager_schema": True},
+        )
+        comp = owl.conversation_compactor
+        comp.compactor_client = summaries("Marigold", "second", "third", "fourth")
+        ask(host, sid, 0, f"Θα κάνεις το μάθημα. Ο κωδικός μου είναι {password}")
+        for i in range(1, 12):
+            ask(host, sid, i, notes(i))
+        assert comp.compactions_applied == 0
+        steps[:] = [
+            ToolCall("hide", HIDE, {"text": password}),
+            *(ToolCall(f"look-{page}", "look_it_up", {"page": page}) for page in range(14)),
+        ]
+        ask(host, sid, "lesson", "Κάνε τώρα το μάθημα")
+        assert hidden == [{"text": password}] and not steps
+        assert comp.compactions_applied > 0
+        saved = Path(owl.store.session_artifact_root)
+        assert any(saved.glob("history/chunk_*.jsonl"))
+        # As soon as the turn ends, and after the chat closes.
+        assert not _files_holding(saved, password)
+    assert not _files_holding(tmp_path, password)
+
+
+def _files_holding(root, value):
+    return [
+        path
+        for path in root.rglob("*")
+        if path.is_file() and _holds(path.read_bytes().decode("utf-8", "replace"), value)
+    ]

@@ -23,10 +23,10 @@ DECLARE = ToolCall("declare", "task_artifacts", FILES, "{}")
 
 @pytest.mark.parametrize("thinks", [False, True])
 @pytest.mark.parametrize("routine", [False, True])
-# Nothing at all, asked again and again, leaves the reply as it is too.
+# Nothing at all, asked twice more, leaves the reply as it is too.
 @pytest.mark.parametrize("last", [REPLY_STANDS, "Η ζάχαρη τελείωσε.", ""])
 def test_the_reply_arrives_once(workspace, monkeypatch, thinks, routine, last):
-    (workspace / "απόθεμα.txt").write_text("ζάχαρη: 3")
+    (workspace / "απόθεμα.txt").write_text("ζάχαρη: 3", encoding="utf-8")
     # The file named isn't there, so the engine asks for another look at the reply.
     first = "Η ζάχαρη είναι 3."
     answers = [DECLARE, READ, first, last]
@@ -60,7 +60,7 @@ def test_the_reply_arrives_once(workspace, monkeypatch, thinks, routine, last):
         host.call("session/prompt", prompt)
         shown = [e["text"] for e in _owl_events(host, sid) if e["type"] == "message.delta"]
         terminal = _terminal(host, sid)
-    assert len(asked) == 4 or not last
+    assert len(asked) == (4 if last else 6)
     assert terminal["type"] == "turn.done"
     assert shown == [first if last in {REPLY_STANDS, ""} else last]
 

@@ -189,6 +189,7 @@ def harness(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "alysis_code.agent.tools_assembly.os", SimpleNamespace(**{**vars(os), "name": "nt"})
     )
+    monkeypatch.setattr("alysis_code.agent.scoped_access.asks_for_folders", lambda: True)
     monkeypatch.setattr(
         "alysis_code.agent.tools_assembly.sys",
         SimpleNamespace(**{**vars(sys), "platform": "win32"}),
@@ -934,6 +935,19 @@ def test_background_command_in_the_sandbox_needs_no_person_card(harness, runner)
     assert not _person_cards(harness.surface, "shell_background")
 
 
+@pytest.mark.parametrize("mode", ["auto", "review", "fullaccess"])
+@pytest.mark.parametrize("command", GIT_WRITES_TO_A_REMOTE)
+@pytest.mark.parametrize("tool", ["shell_run", "shell_background"])
+def test_a_push_keeps_the_person_whichever_tool_runs_it(harness, tool, command, mode):
+    manager = _Manager(WindowsMxcRunner(CLOSED))
+    caught = harness.run(command, tool=tool, manager=manager, mode=mode)
+    assert isinstance(caught, ApprovalDeclinedError)
+    assert not manager.started and not harness.dispatched
+    (card,) = _person_cards(harness.surface, tool)
+    assert card.metadata["always_ask_person"]
+    assert card.reason == "This sends changes to a remote Git repository"
+
+
 @pytest.mark.parametrize(
     "runner",
     [
@@ -1046,6 +1060,16 @@ def test_verification_under_launcher_networking_keeps_the_person(verify_harness,
     assert not verify_harness.ran
     (card,) = [r for r in verify_harness.surface.requests if r.kind == "verify_run"]
     assert card.metadata["always_ask_person"]
+
+
+@pytest.mark.parametrize("command", GIT_WRITES_TO_A_REMOTE)
+@pytest.mark.parametrize("mode", ["auto", "review", "fullaccess"])
+def test_a_push_among_the_checks_keeps_the_person(verify_harness, command, mode):
+    assert isinstance(verify_harness.run(command, mode=mode), ApprovalDeclinedError)
+    assert not verify_harness.ran
+    (card,) = [r for r in verify_harness.surface.requests if r.kind == "verify_run"]
+    assert card.metadata["always_ask_person"]
+    assert card.reason == "This sends changes to a remote Git repository"
 
 
 # ---- the checks that follow the mode read PowerShell as PowerShell ------------

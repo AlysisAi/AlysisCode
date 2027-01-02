@@ -12,9 +12,11 @@ import pytest
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.execution_deadline import ExecutionDeadline
+from alysis_code.hidden_words import MASK, forms_of, spoken_forms
 from alysis_code.session_store import (
     SessionStore,
     SessionStoreUnavailableError,
+    hide_words_in_log,
     list_sessions,
     make_session_id,
     read_session_events,
@@ -2170,3 +2172,168 @@ def test_a_refused_record_stays_refused_when_the_logs_size_cannot_be_read(
 
     monkeypatch.setattr(Path, "stat", stat)
     assert list(read_session_events(path)) == [{"type": "final", "n": 1}]
+
+
+def test_words_the_person_hid_leave_the_links_the_session_keeps(tmp_path: Path) -> None:
+    """The link tracker writes its file again after every message, from what it holds."""
+
+    def open_store() -> SessionStore:
+        return SessionStore(
+            enabled=True,
+            sessions_dir=tmp_path / "sessions",
+            session_id="links",
+            cwd=str(tmp_path),
+            repo_root=None,
+        )
+
+    secret = "Kalokairi2026"
+    link = f"https://shop.example.com/reset/{secret}/go"
+    store = open_store()
+    store.append("user_message", {"content": f"Ο σύνδεσμός μου: {link}"})
+    store.append("tool_call", {"name": "web_search", "arguments": {"query": f"open {secret}"}})
+    store.append(
+        "tool_result",
+        {
+            "name": "web_search",
+            "result": {
+                "query": f"open {secret}",
+                "sources": [{"url": "https://example.org/a", "snippet": f"typed {secret}"}],
+            },
+        },
+    )
+    saved = store.runtime_artifact_path("web_research_sources.json")
+
+    def held() -> str:
+        return saved.read_text(encoding="utf-8").casefold()
+
+    assert secret.casefold() in held()
+    assert store.hide_words(forms_of(secret)) is True
+    assert secret.casefold() not in json.dumps(store.web_research_artifact_payload()).casefold()
+    assert store.fetchable_web_fetch_urls() == [
+        "https://example.org/a",
+        f"https://shop.example.com/reset/{MASK}/go",
+    ]
+    # Later links and searches, one with the words again; the page it names can still be read.
+    store.append("user_message", {"content": f"and https://example.org/x, https://b.org/{secret}"})
+    assert store.classify_web_fetch_url(f"https://b.org/{secret}") == "user_provided"
+    assert "https://example.org/x" in held()
+    assert secret.casefold() not in held()
+    store.append("tool_call", {"name": "web_search", "arguments": {"query": f"{secret} shop"}})
+    store.close()
+    assert "shop" in held()
+    assert secret.casefold() not in held()
+
+    # The chat opened again knows the other links as before.
+    store = open_store()
+    assert store.classify_web_fetch_url("https://example.org/a") == "returned_by_web_search"
+    store.close()
+    assert secret.casefold() not in held()
+
+
+def _refused_record(path: Path, event_type: str, content: str) -> dict[str, object]:
+    """A record whose write failed after its bytes reached the log, and the bytes it lies in."""
+    start = path.stat().st_size
+    line = json.dumps({"type": event_type, "payload": {"content": content}}) + "\n"
+    with path.open("ab") as log:
+        log.write(line.encode("utf-8"))
+    return {"from_offset": start, "to_offset": start + len(line), "event_type": event_type}
+
+
+@pytest.mark.parametrize(
+    "password",
+    ["Kalokairi2026!", " ".join(["ένας πολύ μεγάλος κωδικός"] * 9)],
+    ids=["shorter than its mask", "longer than its mask"],
+)
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("boundary", ["marker", "sidecar"])
+def test_a_refused_record_stays_refused_after_the_log_loses_hidden_words(
+    tmp_path: Path, password: str, live: bool, boundary: str
+) -> None:
+    """Masking changes how long records are; a boundary says in bytes which one it refuses."""
+    store = SessionStore(
+        enabled=True,
+        sessions_dir=tmp_path / "sessions",
+        session_id="refused",
+        cwd=str(tmp_path),
+        repo_root=None,
+    )
+    store.append("user_message", {"content": f"{password} and {password}"})
+    refused = _refused_record(store.path, "final", f"REFUSED {password}")
+    if boundary == "marker":
+        assert store._write_uncommitted_marker(refused)
+        store.append("user_message", {"content": "COMMITTED"})
+        store.append("user_message", {"content": f"again {password}"})
+    else:
+        sidecar = store.path.with_name(store.path.name + ".uncommitted.json")
+        sidecar.write_text(json.dumps(refused), encoding="utf-8")
+        store._pending_uncommitted = refused if live else None
+
+    forms = spoken_forms(password)
+    if live:
+        assert store.hide_words(forms) is True
+        store.append("user_message", {"content": "LATER"})
+        store.close()
+    else:
+        store._fh.close()
+        assert hide_words_in_log(store.path, forms) is True
+
+    contents = [event["payload"]["content"] for event in read_session_events(store.path)]
+    expected = [f"{MASK} and {MASK}"]
+    if boundary == "marker":
+        expected += ["COMMITTED", f"again {MASK}"]
+    assert contents == expected + (["LATER"] if live else [])
+    left = store.path.read_text(encoding="utf-8")
+    assert "REFUSED" not in left and not any(form in left for form in forms)
+    assert not store.path.with_name(store.path.name + ".uncommitted.json").exists()
+
+
+def test_a_log_without_the_words_keeps_its_bytes_and_a_boundary_it_cannot_place(tmp_path):
+    path = tmp_path / "log.jsonl"
+    said = {"type": "user_message", "payload": {"content": "my code is zebra9147"}}
+    unknown = {"type": "session_store_uncommitted", "payload": {"from_offset": None}}
+    # An earlier engine on Windows ended lines its way, and a power cut left bytes of no text.
+    raw = b"\r\n".join(
+        [json.dumps(said).encode(), b'{"zebra9147\xff', json.dumps(unknown).encode()]
+    )
+    path.write_bytes(raw + b"\r\n")
+    assert hide_words_in_log(path, spoken_forms("no such words")) is True
+    assert path.read_bytes() == raw + b"\r\n"
+    assert hide_words_in_log(path, spoken_forms("zebra9147")) is True
+    lines = path.read_bytes().split(b"\r\n")
+    assert len(lines) == 4 and b"zebra9147" not in b"".join(lines) and b"\xff" in lines[1]
+    assert lines[2] == json.dumps(unknown).encode()
+    events = list(read_session_events(path))
+    assert events[0]["payload"]["content"] == f"my code is {MASK}"
+    assert events[1]["payload"]["unidentified"] is True
+    assert hide_words_in_log(tmp_path / "gone.jsonl", spoken_forms("zebra9147")) is True
+
+
+def test_a_second_engine_on_the_chat_writes_on_in_the_log_a_hide_wrote_anew(tmp_path: Path) -> None:
+    def open_store() -> SessionStore:
+        return SessionStore(
+            enabled=True,
+            sessions_dir=tmp_path / "sessions",
+            session_id="shared",
+            cwd=str(tmp_path),
+            repo_root=None,
+        )
+
+    first, second = open_store(), open_store()
+    first.append("user_message", {"content": "my code is zebra9147"})
+    second.append("user_message", {"content": "second before"})
+    if not first.hide_words(forms_of("zebra9147")):
+        # Windows keeps a file another engine has open; it is cleared once that one closes it.
+        second.close()
+        assert first.hide_words(forms_of("zebra9147"))
+    second.append("user_message", {"content": "second after"})
+    first.append("user_message", {"content": "first after"})
+    second.append("user_message", {"content": "second again"})
+    first.close()
+    second.close()
+    assert [event["payload"]["content"] for event in read_session_events(first.path)] == [
+        f"my code is {MASK}",
+        "second before",
+        "second after",
+        "first after",
+        "second again",
+    ]

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -41,7 +42,10 @@ from .http_cancellation import (
 )
 from .metadata import (
     ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY,
+    ANTHROPIC_REQUEST_NOTES_KEY,
     PROVIDER_METADATA_KEY,
+    REQUEST_CONTEXT_MESSAGE_KEY,
+    REQUEST_ONLY_MESSAGE_KEY,
     ProviderRouteIdentity,
     build_provider_route_identity,
     canonicalize_extra_headers,
@@ -181,6 +185,14 @@ def _uses_adaptive_thinking(model: str) -> bool:
     )
 
 
+def _is_sonnet_from(version: _ClaudeModelVersion | None, major: int, minor: int) -> bool:
+    return (
+        version is not None
+        and version.family == "sonnet"
+        and (version.major, version.minor or 0) >= (major, minor)
+    )
+
+
 def _supports_disabled_thinking(model: str) -> bool:
     normalized = str(model or "").strip().casefold()
     if "claude-mythos-preview" in normalized:
@@ -189,6 +201,8 @@ def _supports_disabled_thinking(model: str) -> bool:
     if version is None:
         return True
     if version.family == "opus" and version.major == 5 and version.minor == 5:
+        return False
+    if _is_sonnet_from(version, 5, 6):
         return False
     return not (version.family in {"fable", "mythos"} and version.major >= 5)
 
@@ -669,6 +683,8 @@ def _tool_use_blocks_from_tool_calls(
 _INSTRUCTION_IN_PLACE = "From the app you are running in, not from the person or a tool:"
 # (address, model) that refused the role. The API is the one that knows which models take it.
 _NO_INSTRUCTIONS_IN_PLACE: set[tuple[str, str]] = set()
+# (address, model) that refused thinking because something before it had changed.
+_THINKING_IS_CHECKED: set[tuple[str, str]] = set()
 
 
 def _thinking_key(block: Any) -> str | None:
@@ -677,6 +693,66 @@ def _thinking_key(block: Any) -> str | None:
         return None
     key = block.get("signature") or block.get("data")
     return key if isinstance(key, str) and key else None
+
+
+def _note_key(message: Mapping[str, Any]) -> str:
+    said = json.dumps([message.get("role"), message.get("content")], default=str)
+    return hashlib.sha256(said.encode()).hexdigest()[:16]
+
+
+def _notes_and_thinking(message: Mapping[str, Any]) -> tuple[set[str], set[str]] | None:
+    """The notes a reply of this route had before it, and the thinking in it."""
+    metadata = message.get(PROVIDER_METADATA_KEY)
+    reply = metadata.get(_ANTHROPIC_METADATA_KEY) if isinstance(metadata, dict) else None
+    if message.get("role") != "assistant" or not isinstance(reply, dict):
+        return None
+    thinking = {_thinking_key(block) for block in reply.get("content_blocks") or ()}
+    return set(reply.get(ANTHROPIC_REQUEST_NOTES_KEY) or ()), thinking - {None}
+
+
+def _notes_where_replies_had_them(
+    messages: list[dict[str, Any]], *, instructions_in_place: bool
+) -> tuple[list[dict[str, Any]], list[str], set[str]]:
+    """The messages with their notes in place, those notes, and thinking that had other notes.
+
+    A note is what the app adds to one request and does not keep, such as its instructions for
+    the turn or the current memory. The provider signs thinking together with all that stood
+    before it, so a note that moved along with the end of each request would make the thinking
+    of every step before invalid. A note that says the same therefore stays before the first
+    thinking of the latest replies that had it, and a new or changed one follows the
+    conversation. What a reply had is kept with it, so this also holds in a reopened chat.
+    """
+    stands = {"user", "system", "developer"} if instructions_in_place else {"user"}
+    end = len(messages)
+    while end and messages[end - 1].get(REQUEST_ONLY_MESSAGE_KEY):
+        end -= 1
+    replies = [
+        (index, *reply)
+        for index, message in enumerate(messages[:end])
+        if (reply := _notes_and_thinking(message)) is not None
+    ]
+    placed: dict[int, list[dict[str, Any]]] = {}
+    for note in messages[end:]:
+        place = end
+        for index, had, thinking in reversed(replies):
+            if note.get("role") not in stands or _note_key(note) not in had:
+                break
+            if thinking:
+                place = index
+        placed.setdefault(place, []).append(note)
+    request: list[dict[str, Any]] = []
+    for index, message in enumerate(messages[:end]):
+        request += [*placed.get(index, ()), message]
+    request += placed.get(end, ())
+
+    notes: set[str] = set()
+    outdated: set[str] = set()
+    for message in request:
+        if message.get(REQUEST_ONLY_MESSAGE_KEY) and message.get("role") in stands:
+            notes.add(_note_key(message))
+        elif (reply := _notes_and_thinking(message)) is not None and reply[0] != notes:
+            outdated |= reply[1]
+    return request, sorted(notes), outdated
 
 
 def _is_tool_result_user_message(message: dict[str, Any]) -> bool:
@@ -1683,9 +1759,7 @@ class AnthropicMessagesClient:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
-        self.supports_forced_tool_choice = _claude_model_version(model) != _ClaudeModelVersion(
-            "sonnet", 5, 5
-        )
+        self.supports_forced_tool_choice = not _is_sonnet_from(_claude_model_version(model), 5, 5)
         self.timeout_s = timeout_s
         self.stream_no_progress_timeout_s = stream_no_progress_timeout_s
         self.temperature = temperature
@@ -1744,7 +1818,27 @@ class AnthropicMessagesClient:
             self.provider_key == "alysis" or httpx.URL(self.base_url).host == "api.anthropic.com"
         ) and (self.base_url, self.model) not in _NO_INSTRUCTIONS_IN_PLACE
 
-    def _learn_from_refusal(self, error: LLMError, sent: list[dict[str, Any]]) -> bool:
+    def _request_messages(
+        self, messages: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[str], set[str]]:
+        """What ``_notes_where_replies_had_them`` says, for replies of this very route."""
+        messages = [message for message in messages if isinstance(message, dict)]
+        gated = gate_messages_for_provider_route(messages, self.route_identity)
+        for message, original in zip(gated, messages, strict=True):
+            if original.get(REQUEST_ONLY_MESSAGE_KEY) or original.get(REQUEST_CONTEXT_MESSAGE_KEY):
+                message[REQUEST_ONLY_MESSAGE_KEY] = True
+        return _notes_where_replies_had_them(
+            gated, instructions_in_place=self._instructions_in_place()
+        )
+
+    def _thinking_to_leave_out(self, outdated: set[str]) -> set[str]:
+        # Only where it would be refused: many models take it as it is.
+        checked = (self.base_url, self.model) in _THINKING_IS_CHECKED
+        return self._unusable_thinking | (outdated if checked else set())
+
+    def _learn_from_refusal(
+        self, error: LLMError, sent: list[dict[str, Any]], outdated: set[str]
+    ) -> bool:
         """Whether the same conversation can be sent in another form after this refusal."""
         if getattr(error, "provider_status_code", None) != 400:
             return False
@@ -1755,7 +1849,10 @@ class AnthropicMessagesClient:
         if "thinking" in said and "signature" in said:
             # Text and tool calls stay. What it thinks from now on is kept again.
             found = {_thinking_key(block) for item in sent for block in item["content"]} - {None}
-            self._unusable_thinking |= found
+            _THINKING_IS_CHECKED.add((self.base_url, self.model))
+            # What is outdated is left out from now on; the rest may well be valid without it.
+            if not found & outdated:
+                self._unusable_thinking |= found
             return bool(found)
         return False
 
@@ -1817,12 +1914,12 @@ class AnthropicMessagesClient:
     ) -> InputTokenCount | None:
         if self._input_token_count_available is False:
             return None
-        messages = gate_messages_for_provider_route(messages, self.route_identity)
+        request, _notes, outdated = self._request_messages(messages)
         system, anthropic_messages, stable_system_blocks = _anthropic_messages_from_messages(
-            messages,
+            request,
             preserve_system_cache_prefix=self.prompt_cache_control_enabled,
             instructions_in_place=self._instructions_in_place(),
-            unusable_thinking=self._unusable_thinking,
+            unusable_thinking=self._thinking_to_leave_out(outdated),
         )
         tool_mapping = _anthropic_tools(
             tools,
@@ -1925,7 +2022,7 @@ class AnthropicMessagesClient:
                     retry_deadline_allows=getattr(self, "_provider_retry_deadline_allows", None),
                 )
         except LLMError as error:
-            if not self._learn_from_refusal(error, anthropic_messages):
+            if not self._learn_from_refusal(error, anthropic_messages, outdated):
                 raise
         return self.count_input_tokens(messages=messages, tools=tools, tool_choice=tool_choice)
 
@@ -1969,7 +2066,7 @@ class AnthropicMessagesClient:
             and self.prompt_cache_control_enabled
         ):
             plan = plan.with_cache(default_cache)
-        messages = gate_messages_for_provider_route(plan.message_list(), self.route_identity)
+        messages, notes, outdated = self._request_messages(plan.message_list())
         tools = plan.tool_list()
         tool_choice = plan.tool_choice
         response_format = plan.response_format
@@ -1989,7 +2086,7 @@ class AnthropicMessagesClient:
             messages,
             preserve_system_cache_prefix=cache_control is not None,
             instructions_in_place=self._instructions_in_place(),
-            unusable_thinking=self._unusable_thinking,
+            unusable_thinking=self._thinking_to_leave_out(outdated),
         )
         tool_mapping = _anthropic_tools(
             tools,
@@ -2268,7 +2365,9 @@ class AnthropicMessagesClient:
                         cancellation_token=cancellation_token,
                     )
                     if cancellation_token is not None and not stream
-                    else provider_httpx_client(timeout=self.timeout_s, transport=self._transport)
+                    else provider_httpx_client(
+                        timeout=self.timeout_s, transport=self._transport, url=url
+                    )
                 )
                 with client_context as client:
                     request_payload = payload
@@ -2623,12 +2722,14 @@ class AnthropicMessagesClient:
                 self.route_identity,
             )
         except LLMError as error:
-            if not self._learn_from_refusal(error, anthropic_messages):
+            if not self._learn_from_refusal(error, anthropic_messages, outdated):
                 raise
             result = None
         if result is None:
             # Outside the handler: a failure of this request must not carry the refusal along.
             return self.chat(**asked)
+        if notes and _ANTHROPIC_METADATA_KEY in (result.provider_metadata or {}):
+            result.provider_metadata[_ANTHROPIC_METADATA_KEY][ANTHROPIC_REQUEST_NOTES_KEY] = notes
         if _unusable_interrupted_reply(
             result.raw, text=result.content, has_tool_calls=bool(result.tool_calls)
         ):

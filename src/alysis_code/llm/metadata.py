@@ -19,6 +19,14 @@ RESUME_CONTEXT_MESSAGE_KEY = "_alysis_resume_context"
 # Host-authored context sent after the conversation for one request only; it never enters history.
 # Each wire protocol decides its role there, so a provider's cache points stay on the conversation.
 REQUEST_CONTEXT_MESSAGE_KEY = "_alysis_request_context"
+# The names of the tools that joined the conversation after this message, for the clients that can
+# leave them there (agent/prompt_reuse.py). No provider is sent the key itself.
+JOINED_TOOLS_KEY = "_alysis_joined_tools"
+# The app's other messages for one request only, of any role. They are sent like the rest; a
+# provider that signs a reply with all that stood before it has to know them (Anthropic client).
+REQUEST_ONLY_MESSAGE_KEY = "_alysis_request_only"
+# In the Anthropic state of a reply: digests of the messages for one request only it was given.
+ANTHROPIC_REQUEST_NOTES_KEY = "request_notes"
 ROUTE_IDENTITY_PROVIDER_METADATA_KEY = "_route_identity"
 OPENAI_RESPONSES_PROVIDER_METADATA_KEY = "openai_responses"
 ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY = "anthropic_messages"
@@ -422,10 +430,19 @@ def strip_provider_metadata_from_message(
         copied.pop(INTERNAL_ARTIFACT_MESSAGE_KEY, None)
         copied.pop(RESUME_CONTEXT_MESSAGE_KEY, None)
     copied.pop(REQUEST_CONTEXT_MESSAGE_KEY, None)
+    copied.pop(REQUEST_ONLY_MESSAGE_KEY, None)
     copied.pop(DEEPSEEK_REASONING_CONTENT_KEY, None)
     copied.pop(OPENROUTER_REASONING_KEY, None)
     copied.pop(OPENROUTER_REASONING_DETAILS_KEY, None)
+    copied.pop(JOINED_TOOLS_KEY, None)
     return copied
+
+
+def without_joined_tools(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {key: value for key, value in message.items() if key != JOINED_TOOLS_KEY}
+        for message in messages
+    ]
 
 
 def attach_provider_metadata_to_assistant_message(

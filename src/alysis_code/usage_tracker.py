@@ -20,6 +20,7 @@ from .request_estimation import (
     RequestTokenBreakdown,
     estimate_message_tokens,
     estimate_request_token_breakdown,
+    estimate_tool_schema_tokens,
     request_contains_media,
     request_message_signatures,
     tool_schema_signature,
@@ -181,6 +182,20 @@ class ContextLeft:
     effective_max_output_tokens: int | None = None
 
 
+# Our own count of a text is at most about five times the provider's, for scripts that our
+# vocabulary knows worst.
+_MOST_OVERCOUNT = 6
+
+
+def counts_a_whole_request(input_tokens: int, estimate: int) -> bool:
+    """Whether a count the provider reported can be the size of the request it answered.
+
+    Some servers report only what they read anew, without the part they kept from the request
+    before, or a fixed small number. Taken for the size of a chat, that would let it grow past the
+    model's window."""
+    return input_tokens > 0 and input_tokens * _MOST_OVERCOUNT >= estimate
+
+
 @dataclass(frozen=True)
 class RequestContextMeasurement:
     """Provider-visible input measurement anchored to persistent session state.
@@ -214,6 +229,8 @@ class RequestContextMeasurement:
     # is already represented by this count and included in the persistent anchor.
     generated_tokens: int = 0
     session_tool_schema_signature: str | None = None
+    # The local estimate of the tools in the measured request. None: not known.
+    tool_schema_tokens: int | None = None
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -302,6 +319,45 @@ class RequestContextMeasurement:
         return measured + math.ceil(
             delta * (self.input_tokens / max(1, self.anchor_estimate_tokens))
         )
+
+    @property
+    def by_provider(self) -> bool:
+        return (
+            self.source != UsageSource.LOCAL_ESTIMATE.value
+            and self.anchor_estimate_tokens > 0
+            and counts_a_whole_request(self.input_tokens, self.anchor_estimate_tokens)
+        )
+
+    def size_now(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tool_list: list[dict[str, Any]] | None,
+        local_used: int,
+    ) -> tuple[int, bool] | None:
+        """The size of the chat's next request: what the provider counted for the last one, and an
+        estimate of only what was added since. Also whether that is all of it: a picture added since
+        has no local estimate. None when the history no longer begins with the counted one."""
+        prefix = self.persistent_message_signatures
+        if not self.by_provider or not prefix:
+            return None
+        current = self.history_signatures(
+            messages, len(prefix) - 1 if self.generated_tokens else None
+        )
+        if current[: len(prefix)] != prefix:
+            return None
+        added = messages[len(prefix) :]
+        if self.generated_tokens or not self.persistent_anchor_estimate_tokens:
+            growth = estimate_message_tokens(added)
+            if self.tool_schema_tokens is not None:
+                tools = estimate_tool_schema_tokens(tool_list)
+                growth += max(0, tools - self.tool_schema_tokens)
+        else:
+            growth = max(0, local_used - self.persistent_anchor_estimate_tokens)
+        # What was added may be of another kind than the rest: the ratio never lowers its estimate.
+        ratio = max(1.0, self.input_tokens / self.anchor_estimate_tokens)
+        measured = self.input_tokens + self.generated_tokens
+        return measured + math.ceil(growth * ratio), not request_contains_media(added)
 
 
 @dataclass

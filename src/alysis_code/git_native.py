@@ -22,7 +22,8 @@ from pathlib import Path
 
 from .config import ConfigError
 from .git_safe import NO_GIT_UPKEEP, names_the_author
-from .git_shell_inspection import literal_git_argv
+from .git_shell_inspection import inspection_argv, literal_git_argv, shows_text
+from .host_programs import host_program
 
 VERBS = frozenset(
     {
@@ -76,22 +77,103 @@ READ_VERBS = frozenset(
 METADATA_VERBS = frozenset({"config", "remote"})
 
 
+# The settings that decide which line ends Git keeps and which it leaves out of a comparison.
+LINE_END_SETTINGS = frozenset({"core.autocrlf", "core.eol"})
+# What the contained reader goes by: those, and whether a link is kept as a plain file.
+READER_SETTINGS = LINE_END_SETTINGS | {"core.symlinks"}
+# Stands beside them for the files whose settings could not be read.
+UNREAD_SETTINGS = "unread"
+
+
+# The folders of Git for Windows with a "bin" of their own, which PATH can lead to as well.
+_INNER_FOLDERS = frozenset({"mingw64", "mingw32", "ucrt64", "clangarm64", "usr"})
+
+
+def _installed_config_file() -> Path | None:
+    """Where the installer of the Git that PATH leads to keeps the choices made in it.
+
+    Only for the shape of an installation. A program of that name can also stand in a folder of
+    many programs, and what lies above that one can belong to anybody. For the same reason
+    nothing but ``READER_SETTINGS`` is ever taken from this file.
+    """
+    program = Path(host_program("git"))
+    if not program.is_absolute() or program.parent.name.lower() not in {"cmd", "bin"}:
+        return None
+    folder = program.parent.parent
+    if program.parent.name.lower() == "bin" and folder.name.lower() in _INNER_FOLDERS:
+        folder = folder.parent
+    return folder / "etc/gitconfig"
+
+
+def _line_end_sources(bundled: Path | None) -> list[Path]:
+    """The files that decide about line ends outside of a repository; a later one wins."""
+    system = [bundled / "etc/gitconfig"] if bundled is not None else []
+    if (installed := _installed_config_file()) is not None:
+        system.append(installed)
+    return [*system, *_personal_config_files()]
+
+
 def _personal_config_files() -> list[Path]:
     return [Path.home() / ".config/git/config", Path.home() / ".gitconfig"]
 
 
-def _personal_ignore_rules(writable: list[Path]) -> bytes:
+def _settings_in(source: Path):
     from dulwich.config import ConfigFile
 
+    try:
+        return ConfigFile.from_path(source)
+    except (OSError, ValueError):
+        # What the parser says repeats the line it stopped at, and that can hold a password.
+        raise ConfigError(unread_settings_error([str(source)])) from None
+
+
+def unread_settings_error(files: list[str]) -> str:
+    return f"Git's settings in {', '.join(files)}, or in a file included there, cannot be read."
+
+
+def _personal_ignore_rules(writable: list[Path]) -> bytes:
     from .git_ignore_rules import personal_ignore_rules
 
     configured = None
     for source in _personal_config_files():
         if source.is_file():
             with suppress(KeyError):
-                value = ConfigFile.from_path(source).get((b"core",), b"excludesfile")
+                value = _settings_in(source).get((b"core",), b"excludesfile")
                 configured = os.fsdecode(value)
     return personal_ignore_rules(configured, writable=writable)
+
+
+def line_end_settings() -> dict[str, str | list[str]]:
+    """What the person's Git is told about line ends and links outside of a repository, on Windows.
+
+    For the contained reader, which can read neither these files nor ask Git. They are the
+    same files, in the same order, as a commit goes by (``safe_global_config``). A file that
+    cannot be read is named under ``UNREAD_SETTINGS``: most questions need no such setting.
+    """
+    from .windows_toolchain import tool_installation_roots
+
+    result: dict[str, str | list[str]] = {}
+    unread = []
+    bundled = tool_installation_roots().get("git")
+    for source in _line_end_sources(bundled):
+        if not source.is_file():
+            continue
+        try:
+            config = _settings_in(source)
+        except ConfigError:
+            unread.append(str(source))
+            continue
+        for key in READER_SETTINGS:
+            section, name = key.encode().split(b".")
+            with suppress(KeyError):
+                value = config.get((section,), name)
+                if len(value) > 64:  # not one Git knows
+                    unread.append(str(source))
+                    continue
+                result[key] = value.decode("utf-8", "replace")
+    if unread:
+        result[UNREAD_SETTINGS] = list(dict.fromkeys(unread))
+    return result
 
 
 def safe_global_config(destination: Path):
@@ -120,12 +202,17 @@ def safe_global_config(destination: Path):
     tools = installed_tools()
     if "git-sign" in tools:
         result.set((b"gpg", b"ssh"), b"program", str(tools["git-sign"][0]).encode())
-    sources = [tools["git"][1] / "etc/gitconfig"] if "git" in tools else []
-    for source in [*sources, *_personal_config_files()]:
+    bundled = tools["git"][1] if "git" in tools else None
+    # The engine's own Git stands on PATH where there is no other.
+    own = {bundled / "etc/gitconfig"} if bundled is not None else set()
+    own.update(_personal_config_files())
+    for source in _line_end_sources(bundled):
         if not source.is_file():
             continue
-        config = ConfigFile.from_path(source)
+        config = _settings_in(source)
         for section, name in keys:
+            if source not in own and f"{section}.{name}" not in LINE_END_SETTINGS:
+                continue
             try:
                 value = config.get(
                     tuple(part.encode() for part in section.split(".")), name.encode()
@@ -155,12 +242,36 @@ def _accepted_setting(value: str) -> bool:
     return names_the_author(value)
 
 
-def native_argv(
-    command: str, *, inspection: bool = False, metadata_access: bool = False
-) -> list[str] | None:
-    argv = literal_git_argv(command)
-    if argv is None:
-        return None
+_ASKS_BY_PATCH = frozenset({"-p", "--patch"})
+_ASKS_BY_LIST = frozenset({"-i", "--interactive"})
+# With these options the verb asks at a terminal, which nobody sits at here. The same letters mean
+# something else for other verbs: ``fetch -p`` prunes, ``commit -i`` includes, ``stash show -p``
+# prints.
+_ASKING_OPTIONS = {
+    "add": _ASKS_BY_PATCH | _ASKS_BY_LIST,
+    "checkout": _ASKS_BY_PATCH,
+    "clean": _ASKS_BY_LIST,
+    "commit": _ASKS_BY_PATCH | {"--interactive"},
+    "rebase": _ASKS_BY_LIST | {"--edit-todo"},
+    "reset": _ASKS_BY_PATCH,
+    "restore": _ASKS_BY_PATCH,
+    "stash": _ASKS_BY_PATCH,
+}
+
+
+def asks_at_a_terminal(argv: list[str]) -> bool:
+    """Whether this Git command, as ``native_argv`` gives it, asks what to do while it runs."""
+    position = _verb_position(argv)
+    verb, arguments = "".join(argv[position : position + 1]), argv[position + 1 :]
+    options = arguments[: arguments.index("--")] if "--" in arguments else arguments
+    if verb == "stash" and options and not options[0].startswith("-"):
+        if options[0] not in {"push", "save"}:
+            return False
+    return not _ASKING_OPTIONS.get(verb, frozenset()).isdisjoint(options)
+
+
+def _verb_position(argv: list[str]) -> int:
+    """Where the verb stands, after the options that the Git job takes before it."""
     position = 0
     while position < len(argv):
         if argv[position] in {"--no-pager", "--no-optional-locks", "--literal-pathspecs"}:
@@ -175,6 +286,20 @@ def native_argv(
             position += 2
         else:
             break
+    return position
+
+
+def native_argv(
+    command: str,
+    *,
+    inspection: bool = False,
+    metadata_access: bool = False,
+    past_the_reader: bool = False,
+) -> list[str] | None:
+    argv = literal_git_argv(command)
+    if argv is None:
+        return None
+    position = _verb_position(argv)
     if inspection:
         verbs = READ_VERBS
     else:
@@ -186,6 +311,9 @@ def native_argv(
         if verb == "describe" and any(
             value.split("=", 1)[0] in {"--dirty", "--broken"} for value in arguments
         ):
+            return None
+        if verb == "diff" and not past_the_reader and inspection_argv(command) is not None:
+            # The reader leaves out files that may hold secrets.
             return None
         if verb == "diff" and not any(
             value in {"--cached", "--staged"}
@@ -235,8 +363,6 @@ def shell_git_route(command: str, *, metadata_access: bool = False) -> tuple[str
     ``metadata_access`` says a person approved ``permissions.git_metadata``
     for the command. The write route then also takes ``METADATA_VERBS``.
     """
-    from .git_shell_inspection import inspection_argv
-
     if (argv := native_argv(command, inspection=True)) is not None:
         return "native-read", argv
     if (argv := inspection_argv(command)) is not None:
@@ -244,6 +370,20 @@ def shell_git_route(command: str, *, metadata_access: bool = False) -> tuple[str
     if (argv := native_argv(command, metadata_access=metadata_access)) is not None:
         return "native-write", argv
     return None
+
+
+def route_past_the_reader(command: str, argv: list[str]) -> tuple[str, list[str]] | None:
+    """Where a command goes that the reader found it cannot answer. ``None``: its error stands.
+
+    This is the one place that decides it. Git itself answers, where it would have if the reader
+    had not known the command from the start: in the job where nothing is writable, or
+    (``shell``) in the general shell. In that job the text of files that may hold secrets can be
+    left out (``diff_without_secrets``). The general shell can't do that, so nothing that shows
+    text is sent there.
+    """
+    if (itself := native_argv(command, inspection=True, past_the_reader=True)) is not None:
+        return "native-read", itself
+    return None if shows_text(argv) else ("shell", argv)
 
 
 def git_metadata_writes(command: str) -> bool:
@@ -563,9 +703,7 @@ def run(
         raise ConfigError("Git writes are disabled by this session's policy")
     if not argv or any(not isinstance(a, str) or "\0" in a for a in argv):
         raise ConfigError("Unsupported literal Git operation")
-    if not inspection and any(
-        a in {"-i", "--interactive", "-p", "--patch", "--edit-todo"} for a in argv[1:]
-    ):
+    if not inspection and asks_at_a_terminal(argv):
         raise ConfigError("Use a non-interactive Git operation with explicit arguments")
     # Refuse denied or malformed requests before loading native preparation.
     from ._windows_git_reservations import GitLease, GitReservations

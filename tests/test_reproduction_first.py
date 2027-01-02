@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 
 import alysis_code.agent_loop as agent_loop_mod
 from alysis_code.agent import reproduction_first
@@ -693,6 +694,7 @@ def test_config_key_round_trips() -> None:
 # ---------------------------------------------------------------------------
 
 
+@reads_answers()
 class _ScriptedClient:
     model = "test-model"
     temperature = 0.2

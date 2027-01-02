@@ -6,7 +6,7 @@ import os
 import threading
 import zipfile
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -189,6 +189,37 @@ def test_a_formula_that_uses_cells_it_does_not_name_keeps_no_old_result(
     assert _saved_results(tmp_path / "b.xlsx", "Κόστος", "E1", "E2") == [None, 42]
 
 
+@pytest.mark.parametrize(
+    ("name", "formula"),
+    [
+        *(("Qty", "=SUM(Qty)"), ("VAT", "=A2*VAT"), ("fx", "=A2*Κόστος!fx"), ("A", "=A+1")),
+        # Past the last column or row of a sheet, or in no row at all: no cells either.
+        *(("XYZ1", "=A2*XYZ1"), ("FX2000000", "=SUM(FX2000000)"), ("TAX0", "=A2*TAX0")),
+    ],
+)
+def test_a_name_that_reads_like_a_column_is_no_cells(tmp_path, monkeypatch, name, formula):
+    with xlsxwriter.Workbook(tmp_path / "a.xlsx") as book:
+        sheet = book.add_worksheet("Κόστος")
+        sheet.write_column("A2", [10, 20, 30])
+        sheet.write_formula("C1", formula, None, 41)
+        sheet.write_formula("C2", "=SUM($A:$A)+SUM(4:4)+$A$2+SUM(A2:A3)", None, 42)
+    # As another program names cells; the writer here refuses some of these.
+    with zipfile.ZipFile(tmp_path / "a.xlsx") as package:
+        parts = {part: package.read(part) for part in package.namelist()}
+    names = f'<definedNames><definedName name="{name}">Κόστος!$A$2</definedName></definedNames>'
+    parts["xl/workbook.xml"] = parts["xl/workbook.xml"].replace(
+        b"</sheets>", b"</sheets>" + names.encode()
+    )
+    with zipfile.ZipFile(tmp_path / "a.xlsx", "w") as package:
+        for part, data in parts.items():
+            package.writestr(part, data)
+    calculated_by_its_program(tmp_path / "a.xlsx")
+    change = [{"sheet": "Κόστος", "cell": "A2", "value": 1}]
+    changed = _change(tmp_path, monkeypatch, "a.xlsx", change)
+    assert changed["calculation"]["state"] == "unavailable"
+    assert _saved_results(tmp_path / "b.xlsx", "Κόστος", "C1", "C2") == [None, 103]
+
+
 def test_saved_results_nobody_can_vouch_for_are_not_kept(tmp_path, monkeypatch, price_list):
     with zipfile.ZipFile(tmp_path / "a.xlsx") as archive:
         parts = {name: archive.read(name) for name in archive.namelist()}
@@ -248,8 +279,97 @@ def test_dates_other_sheets_errors_and_whole_columns(tmp_path):
         sheet.write_formula("A7", "=MAX('Tom''s Liste'!2:3)")
 
     missing, results = _work_out(tmp_path, fill)
-    assert missing == {"D1", "A3", "A4", "A5", "A6", "A7"}
-    assert results == {"A1": "520", "A2": "46388"}
+    assert missing == {"D1", "A4", "A5", "A6"}
+    late = {"A3": "46388.7708333333", "A7": "46381.7708333333"}
+    assert results == {"A1": "520", "A2": "46388", **late}
+
+
+# Row 1: a day, half past nine, five o'clock, half past six in the evening of that day; row 2:
+# two lengths of time, a day in 1900 and half past nine as counted up by a program.
+_TIMES = {
+    "=B1": 0.395833333333333,
+    "=D1": 46381.7708333333,
+    "=A2": 0.3125,
+    "=C2": 5,
+    "=C1-B1": 0.3125,
+    "=(C1-B1)*24": 7.5,
+    "=A1+B1": 46381.3958333333,
+    "=A1-B1": 46380.6041666667,
+    "=B1+1": 1.39583333333333,
+    "=D1-7": 46374.7708333333,
+    "=D1-A1": pytest.approx(0.770833333333, abs=1e-10),
+    "=C2+1": 6,
+    "=A1-C2": 46376,
+    "=SUM(A2:B2)": 1.40625,
+    "=MAX(B1:C1)": 0.708333333333333,
+    "=INT(D1)": 46381,
+    "=C1>B1": 1,
+    "=D1>A1": 1,
+    "=A1=INT(D1)": 1,
+    "=B1=D2": 1,
+    "=D1<=A1": 0,
+    '=COUNTIF(B1:C1,">0.5")': 1,
+    '=IF(C1>B1,"αργά",B1)': "αργά",
+}
+
+
+def _times(book):
+    sheet = book.add_worksheet("Βάρδιες")
+    day, clock, length = (
+        book.add_format({"num_format": shown}) for shown in ("d mmm yyyy", "hh:mm", "[h]:mm")
+    )
+    sheet.write_datetime("A1", datetime(2026, 12, 25), day)
+    sheet.write_datetime("B1", time(9, 30), clock)
+    sheet.write_datetime("C1", time(17), clock)
+    sheet.write_datetime("D1", datetime(2026, 12, 25, 18, 30), day)
+    sheet.write_number("A2", 7.5 / 24, length)
+    sheet.write_number("B2", 26.25 / 24, length)
+    sheet.write_number("C2", 5, day)
+    sheet.write_number("D2", 0.39583333333333298, clock)
+    for row, formula in enumerate(_TIMES, 4):
+        sheet.write_formula(row, 0, formula)
+
+
+def _shown(results):
+    return [text if text == "αργά" else float(text) for text in results]
+
+
+def test_dates_and_times_count_as_the_numbers_a_workbook_keeps(tmp_path):
+    missing, results = _work_out(tmp_path, _times)
+    assert not missing and _shown(results.values()) == list(_TIMES.values())
+
+
+def test_a_spreadsheet_program_counts_dates_and_times_the_same_way(tmp_path, real_calculator):
+    with xlsxwriter.Workbook(tmp_path / "source.xlsx") as book:
+        _times(book)
+    results = calculate(tmp_path)["calculation"]["results"]
+    assert _shown(item["value"] for item in results) == list(_TIMES.values())
+
+
+def test_only_what_a_cell_can_hold_is_saved_as_a_result():
+    from alysis_code.office.calculation import save_result
+
+    for value in (time(9, 30), datetime(2026, 12, 25, 9, 30), timedelta(hours=7), [1]):
+        cell = etree.fromstring(f'<c xmlns="{NS}" r="A1"><f>B1</f></c>')
+        assert not save_result(cell, value) and cell.find(f"{{{NS}}}v") is None
+
+
+def test_a_file_with_a_time_saved_as_no_number_can_be_changed(tmp_path, monkeypatch):
+    with xlsxwriter.Workbook(tmp_path / "a.xlsx") as book:
+        sheet = book.add_worksheet("Βάρδιες")
+        sheet.write_datetime("A1", time(9, 30), book.add_format({"num_format": "hh:mm"}))
+        sheet.write_formula("B1", "=IF(LEN(C1)=0,A1,0)", None, "datetime.time(9, 30)")
+    calculated_by_its_program(tmp_path / "a.xlsx")
+    with zipfile.ZipFile(tmp_path / "a.xlsx") as package:
+        parts = {name: package.read(name) for name in package.namelist()}
+    sheet = "xl/worksheets/sheet1.xml"
+    parts[sheet] = parts[sheet].replace(b' t="str"', b"")
+    assert b"<v>datetime.time(9, 30)</v>" in parts[sheet]
+    with zipfile.ZipFile(tmp_path / "a.xlsx", "w") as package:
+        for name, data in parts.items():
+            package.writestr(name, data)
+    _change(tmp_path, monkeypatch, "a.xlsx", [{"sheet": "Βάρδιες", "cell": "D1", "value": 1}])
+    assert _saved_results(tmp_path / "b.xlsx", "Βάρδιες", "B1") == [None]
 
 
 @pytest.mark.parametrize("options", [{"date_1904": True}, {}])

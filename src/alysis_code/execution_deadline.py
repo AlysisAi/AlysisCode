@@ -66,6 +66,7 @@ class DeadlineOperation(StrEnum):
     MAIN_LLM = "main_llm"
     MAIN_LLM_RETRY = "main_llm_retry"
     COMPACTION_LLM = "compaction_llm"
+    ANSWER_CHECK_LLM = "answer_check_llm"
     ADAPTIVE_RETRY_LLM = "adaptive_retry_llm"
     SUBAGENT = "subagent"
     VERIFICATION = "verification"
@@ -82,6 +83,7 @@ _FINALIZATION_BLOCKED_OPERATIONS = frozenset(
     {
         DeadlineOperation.MAIN_LLM_RETRY.value,
         DeadlineOperation.COMPACTION_LLM.value,
+        DeadlineOperation.ANSWER_CHECK_LLM.value,
         DeadlineOperation.ADAPTIVE_RETRY_LLM.value,
         DeadlineOperation.SUBAGENT.value,
         DeadlineOperation.SHELL_BACKGROUND.value,

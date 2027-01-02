@@ -700,10 +700,14 @@ def test_posix_image_publication_sends_only_bytes_and_relative_target(protected,
     assert not (root / "project/image.png").exists()
 
 
-def test_a_writer_that_cant_save_stops_the_picture_before_it_is_paid_for(protected, monkeypatch):
+@pytest.mark.parametrize("stopped", [False, True])
+def test_a_writer_that_cant_save_stops_the_picture_before_it_is_paid_for(
+    protected, monkeypatch, stopped
+):
     from alysis_code.agent import tools_assembly
     from alysis_code.agent.errors import AgentRuntimeError
     from alysis_code.config import AppConfig
+    from alysis_code.process_reaping import CommandCancelledError
 
     monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", "strict")
     root, _areas, build = protected
@@ -711,6 +715,8 @@ def test_a_writer_that_cant_save_stops_the_picture_before_it_is_paid_for(protect
 
     class Worker:
         def run_write(self, name, args, **kwargs):
+            if stopped:
+                raise CommandCancelledError("contained file worker")
             raise RuntimeError("Contained read worker failed; no host fallback was used")
 
     class Posix:
@@ -723,8 +729,11 @@ def test_a_writer_that_cant_save_stops_the_picture_before_it_is_paid_for(protect
     monkeypatch.setattr(tools_assembly, "os", Posix())
     monkeypatch.setattr(tools_assembly, "generate_images", lambda **kwargs: asked.append(kwargs))
     cfg = AppConfig(image_generation={"enabled": True, "model": "image-test"})
-    with pytest.raises(AgentRuntimeError, match="Nothing was made or charged"):
+    # A stop stays a stop: the turn reports it as one, with this note.
+    with pytest.raises(CommandCancelledError if stopped else AgentRuntimeError) as caught:
         build(cfg=cfg)["image_generate"].run({"prompt": "synthetic", "output_path": "image.png"})
+    said = " ".join([str(caught.value), *getattr(caught.value, "__notes__", [])])
+    assert "made or charged" in said
     assert asked == []
 
 

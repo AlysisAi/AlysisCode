@@ -189,6 +189,32 @@ def test_running_worker_rechecks_authority(workspace, monkeypatch, change):
                 assert not engine.agent._sessions[sid].pending_worker_reports
 
 
+def test_a_half_report_goes_with_its_disconnected_source(workspace, monkeypatch):
+    class HalfWay(Background):
+        def chat(self, **kwargs):
+            reply = super().chat(**kwargs)
+            cut = reply.content == self.reply
+            return replace(reply, raw={"finish_reason": "length"}) if cut else reply
+
+    model = HalfWay("Die erste Quelle ist von 2019.", worker_model="seeing")
+    with _connected(workspace, monkeypatch, model) as (engine, world):
+        sid = engine.call("session/new", setup(engine))["sessionId"]
+        try:
+            engine.call("session/prompt", _owl_prompt(sid, "first", "Prüfen."))
+            assert model.started.wait(5)
+            world.connected.pop("alysis")
+        finally:
+            model.release.set()
+        result = _terminal(engine)
+        assert result["kind"] == "worker.cancelled"
+        assert model.reply not in str(engine.updates(sid))
+        activity = engine.agent._owl_activity
+        with activity.lock:
+            log = activity.engine_sessions[sid].store.events_snapshot()
+            assert model.reply not in str(log)
+            assert not engine.agent._sessions[sid].pending_worker_reports
+
+
 @pytest.mark.parametrize("when", ["followup", "reload", "dispatch"])
 def test_refresh_rechecks_each_assigned_model(workspace, monkeypatch, when):
     from alysis_code.acp import worker_slots

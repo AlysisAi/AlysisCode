@@ -153,6 +153,7 @@ class Worker:
     step_codes: list[str] = field(default_factory=list)
     private_values: set[str] = field(default_factory=set)
     summary: str = ""
+    stopped: str = ""
     turn_id: str | None = None
     file: Assignment | None = None
     launch_choice: Choice | None = None
@@ -320,17 +321,19 @@ class OwlActivity:
             return
         # A host supplying scoped report references owns automatic recall, including
         # corrections and withdrawals. Still deliver and record the full result.
-        if (
-            kind == "worker.done"
-            and parent.owl_profile
-            and not getattr(parent.owl_profile, "host_worker_reports", False)
-        ):
-            from ..agent.owl_source_content import worker_report_text
+        from ..agent.owl_source_content import host_gives_report, worker_report_text
 
-            if report := worker_report_text(
-                {"kind": kind, **payload}, parent.session_id, parent.owl_id
-            ):
-                parent.pending_worker_reports.setdefault(worker.id, report)
+        if (
+            kind in {"worker.done", "worker.failed"}
+            and parent.owl_profile
+            and not host_gives_report(parent.owl_profile, kind)
+            and (
+                report := worker_report_text(
+                    {"kind": kind, **payload}, parent.session_id, parent.owl_id
+                )
+            )
+        ):
+            parent.pending_worker_reports.setdefault(worker.id, report)
         self.emit(parent, kind, **payload)
 
     def uninstall(self, session):
@@ -739,6 +742,7 @@ class OwlActivity:
                         },
                         owl_worker=True,
                     )
+                self.agent._bridge.keep_helper(worker.parent, worker.child_id)
                 self.agent._switch_mode(child, "read_only")
                 if choice and sources:
                     self.agent._run_on(child, choice, sources)
@@ -761,11 +765,12 @@ class OwlActivity:
                 self.finish(worker, "failed")
 
     def prompt(self, worker):
+        brief = self.agent._bridge.without_hidden_words(worker.parent, worker.brief)
         self.agent._start_prompt(
             None,
             {
                 "sessionId": worker.child_id,
-                "prompt": [{"type": "text", "text": worker.brief}],
+                "prompt": [{"type": "text", "text": brief}],
                 "_meta": {"alysis": {"reasoningEffort": worker.effort}},
             },
         )
@@ -801,10 +806,37 @@ class OwlActivity:
                 "deadline_exceeded",
                 "incomplete",
             }:
+                from ..agent.owl_source_content import STOPPED_UNFINISHED
+
+                if status == "completed" and outcome in STOPPED_UNFINISHED:
+                    # It stopped by itself, part-way. What it wrote and why it stopped
+                    # go to the owl that asked, which can then finish the rest.
+                    worker.stopped = outcome
+                    worker.message = self.written_so_far(worker)
                 self.finish(worker, "failed")
             else:
                 worker.message = worker.public_text(worker.message)
                 self.finish(worker, "done" if worker.message else "failed")
+
+    def written_so_far(self, worker):
+        """What the helper wrote in the turn that stopped: its answer. The Engine can have closed the
+        turn with words of its own, which its log marks. Then it is each text the helper wrote."""
+        texts, closed_by_engine = [], False
+        engine = self.engine_sessions.get(worker.child_id)
+        for event in engine.store.events_snapshot() if engine is not None else ():
+            kind, payload = event["type"], event["payload"]
+            if kind == "ide_prompt_started":
+                # A helper that goes on with an earlier job has that one in its log too.
+                texts, closed_by_engine = [], False
+            elif kind in {"assistant_message", "final"}:
+                by_engine = bool(payload.get("internal_fallback") or payload.get("host_generated"))
+                if kind == "final":
+                    closed_by_engine = by_engine
+                elif not by_engine:
+                    texts.append(worker.public_text(payload.get("content") or ""))
+        if not closed_by_engine:
+            return worker.public_text(worker.message)
+        return "\n\n".join(dict.fromkeys(filter(None, texts)))
 
     def finish(self, worker, state):
         with self.lock:
@@ -812,7 +844,7 @@ class OwlActivity:
                 return
             parent = self.agent._session_or_none(worker.parent)
             if (
-                state == "done"
+                (state == "done" or worker.stopped)
                 and not worker.file
                 and (not parent or not self.source_connected(parent))
             ):
@@ -825,6 +857,10 @@ class OwlActivity:
             )
             if worker.state == "failed":
                 data.update(code="worker_failed", message_id=worker.id)
+                if worker.stopped and not worker.file:
+                    from ..agent.owl_source_content import bounded_report
+
+                    data.update(reason=worker.stopped, partial=bounded_report(worker.message))
             if worker.file:
                 if outcome := worker.file_outcome():
                     worker.state, data = outcome

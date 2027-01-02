@@ -789,6 +789,11 @@ def _resume_chat_session(
             is not None
         )
 
+    from ..agent.ended_programs import tell_ended_programs
+    from ..session_store import read_session_events
+
+    tell_ended_programs(new_session, read_session_events(target_path))
+
     new_session.store.append(
         "system_note",
         {

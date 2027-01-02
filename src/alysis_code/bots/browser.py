@@ -91,6 +91,7 @@ from .compute import ComputeCreationRefused, ComputeError
 from .computer import ComputerLocks, ComputerViews, computer_operation
 from .computer_context import opening_for
 from .computer_readiness import start_failed
+from .desktop_linux import DesktopNotStarted
 from .files import MAX_FILE_BYTES
 from .models import tool_input
 from .tool_parameters import tool_parameters
@@ -1596,14 +1597,15 @@ class BrowserComputers:
                         ) from None
                     except BrowserCancelledError:
                         raise
-                    except BrowserError as exc:
+                    except (BrowserError, DesktopNotStarted) as exc:
                         # The browser never opened, so no page was read and nothing was sent.
                         diagnostics.record("browser_start_failed", exc, tool=name)
                         self.views.release_claim(self.owner, bot_id, task["id"], "browser")
+                        reason = f" {exc}" if isinstance(exc, DesktopNotStarted) else ""
                         raise BrowserNotSent(
                             "The browser could not start, so no page was opened and nothing was "
                             "sent. Try once more; if it fails again, tell the person that the "
-                            "browser on this computer does not start."
+                            f"browser on this computer does not start.{reason}"
                         ) from None
                     # Track ownership before publication, including failed bind
                     # cleanup. A failed close must still consume its slot.

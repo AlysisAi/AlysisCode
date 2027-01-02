@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import httpx
 import pytest
+from _check_claims import reads_answers
 
 import alysis_code.agent.turn.core as turn_core
 import alysis_code.agent_loop as agent_loop_mod
@@ -23,6 +25,7 @@ from alysis_code.agent.empty_response_stall import (
     resolve_empty_response_stall_policy,
     response_is_contentless,
 )
+from alysis_code.agent.steering import steer_inbox_for
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
@@ -48,6 +51,7 @@ class _FakeClock:
         self.now += seconds
 
 
+@reads_answers()
 class _StallingClient:
     """Answers a scripted prefix, then returns contentless responses forever.
 
@@ -60,6 +64,7 @@ class _StallingClient:
 
     def __init__(self, prefix: list[LLMResponse]) -> None:
         self._prefix = prefix
+        self.during_call: Callable[[int], None] = lambda _call: None
         self.calls = 0
         self.call_records: list[dict[str, Any]] = []
 
@@ -87,11 +92,13 @@ class _StallingClient:
         self.call_records.append({"messages": [dict(item) for item in messages]})
         index = self.calls
         self.calls += 1
+        self.during_call(self.calls)
         if index < len(self._prefix):
             return self._prefix[index]
         return LLMResponse(content="", tool_calls=[], raw={})
 
 
+@reads_answers()
 class _ScriptedClient:
     """Returns a fixed script; raises if the turn asks for more than scripted."""
 
@@ -215,6 +222,7 @@ def _run_stalling_turn(
     cfg: AppConfig | None = None,
     max_steps: int = 12,
     terminal_manager: Any | None = None,
+    written_during_call: dict[int, str] | None = None,
 ) -> tuple[int, list[dict[str, Any]], _StallingClient]:
     sessions_dir = tmp_path / "sessions"
     session = create_session(
@@ -233,6 +241,12 @@ def _run_stalling_turn(
         session.terminal_manager = terminal_manager
     client = _StallingClient(prefix)
     session.client = client  # type: ignore[assignment]
+
+    def write(call: int) -> None:
+        if text := (written_during_call or {}).get(call):
+            steer_inbox_for(session, create=True).send(text)
+
+    client.during_call = write
     try:
         exit_code = session.run_turn("Count the lines in data.txt and save it to answer.txt.")
     finally:
@@ -803,13 +817,16 @@ def test_salvage_exits_zero_and_reports_the_work_left_in_the_working_tree(
 
 def test_stall_after_optional_check_preserves_the_gate_clear_answer(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo = tmp_path / "workspace"
     repo.mkdir()
     (repo / "data.txt").write_text("alpha\nbeta\n", encoding="utf-8")
     final_text = "Created answer.txt containing the requested line count."
+    waits: list[float] = []
+    monkeypatch.setattr(turn_core, "sleep", waits.append)
 
-    exit_code, events, _ = _run_stalling_turn(
+    exit_code, events, client = _run_stalling_turn(
         repo,
         session_id="stall-preserves-gate-clear-answer",
         prefix=[
@@ -839,6 +856,46 @@ def test_stall_after_optional_check_preserves_the_gate_clear_answer(
         item.get("detail") == "gate_clear_answer_preserved_after_empty_response_stall"
         for item in interventions
     )
+    # The check is asked for twice more. An answer that is ready then isn't held back any longer.
+    assert client.calls == 2 + DEFAULT_STALL_THRESHOLD
+    assert waits == []
+    plan = _payloads(events, "empty_response_stall_detected")[-1]["plan"]
+    assert (plan["allowed"], plan["reason"]) == (False, "accepted_answer_ready")
+
+
+# The answer is the second call and the look at it begins with the third. The message comes during
+# the look's first try, or during its last one, when it hasn't been read yet.
+@pytest.mark.parametrize("call", [3, 5])
+def test_a_message_written_during_the_look_keeps_the_whole_repeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, call: int
+) -> None:
+    repo = tmp_path / "workspace"
+    repo.mkdir()
+    (repo / "data.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    waits: list[float] = []
+    monkeypatch.setattr(turn_core, "sleep", waits.append)
+    write = ToolCall(id="tc1", name="fs_write", arguments={"path": "answer.txt", "content": "2\n"})
+    message = "Γράψε και πόσες λέξεις έχει."
+
+    exit_code, events, client = _run_stalling_turn(
+        repo,
+        session_id="stall-with-a-new-message",
+        prefix=[
+            LLMResponse(content="", tool_calls=[write], raw={}),
+            LLMResponse(content="Created answer.txt.", tool_calls=[], raw={}),
+        ],
+        terminal_manager=_FakeTerminalManager(),
+        written_during_call={call: message},
+    )
+
+    plans = [item["plan"] for item in _payloads(events, "empty_response_stall_detected")]
+    assert [plan["allowed"] for plan in plans] == [True] * DEFAULT_MAX_RECOVERY_CYCLES + [False]
+    assert plans[-1]["reason"] == "recovery_cycles_exhausted"
+    assert len(waits) == DEFAULT_MAX_RECOVERY_CYCLES
+    assert any(message in str(item["content"]) for item in client.call_records[-1]["messages"])
+    # The accepted answer is still the last resort.
+    assert exit_code == 0
+    assert _payloads(events, "final")[-1]["content"] == "Created answer.txt."
 
 
 @pytest.mark.parametrize(

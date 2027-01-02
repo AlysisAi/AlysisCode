@@ -58,6 +58,8 @@ def test_windows_sandbox_line_states_what_a_command_meets_there() -> None:
     line = prompt_context._shell_execution_context_line(_config(backend="windows-mxc"), mode="auto")
     for fact in (
         "Windows PowerShell 5.1: && and || do not exist",
+        "Get-Content (cat, type) garbles letters outside ASCII in a UTF-8 file",
+        "give it -Encoding UTF8 or use fs_read",
         "line 2 is the first line of your command",
         "Git Bash, sh and WSL do not start in this sandbox",
         "Programs on the user's PATH are available, with what they keep in the user's home",

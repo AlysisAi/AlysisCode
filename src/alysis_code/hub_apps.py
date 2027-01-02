@@ -31,6 +31,7 @@ from itertools import islice
 from typing import Any
 
 from . import alysis_cloud as cloud
+from .llm.managed_gateway_tls import apps_opener
 from .mcp.plugin_hub import (
     MAX_HUB_APPS,
     HubCatalogError,
@@ -117,6 +118,11 @@ class ApprovedHubRead(dict[str, Any]):
         )
 
 
+class AnsweredHubStep(dict[str, Any]):
+    """What an app answered to a step the person allowed that may change something: whole, from
+    the account it was sent to, and reported as no error."""
+
+
 class HubAppsClient:
     """One signed-in account's view of the brokered catalog."""
 
@@ -130,14 +136,14 @@ class HubAppsClient:
         owl_id: str | None = None,
     ) -> None:
         self._key = key
-        self._url = (url or cloud.apps_url()).rstrip("/")
+        self._url = scope = (url or cloud.apps_url()).rstrip("/")
         self.owl_id = owl_id
         if owl_id is not None:
             if not re.fullmatch(r"[a-f0-9]{32}", owl_id):
                 raise HubAppsError("invalid_request")
             self._url += f"/owls/{owl_id}"
         self._timeout = timeout_s
-        self._open = opener or urllib.request.build_opener(_NoRedirect()).open
+        self._open = opener or apps_opener(scope, _NoRedirect()).open
 
     @classmethod
     def from_saved_account(cls, **kwargs: Any) -> HubAppsClient:
@@ -416,6 +422,7 @@ def load_hub_catalogs(
     exclude: frozenset[str] = frozenset(),
     refresh_bindings: Mapping[str, str] | None = None,
     target: tuple[str, str] | None = None,
+    limit: int = MAX_HUB_APPS,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """The signed-in account's connected apps, bound with each tool's effect, and a status the
     session reports (``hub_apps``). Failing to load never fails the session: it has no apps.
@@ -423,7 +430,8 @@ def load_hub_catalogs(
     ``exclude`` names apps the host leaves out of this session (``excluded_hub_apps``): their
     tools are never listed or loaded for it, and the status counts them under ``excluded``.
     On explicit refresh, ``refresh_bindings`` restricts discovery to those exact accounts in
-    preference order. The broker still has to select each account on this read."""
+    preference order. The broker still has to select each account on this read.
+    ``limit`` is the most apps loaded: fewer than ``MAX_HUB_APPS`` where a session has some."""
     try:
         client = client or HubAppsClient.from_saved_account(timeout_s=_LOAD_TIMEOUT_S)
         listed = client.connections()
@@ -446,9 +454,7 @@ def load_hub_catalogs(
             # A different selection must never silently replace it, even at capacity.
             if target and chosen.get(target[0], {}).get("id") != target[1]:
                 return [], {"loaded": 0, "error": "not_connected", **excluded}
-            apps = sorted(chosen, key=lambda app: (bool(target and target[0] != app), app))[
-                :MAX_HUB_APPS
-            ]
+            apps = sorted(chosen, key=lambda app: (bool(target and target[0] != app), app))[:limit]
         else:
             apps = [
                 app
@@ -503,7 +509,7 @@ def load_hub_catalogs(
             # A full session may have one extra candidate during refresh. Keep
             # its last valid binding if the requested app's tools fail to load.
             remaining = iter(apps)
-            while batch := list(islice(remaining, MAX_HUB_APPS - len(catalogs))):
+            while batch := list(islice(remaining, limit - len(catalogs))):
                 for app, future in [(app, pool.submit(tools, app)) for app in batch]:
                     try:
                         catalogs.append(bind_hub_catalog(future.result()))
@@ -517,3 +523,35 @@ def load_hub_catalogs(
         }
     except HubAppsError as exc:
         return [], {"loaded": 0, "error": exc.reason}
+
+
+# Failures that say nothing about the account: the same load can work a moment later. The desktop
+# app's chats count the same ones (hubAppsNotLoaded).
+PASSING_FAILURES = frozenset({"offline", "rate_limited", "provider_unavailable", "unavailable"})
+
+
+def missing_hub_apps(status: Any) -> bool:
+    """Whether a load's status (``load_hub_catalogs``) left out apps the account has ready, for a
+    reason that passes: an app whose tools didn't come in time, or a broker that couldn't answer.
+    A signed-out account or a plan limit is not one: loading again would change nothing."""
+    if not isinstance(status, Mapping):
+        return False
+    return bool(status.get("failed")) or status.get("error") in PASSING_FAILURES
+
+
+def load_missing_hub_catalogs(
+    current: list[dict[str, Any]], *, exclude: frozenset[str] = frozenset()
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The account's apps that a session's catalogs (``current``) lack, loaded now as
+    ``load_hub_catalogs`` loads them at a session's start, and that load's status.
+
+    The apps the session has are not read again and keep their tools and accounts: this only
+    fills its gap, within ``MAX_HUB_APPS``. ``missing`` says whether apps that would fit are still
+    missing for a reason that passes (``missing_hub_apps``)."""
+    have = {hub_app_id(c["catalog_id"]) for c in current if is_hub_plugin(c.get("plugin_id"))}
+    room = MAX_HUB_APPS - len(have)
+    if room <= 0:
+        return [], {"loaded": 0, "missing": False}
+    catalogs, status = load_hub_catalogs(exclude=exclude | have, limit=room)
+    status = {k: v for k, v in status.items() if k not in ("allowance", "excluded")}
+    return catalogs, {**status, "missing": missing_hub_apps(status)}

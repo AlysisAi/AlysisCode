@@ -174,7 +174,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     import httpx
 
     from .execution_deadline import DeadlineExhausted
-    from .llm.openai_compat import alysis_request_limit
+    from .llm.openai_compat import alysis_not_offered_here, alysis_request_limit
     from .llm.provider_limits import waited_request_limit
     from .llm.types import (
         LLMMalformedReplyError,
@@ -191,6 +191,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     timed_out = False
     dropped = False
     request_limit = None
+    not_offered_here = None
     status = diagnostic.status
     current: BaseException | None = error
     seen: set[int] = set()
@@ -214,6 +215,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
         request_limit = (
             request_limit or alysis_request_limit(current) or waited_request_limit(current)
         )
+        not_offered_here = not_offered_here or alysis_not_offered_here(current)
         unreachable |= isinstance(
             current,
             (socket.gaierror, ConnectionRefusedError, httpx.ConnectError, httpcore.ConnectError),
@@ -258,8 +260,11 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
         "authRejected": sign_in_required or diagnostic.error_class == "ProviderAuthError",
         **({"requestLimit": request_limit} if request_limit else {}),
     }
+    # The gateway's refusal of a model its provider doesn't allow where the person is, under the
+    # code it also gives a model the plan doesn't include: the app says which it was.
+    code = f"model_{not_offered_here}" if not_offered_here else None
     if structured:
-        code = declared_code or diagnostic.code
+        code = code or declared_code or diagnostic.code
         return {
             "status": status or None,
             "code": code,
@@ -280,7 +285,7 @@ def exception_facts(error: BaseException, *, structured: bool = False) -> dict[s
     message = str(error).casefold()
     return {
         "status": status or extract_status_code(error),
-        "code": diagnostic.code,
+        "code": code or diagnostic.code,
         **common,
         "planLimit": bool(alysis_plan_limit_message(error)),
         "weekly": _WEEKLY_LIMIT in message,
@@ -441,6 +446,8 @@ FAILURE_COPY = {
     "planLimitWithoutReset": ("body.checkPlan", "action.seePlans"),
     "planInactive": ("body.choosePlan", "action.choosePlan"),
     "providerNotConnected": ("body.chooseModel", "action.chooseModel"),
+    "modelNotOfferedHere": ("body.chooseModel", "action.chooseModel"),
+    "imagesNotReadHere": ("body.chooseModelForImages", "action.chooseModel"),
     "providerSignedOut": ("body.reconnectProvider", "action.reconnect"),
     "providerRateLimited": ("body.tryInAMinute", "action.tryAgain"),
     "providerOutage": ("body.tryInFewMinutes", "action.tryAgain"),
@@ -456,6 +463,13 @@ FAILURE_COPY = {
     "timeout": ("body.tryAgainOrSmaller", "action.tryAgain"),
     "safetyBlocked": ("body.tryDifferentRequest", "action.tryDifferentMessage"),
     "unknown": ("body.tryInAMoment", "action.tryAgain"),
+}
+
+
+# What a model's provider doesn't allow where the person is, by the code exception_facts gives it.
+_REFUSED_HERE = {
+    "model_not_offered_here": "modelNotOfferedHere",
+    "model_images_not_read_here": "imagesNotReadHere",
 }
 
 
@@ -487,6 +501,7 @@ def failure_fields(
     message_queued: bool = False,
     operation: str = "",
     too_large: bool = False,
+    code: Any = None,
     structured: bool = False,
 ) -> dict[str, Any]:
     key = cause.value
@@ -500,6 +515,8 @@ def failure_fields(
         key = "networkInterrupted"
     elif cause == ErrorCause.KEY_QUOTA and not provider:
         key = "apiKeyQuotaWithoutProvider"
+    elif cause == ErrorCause.PROVIDER_NOT_CONNECTED:
+        key = _REFUSED_HERE.get(code, key)
     names = COPY["defaults"]
     values = {
         **names,

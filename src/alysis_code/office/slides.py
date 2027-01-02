@@ -30,14 +30,15 @@ from pptx.oxml.xmlchemy import OxmlElement
 from pptx.text.text import _Paragraph
 from pptx.util import Inches, Pt
 
-from . import charts, slide_notes, slide_structure, text_format
+from . import charts, mixed_looks, slide_notes, slide_structure, text_format
 from .column_widths import column_widths
 from .digests import require_digest, shown_digest
-from .everywhere import new_pieces, whole_matches
+from .everywhere import places_to_write, whole_matches, written_over
 from .numeric_columns import number_columns
 from .pictures import image_bytes
 from .slide_layout import preset_font_size
 from .slide_links import annotated_frame, click_url, run_url, shape_url
+from .slide_looks import Looks
 from .source_links import source_url
 from .text_direction import right_to_left
 
@@ -960,15 +961,29 @@ def _pieces(paragraph) -> list[tuple[object, str, bool]]:
 
 def _replace_everywhere(
     parts: dict[str, bytes], changes: list[tuple[str, str]], slides: list[str]
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
+    """Make each change on every slide and in its notes: what each met, and the looks it cost."""
     found = [{"find": find, "slides": [], "times": 0} for find, _ in changes]
     inside = [0] * len(changes)
+    looks_lost = []
     notes = sorted(name for name in parts if re.fullmatch(r"ppt/notesSlides/[^/]+\.xml", name))
     for name in [*slides, *notes]:
-        root, changed = slide_structure._xml(parts[name]), False
+        root, changed, looks = slide_structure._xml(parts[name]), False, None
         for paragraph in root.iter(qn("a:p")):
             pieces = _pieces(paragraph)
-            texts, counts = new_pieces([(text, writable) for _, text, writable in pieces], changes)
+            written, counts = places_to_write("".join(text for _, text, _ in pieces), changes)
+            texts = written_over([(text, writable) for _, text, writable in pieces], written)
+            if written and len(pieces) > 1:
+                looks = looks or Looks(parts, name, slide_structure._xml)
+                gone = mixed_looks.lost(
+                    [
+                        (text, looks.of(element) if element is not None else None)
+                        for element, text, _ in pieces
+                    ],
+                    written,
+                )
+                place = {"slide": slides.index(name) + 1} if name in slides else {"notes": name}
+                looks_lost += [{**place, **lost} for lost in gone]
             for index, (times, longer) in enumerate(counts):
                 inside[index] += longer
                 found[index]["times"] += times
@@ -1002,7 +1017,7 @@ def _replace_everywhere(
                 + (f". It stands in {', '.join(sorted(elsewhere))}" if elsewhere else "")
                 + ". inspect shows how the deck writes it."
             )
-    return found
+    return found, looks_lost
 
 
 def _restructure(parts: dict[str, bytes], structure: list, notes: dict[int, str]) -> dict:
@@ -1236,10 +1251,13 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     infos, comment, parts = _package(original)
     before = dict(parts)
     parts.update({name: part.blob for name, part in changed_parts.items()})
-    replaced = _replace_everywhere(parts, everywhere, list(members.values())) if everywhere else []
+    replaced, looks_lost = (
+        _replace_everywhere(parts, everywhere, list(members.values())) if everywhere else ([], [])
+    )
     receipt = _restructure(parts, structure, notes) if structure or notes else {}
     if replaced:
         receipt["replaced_everywhere"] = replaced
+        receipt.update(mixed_looks.report(looks_lost))
     _write_package(output, infos, comment, parts)
     result = inspect(output)
     result.update(

@@ -38,6 +38,7 @@
         "initialize",
         "health",
         "getCapabilities",
+        "session.prepare",
         "bridge.shutdown"
       ]
     },
@@ -412,7 +413,8 @@
         "scope",
         "base",
         "head",
-        "revision"
+        "revision",
+        "instructions"
       ],
       "mutates": true,
       "workspace_trust_required": true,
@@ -1833,6 +1835,14 @@
       "mutates": true,
       "workspace_trust_required": true,
       "workspace_required": true
+    },
+    "session.context": {
+      "required_params": [
+        "session_id"
+      ],
+      "optional_params": [
+        "totals_only"
+      ]
     },
     "session.modelInfo": {
       "required_params": [

@@ -122,6 +122,7 @@ class ProfilePreset:
         object.__setattr__(self, "suggested_models", model_ids)
 
 
+_PROMPT_PARTS_CAPABILITY = CacheCapabilitySpec(supports_prompt_parts=True, source="preset")
 _OPENAI_PROMPT_CACHE_CAPABILITY = CacheCapabilitySpec(
     strategy=CACHE_STRATEGY_OPENAI_PROMPT_CACHE,
     enabled=True,
@@ -131,6 +132,11 @@ _OPENAI_PROMPT_CACHE_CAPABILITY = CacheCapabilitySpec(
     reports_cache_write_tokens=True,
     usage_schema=CACHE_USAGE_SCHEMA_OPENAI,
     min_cacheable_tokens=1024,
+    # OpenAI takes tools that join inside the input from GPT-5.4 on.
+    model_family_overrides=(
+        ("gpt-5.6", _PROMPT_PARTS_CAPABILITY),
+        ("gpt-6", _PROMPT_PARTS_CAPABILITY),
+    ),
     source="preset",
 )
 
@@ -156,6 +162,7 @@ _ANTHROPIC_CACHE_CONTROL_CAPABILITY = CacheCapabilitySpec(
     min_cacheable_tokens=1024,
     model_family_overrides=(
         ("claude-haiku-5-5", _cache_minimum(512)),
+        ("claude-sonnet-5-6", _cache_minimum(512)),
         ("claude-sonnet-5-5", _cache_minimum(512)),
         ("claude-opus-5", _cache_minimum(512)),
         ("claude-fable-5", _cache_minimum(512)),
@@ -524,6 +531,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
         api_key_env="ANTHROPIC_API_KEY",
         model_choices=(
             ReviewedModel("claude-sonnet-5-5", "claude-normal"),
+            ReviewedModel("claude-sonnet-5-6", "claude-normal"),
             ReviewedModel("claude-opus-5-5", "claude-normal"),
             ReviewedModel("claude-haiku-5-5", "claude-normal"),
             ReviewedModel("claude-fable-5-2", "claude-normal"),
@@ -541,6 +549,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             # Fable 5.x reject forced tool_choice, so a silent swap could change
             # request behaviour, not just billing.
             "claude-sonnet-5-5": "default - 1M context, best speed/intelligence mix",
+            "claude-sonnet-5-6": "advanced - latest Sonnet, thinking always on, 1M context",
             "claude-opus-5-5": "advanced - latest Opus, thinking always on, 1M context",
             "claude-haiku-5-5": "fast - 1M context, adaptive thinking; higher rates above 100K input",
             "claude-fable-5-2": "reasoning - long-horizon agentic work, thinking always on",
@@ -568,6 +577,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "claude-opus-4-6": "claude-opus-4-8",
             "claude-fable-5.1": "claude-fable-5-1",
             "claude-fable-5.2": "claude-fable-5-2",
+            "claude-sonnet-5.6": "claude-sonnet-5-6",
             "claude-sonnet-5.5": "claude-sonnet-5-5",
             "claude-haiku-5.5": "claude-haiku-5-5",
         },
@@ -588,6 +598,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
         api_key_env="ANTHROPIC_API_KEY",
         model_choices=(
             ReviewedModel("claude-sonnet-5-5", "claude-normal"),
+            ReviewedModel("claude-sonnet-5-6", "claude-normal"),
             ReviewedModel("claude-opus-5-5", "claude-normal"),
             ReviewedModel("claude-haiku-5-5", "claude-normal"),
             ReviewedModel("claude-fable-5-2", "claude-normal"),
@@ -605,6 +616,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             # Fable 5.x reject forced tool_choice, so a silent swap could change
             # request behaviour, not just billing.
             "claude-sonnet-5-5": "default - 1M context, best speed/intelligence mix",
+            "claude-sonnet-5-6": "advanced - latest Sonnet, thinking always on, 1M context",
             "claude-opus-5-5": "advanced - latest Opus, thinking always on, 1M context",
             "claude-haiku-5-5": "fast - 1M context, adaptive thinking; higher rates above 100K input",
             "claude-fable-5-2": "reasoning - long-horizon agentic work, thinking always on",
@@ -632,6 +644,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "claude-opus-4-6": "claude-opus-4-8",
             "claude-fable-5.1": "claude-fable-5-1",
             "claude-fable-5.2": "claude-fable-5-2",
+            "claude-sonnet-5.6": "claude-sonnet-5-6",
             "claude-sonnet-5.5": "claude-sonnet-5-5",
             "claude-haiku-5.5": "claude-haiku-5-5",
         },
@@ -655,6 +668,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
         api_key_env="ANTHROPIC_API_KEY",
         model_choices=(
             ReviewedModel("claude-sonnet-5-5", "claude-normal"),
+            ReviewedModel("claude-sonnet-5-6", "claude-normal"),
             ReviewedModel("claude-opus-5-5", "claude-normal"),
             ReviewedModel("claude-haiku-5-5", "claude-normal"),
             ReviewedModel("claude-fable-5-2", "claude-normal"),
@@ -672,6 +686,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             # Fable 5.x reject forced tool_choice, so a silent swap could change
             # request behaviour, not just billing.
             "claude-sonnet-5-5": "default - 1M context, best speed/intelligence mix",
+            "claude-sonnet-5-6": "advanced - latest Sonnet, thinking always on, 1M context",
             "claude-opus-5-5": "advanced - latest Opus, thinking always on, 1M context",
             "claude-haiku-5-5": "fast - 1M context, adaptive thinking; higher rates above 100K input",
             "claude-fable-5-2": "reasoning - long-horizon agentic work, thinking always on",
@@ -699,6 +714,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "claude-opus-4-6": "claude-opus-4-8",
             "claude-fable-5.1": "claude-fable-5-1",
             "claude-fable-5.2": "claude-fable-5-2",
+            "claude-sonnet-5.6": "claude-sonnet-5-6",
             "claude-sonnet-5.5": "claude-sonnet-5-5",
             "claude-haiku-5.5": "claude-haiku-5-5",
         },
@@ -1642,6 +1658,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
         api_key_env="OPENROUTER_API_KEY",
         model_choices=(
             ReviewedModel("anthropic/claude-sonnet-5.5", "claude-normal"),
+            ReviewedModel("anthropic/claude-sonnet-5.6", "claude-normal"),
             ReviewedModel("anthropic/claude-opus-5.5", "claude-normal"),
             ReviewedModel("anthropic/claude-fable-5.2", "claude-normal"),
             ReviewedModel("anthropic/claude-sonnet-5", "claude-normal"),
@@ -1684,6 +1701,7 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             # rate-limited :free variants for agent loops. Model list checked
             # against openrouter.ai/api/v1/models on 2026-11-24.
             "anthropic/claude-sonnet-5.5": "default - coding and agents, 1M context",
+            "anthropic/claude-sonnet-5.6": "advanced - latest Sonnet, thinking always on, 1M context",
             "anthropic/claude-opus-5.5": "advanced - latest Opus, thinking always on, 1M",
             "anthropic/claude-fable-5.2": "reasoning - long-horizon agentic work, 1M",
             "anthropic/claude-sonnet-5": "fallback - previous Sonnet, 1M context",
@@ -2000,7 +2018,10 @@ PROFILE_PRESETS: tuple[ProfilePreset, ...] = (
             "mistral-large-4",
         ),
         cache_capability=CacheCapabilitySpec(
-            model_family_overrides=(("claude-haiku-5-5", _cache_minimum(512)),),
+            model_family_overrides=(
+                ("claude-haiku-5-5", _cache_minimum(512)),
+                ("gpt-6", _PROMPT_PARTS_CAPABILITY),
+            ),
             model_overrides=(
                 ("glm-5.3-flash", CacheCapabilitySpec(request_wide_system_notes_in_prefix=True)),
             ),
@@ -2116,6 +2137,7 @@ def model_display_name(model: str) -> str:
         "gpt-6.1-sol": "GPT-6.1 Sol",
         "gpt-6.1-terra": "GPT-6.1 Terra",
         "qwen3.8-2.4t": "Qwen 3.8 2.4T",
+        "claude-sonnet-5-6": "Claude Sonnet 5.6",
         "claude-sonnet-5-5": "Claude Sonnet 5.5",
         "claude-haiku-5-5": "Claude Haiku 5.5",
         "claude-opus-5-5": "Claude Opus 5.5",

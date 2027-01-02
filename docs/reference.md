@@ -131,6 +131,8 @@ The requested path is the current directory or `--path`.
 - Plain directories bind to the requested directory.
 - Missing paths require `--create-path`.
 - Broad paths such as a home directory require an explicit override.
+- A folder with many files that isn't a project requires one only when it isn't
+  named with `--path`.
 - The filesystem root is blocked as a workspace root.
 
 In chat, relative file, search, and shell paths default to the active workdir
@@ -460,6 +462,20 @@ telemetry and reverts the directives and gate policy.
 `role_models.router` overrides the model used for lightweight routing. Leave it
 unset to inherit `model`, or set it to a smaller/cheaper model while keeping the
 main coding model stronger.
+
+`review_models` in the config file lists the models that code reviews can be given to. The first one
+is the ordinary one: it looks at the change and decides which of them reviews it, after what you ask
+for and the team's rules, and otherwise by how hard the change is to judge. `effort` and `use_for`
+are optional, and without the setting every review runs on the `review` role's model:
+
+```json
+"review_models": [
+  {"model": "glm-5.3-flash", "effort": "high", "use_for": "most changes, costs little"},
+  {"model": "claude-sonnet-5-5", "effort": "high", "use_for": "risky or intricate changes"}
+]
+```
+
+`ALYSIS_MODEL_REVIEW` wins over the list: the model it names does every review of that run.
 
 ## Profiles
 

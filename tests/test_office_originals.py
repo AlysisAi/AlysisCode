@@ -140,6 +140,40 @@ def test_a_loss_that_stays_is_told_again_at_the_end_once(tmp_path):
     assert originals.still_lost(shown=shown_in(tmp_path)) == []
 
 
+@pytest.mark.parametrize("gone", [Path.unlink, lambda path: path.rename(path.parent / "Neu.xlsm")])
+@pytest.mark.parametrize("opens", [True, False])
+def test_the_original_of_a_damaged_file_that_is_moved_or_deleted_stays(tmp_path, gone, opens):
+    path = tmp_path / "Budget.xlsm"
+    before = _workbook(path)
+    originals = OfficeOriginals()
+    originals.keep([path], command="python save.py")
+    if opens:
+        openpyxl.load_workbook(path).save(path)
+    else:
+        path.write_bytes(before[:200])
+    (told,) = originals.check(shown=shown_in(tmp_path))
+    originals.keep([path], command="mv")
+    gone(path)
+    assert originals.check(shown=shown_in(tmp_path)) == []
+    assert originals.still_lost(shown=shown_in(tmp_path)) == [told]
+    assert (tmp_path / told.original).read_bytes() == before
+
+
+def test_a_repaired_file_that_is_moved_is_not_called_damaged(tmp_path):
+    path = tmp_path / "Budget.xlsm"
+    before = _workbook(path)
+    originals = OfficeOriginals()
+    originals.keep([path], command="python save.py")
+    openpyxl.load_workbook(path).save(path)
+    (told,) = originals.check(shown=shown_in(tmp_path))
+    originals.keep([path], command="cp")
+    path.write_bytes(before)
+    assert originals.check(shown=shown_in(tmp_path)) == []
+    path.unlink()
+    assert originals.still_lost(shown=shown_in(tmp_path)) == []
+    assert (tmp_path / told.original).read_bytes() == before
+
+
 def test_a_file_that_no_longer_opens_is_told_with_its_original(tmp_path):
     path = tmp_path / "Angebot.xlsx"
     before = _workbook(path, macros=False)

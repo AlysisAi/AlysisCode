@@ -160,13 +160,17 @@ class _TurnTools:
         return self
 
 
-def offer_turn_tools(search_tool: Any, turn_tools: dict[str, Any]) -> None:
+def offer_turn_tools(
+    search_tool: Any, turn_tools: dict[str, Any], *, joining: bool = False
+) -> None:
     """Tell tool_search which tools this turn offers the model. A turn adds tools of its own (its
     chat messages, for one) and leaves some of the session's out: a search that names a tool the
-    model already has says so, and one it doesn't have this turn is unavailable."""
+    model already has says so, and one it doesn't have this turn is unavailable. ``joining``: a
+    found tool joins the conversation where it was found (prompt_reuse.py)."""
     state = (getattr(search_tool, "metadata", None) or {}).get("discovery_state")
     if isinstance(state, dict):
         state["offered"] = _TurnTools(turn_tools)
+        state["joining"] = joining
 
 
 def _named_by(query: str, tools: dict[str, Any], *, owl: bool = False) -> list[str]:
@@ -269,9 +273,11 @@ def _sources(connected: dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+# The smallest limit on a request's tools that common providers set.
+FALLBACK_TOOL_LIMIT = 128
 # Without a limit the provider declares, at most this many MCP tools go with every request: with
-# the engine's own tools that stays within 128 tools, the smallest limit common providers set. The
-# schema budget keeps those tools' definitions to a bounded share of the context.
+# the engine's own tools that stays within that limit. The schema budget keeps those tools'
+# definitions to a bounded share of the context.
 FALLBACK_UP_FRONT_MCP_TOOLS = 64
 FALLBACK_UP_FRONT_SCHEMA_CHARS = 120_000
 # The general assistant receives a broad catalog before it knows the person's
@@ -292,6 +298,7 @@ _OWL_AGENT_PRIORITY = (
     "trigger",
     "assignment_status",
     "attach_file",
+    "request_sign_in",
     "generate_image",
     "edit_image",
     "generate_video",
@@ -306,6 +313,9 @@ TOOL_SCHEMAS_WINDOW_SHARE = 4
 # What the tools of earlier searches may take of every request, beside a new result's own, when the
 # session sets no budget for its schemas.
 LOADED_SCHEMA_TOKENS = 2_000
+# The most found tools a session keeps where each joined the conversation. There an unused one costs
+# little, while taking one out makes the provider read everything after it again.
+JOINED_TOOLS_MAX = 40
 # The most tools a turn adds to the session's own: the four memory tools and the tool that binds
 # a turn's deliverables (agent/turn/core.py).
 TURN_ADDED_MAX_TOOLS = 5
@@ -671,7 +681,15 @@ def install_tool_discovery(
         ]
         unknown = [name for name in names if name not in connected and name not in available]
         if unknown:
-            raise ValueError("Unknown or unavailable connected tool names: " + ", ".join(unknown))
+            # A model that asks for a name there is none of means a tool that does exist: told
+            # only that the name is unknown, it guesses the next one.
+            usable = {**_offered(current, connected), **connected}
+            near = _named_by(" ".join(unknown), usable, owl=compact_owl_catalog)[:limit]
+            raise ValueError(
+                "Unknown or unavailable connected tool names: "
+                + ", ".join(unknown)
+                + (f". Tools with similar names: {', '.join(near)}" if near else "")
+            )
         if names:
             matches = [name for name in dict.fromkeys(names) if name in connected]
         else:
@@ -691,8 +709,13 @@ def install_tool_discovery(
         selected = matches[offset : offset + limit]
         changed = False
         unloaded: list[str] = []
+        paging = page_schemas
+        if paging and state.get("joining"):
+            others = 1 + len(_offered(current, connected))
+            most = min(JOINED_TOOLS_MAX, (declared_tool_limit or FALLBACK_TOOL_LIMIT) - others)
+            paging = len({*selected, *state["recent"]}) > most
         # An empty result, or asking only for tools already offered, changes nothing loaded before.
-        if page_schemas and selected:
+        if paging and selected:
             # Tools found earlier stay: a model that looks up one more is still working with
             # them, and one that lost the tool it needs calls a wrong one instead. The oldest
             # make room, so repeated searches stay within this route's limit. Handlers remain
@@ -712,6 +735,8 @@ def install_tool_discovery(
                 connected[name].metadata["schema_loaded"] = False
                 changed = True
             state["recent"] = kept
+        elif selected:
+            state["recent"] = list(dict.fromkeys([*selected, *state["recent"]]))
         for name in selected:
             if not connected[name].metadata["schema_loaded"]:
                 connected[name].metadata["schema_loaded"] = True

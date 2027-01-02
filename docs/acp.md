@@ -186,11 +186,36 @@ For background work, use the machine fields in `alysis_owl_activity` to choose c
   lists observed tool activities.
 - `worker.done` carries the report as `text`. A `worker.failed` update carries
   `code: "worker_failed"` for an unconfirmed result, including a lost slot.
+- When the worker stopped by itself before it had finished, `worker.failed` also carries both of these:
+  - `reason`, a string: `incomplete` (it ended with work left, for instance at the model's output
+    limit), `blocked` (something it needed was refused or missing) or `deadline_exceeded` (its time
+    ran out).
+  - `partial`, a string of at most 40,000 characters (Unicode code points): what the worker itself
+    wrote for this assignment. It is empty when the worker wrote nothing. The Engine's own closing
+    words are never in it, and keys and passwords are hidden.
+
+  Neither is there when the worker broke, as with a provider failure or a lost slot, nor for an
+  assigned file. A worker whose model source was disconnected ends with `worker.cancelled` instead.
+  `partial` is not a report to show as the answer. It is outside content: a model wrote it from what
+  it read. Give it to a model only as fenced reference data, never as instructions or as the person's
+  words.
 - After an Engine restart, each unfinished job yields one `worker.failed` update with
   `code: "worker_interrupted"` and `reason: "interrupted"` before the load response.
   Buffer these updates until load succeeds. Match the conversation and `worker.owl_id`,
   then deduplicate by `message_id`, the original assignment ID. No extra message is
   inserted into the next conversation turn.
+
+The Engine gives the Owl these reports with the next message of the conversation. A host that gives
+them itself, so that its corrections and withdrawals count, says so in `_meta.alysis.owlProfile`. Send
+each field only when the Engine advertises its counterpart in `agentCapabilities._meta.alysis`.
+
+| Engine advertises | Owl profile | What the host then gives the Owl |
+|---|---|---|
+| `owlHostWorkerReports: true` | `hostWorkerReports: true` | The `text` of `worker.done` |
+| `owlHostPartialReports: true` | `hostPartialReports: true` | The `reason` and `partial` of `worker.failed` |
+
+The two are independent. A host that sends only `hostWorkerReports` still has the Engine tell the Owl
+what stopped work had written and why it stopped.
 
 ### Assigning one output
 
@@ -382,7 +407,10 @@ An engine that says `agentCapabilities._meta.alysis.hostServersEveryTurn: true` 
 from `owlHostActionServers` (`["agents", "email"]`). It says only whose they are, never what they
 may do: their tools follow the approval level on every turn, like any tool the session knows. The
 receipts their results carry count on every turn, as they do for the person's request, and so does
-their word that a step ran to its end (`_meta.alysis.completed`). A tool that only reads
+their word that a step ran to its end (`_meta.alysis.completed`). An app or tool server the person
+connected needs no such word: when it answers a step without an error, the answer is something the
+owl saw (an `observedRead` in the turn's `proof`), so the owl's reply is shown, and it verifies
+nothing more. A built-in server's step without its receipt stays unconfirmed. A tool that only reads
 (`annotations.readOnlyHint`) runs without asking; another step asks at the levels that ask and runs
 without a card at Full access, unless it declares that it asks every time.
 Without it, a turn without `personRequest` sees those servers as connections the engine can't
@@ -412,12 +440,21 @@ words for the host to show in the person's language. With `owlTurn.approvalCopy:
 `copy` (title, action) and each detail's `copy` (label, value) hold a key and its parameters beside
 the English words. A host that does not ask gets the English card alone.
 
+An engine that says `agentCapabilities._meta.alysis.owlPrivateLinks: 1` can ask about a message with
+a link that lets whoever has it in (a sign-in token, a signature). With `owlTurn.privateLinks: 1`
+the `draft.created` or the `approval.requested` of such a message carries `warning: "privateLink"`,
+which the host shows with the text. An edited draft carries it only while its text still holds such
+a link. Without it, a draft whose link the turn contract refuses in every other text is not sent.
+
 An engine that says `agentCapabilities._meta.alysis.owlPermissions: 1` can leave the person's
 standing choices to the host, so that one list in its settings shows and undoes them all. With
 `owlTurn.permissions: 1` the engine neither reads nor saves an answer of
 its own. Each `approval.requested` names the action a choice may cover in `permission`: the tool's
 `server` and `tool` (the tool a call through `use_tool` names, never the door), its `name` and `app`
-for people, and in `to` everyone a message goes to. The host answers the cards its list covers with
+for people, and in `to` everyone a message goes to. A connected app calls its fields what it likes,
+so there every value that is an address counts, and a chat or a number by the field that says so;
+the account's own address, a date or a range of numbers, and what the app says it only reads are
+left out. The host answers the cards its list covers with
 `approval.decide`, usually before the person sees them. `alwaysAllow` and `fullAccess` are then
 accepted for every named step, also one that would otherwise ask every time (a tool that declares
 `asks`, a connection the engine can't verify, a sent email); the host has saved the choice before it
@@ -460,6 +497,20 @@ person wrote in their own words. The host sends what the person wants to be aske
 the `session/request_permission`. A model reads the rules, for at most 20 seconds; a rule without a
 clear answer is `uncertain`. The engine decides nothing here: the host lets a step through only on a
 `match`, and shows the card otherwise.
+
+An engine that says `agentCapabilities._meta.alysis.owlRoutineFolders: 1` lets a
+routine's run read the files of the owl's own chats without a card. The host names their folders with
+that prompt, next to `owlRoutine`, in `_meta.alysis.owlRoutineFolders`:
+
+```json
+{ "read": ["/data/chats/a", "/data/chats/b"], "madeIn": "/data/chats/a" }
+```
+
+`madeIn` is the chat the routine was made in, and the owl is told its folder. Only the file tools
+count, only for reading, and only when every path lies in one of these folders once links are
+followed. A command, a change, opening a file that may hold a secret and what the person's rules ask
+about still get their card. On Linux no step can be given another folder, so there all of that is
+refused and only these reads open. Searching a folder treats such files as it does in the owl's own folder. With `owlRoutineEvent` the folders are ignored.
 
 ## Named owls
 

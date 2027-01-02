@@ -288,6 +288,7 @@ def make_llm_client(
                 route_identity=route_identity,
                 stream_no_progress_timeout_s=cfg.llm_stream_no_progress_timeout_s,
                 inflight_deadline_grace_s=(cfg.subagent_orchestration.inflight_deadline_grace_s),
+                supports_prompt_parts=cache_policy.supports_prompt_parts,
             ),
             reasoning_trace_capability,
         )

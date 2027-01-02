@@ -82,6 +82,7 @@ class MutationPathClassification:
     reason: str
     tracked: bool | None = None
     existed_before: bool | None = None
+    moved_to: str | None = None
 
     @property
     def is_material(self) -> bool:
@@ -94,6 +95,7 @@ class MutationPathClassification:
             "reason": self.reason,
             "tracked": self.tracked,
             "existed_before": self.existed_before,
+            **({"moved_to": self.moved_to} if self.moved_to else {}),
         }
 
 

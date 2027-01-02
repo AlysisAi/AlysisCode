@@ -542,6 +542,28 @@ def test_auto_mode_fs_delete_requires_approval_when_not_yes(tmp_path: Path) -> N
     assert surface.requests[0].files == ["old.txt"]
 
 
+def test_nobody_is_asked_about_a_call_the_tool_cannot_take(tmp_path: Path) -> None:
+    binding, client = _make_mcp_binding()
+    surface = _RecordingSurface(allow=True)
+    tool = _build_tools(
+        tmp_path,
+        mode="review",
+        non_interactive=False,
+        surface=surface,
+        yes=False,
+        mcp_manager=_DummyMcpManager(replace(binding, needed_arguments=("ενέργεια",))),
+    )["mcp__alpha__echo"]
+
+    with pytest.raises(AgentRuntimeError, match="lacks what the tool requires: ενέργεια"):
+        tool.run({"text": "hi"})
+    assert surface.requests == []
+    assert client.called is False
+
+    tool.run({"ενέργεια": "append"})
+    assert len(surface.requests) == 1
+    assert client.called is True
+
+
 def test_mcp_tool_binding_rejects_readonly_session_mode_before_server_call() -> None:
     binding, client = _make_mcp_binding(session_mode="readonly")
 
@@ -772,6 +794,21 @@ def test_model_facing_descriptions_honor_declared_family_limits(
     assert mcp_tool.metadata["model_description_max_chars"] == 1000  # type: ignore[attr-defined]
     mcp_payload = mcp_tool.as_openai_tool()  # type: ignore[attr-defined]
     assert 800 < len(mcp_payload["function"]["description"]) <= 1000
+
+
+def test_a_hosts_own_tool_keeps_the_end_of_a_longer_description(tmp_path: Path) -> None:
+    # The owls' server says at the end of its command tool what a command must never hold.
+    binding, client = _make_mcp_binding()
+    last = "Ποτέ κωδικούς σε εντολή."
+    binding = replace(binding, description="Runs a command. " + "detail " * 160 + last)
+    manager = _DummyMcpManager(binding)
+    for up_front in (True, False):
+        manager.active_servers = (SimpleNamespace(id="alpha", schemas_up_front=up_front),)
+        tools = _build_tools(
+            tmp_path, mode="auto", runtime_kind=RuntimeKind.INTERACTIVE_CHAT, mcp_manager=manager
+        )
+        shown = tools["mcp__alpha__echo"].as_openai_tool()["function"]["description"]  # type: ignore[attr-defined]
+        assert shown.endswith(last) is up_front
 
 
 def test_build_tools_scope_restricted_session_excludes_custom_tools(

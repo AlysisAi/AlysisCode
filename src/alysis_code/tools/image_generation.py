@@ -30,6 +30,7 @@ from ..llm.managed_gateway_tls import managed_pictures_trust
 from ..profiles import get_active_profile, resolve_effective_base_url
 from ..project_folders import containing_root
 from ..provider_url import is_alysis_gateway_url
+from .picture_notes import without_notes
 
 _OUTPUT_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 # The sizes the image request takes: square, landscape and portrait, or the provider's choice.
@@ -503,8 +504,9 @@ def read_source_image(root: Path, path: str, *, max_bytes: int) -> bytes:
 def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str, str, bytes]:
     """A picture to edit as the image service takes it: its extension, media type and bytes.
 
-    A picture the service can take goes as it is. Any other one a person can see, such as a
-    phone's photo in full resolution or lying on its side, or a GIF, is drawn again into one.
+    A picture the service can take goes as it is, without its notes: where a photo was taken is
+    nothing the service needs. Any other one a person can see, such as a phone's photo in full
+    resolution or lying on its side, or a GIF, is drawn again into one, which has no notes.
     """
     if not isinstance(data, bytes) or not data:
         raise ImageGenerationError("The picture to edit is empty")
@@ -531,6 +533,9 @@ def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str,
             ):
                 return _redrawn_source(opened, max_bytes=max_bytes, max_pixels=max_pixels)
             opened.load()
+            sent = without_notes(data)
+            if sent is None:
+                return _redrawn_source(opened, max_bytes=max_bytes, max_pixels=max_pixels)
     except ImageGenerationError:
         raise
     except (
@@ -542,7 +547,7 @@ def _source_image(data: bytes, *, max_bytes: int, max_pixels: int) -> tuple[str,
     ) as exc:
         raise ImageGenerationError("The picture to edit is not a readable image") from exc
     extension, mime_type = _SOURCE_FORMATS[image_format]
-    return extension, mime_type, data
+    return extension, mime_type, sent
 
 
 def _turn_upright(opened: Any) -> Any:

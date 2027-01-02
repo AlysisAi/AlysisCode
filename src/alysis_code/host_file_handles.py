@@ -291,6 +291,13 @@ class FileAction:
                 handle, opened = _windows_open(path, directory=False)
             except (FileNotFoundError, NotADirectoryError):
                 return
+            except PermissionError:
+                # Windows answers the same for a folder opened as a file. A folder is held as
+                # one, and the tool says what it is.
+                if not path.is_dir():
+                    raise
+                self.pin(path, leaf=True)
+                return
             try:
                 self.policy.guard_opened_read(opened)
             except BaseException:

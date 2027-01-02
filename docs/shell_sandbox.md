@@ -219,6 +219,22 @@ This covers only the engine's own file worker. Commands that a person or a model
 need a sandbox of their own and are refused without one. The variable changes nothing where
 Bubblewrap can start.
 
+#### In a machine with a closed network
+
+With `ALYSIS_SHELL_SANDBOX_NETWORK=on` a person decides about every command whose effects
+can't be read from its text, because it could change something on another computer. Some
+launchers run the engine in a machine whose network lets nothing out, for example one that only
+passes downloads from package sites on. Such a launcher sets
+`ALYSIS_SHELL_SANDBOX_NETWORK_ENDS_HERE=1` in the engine's environment. Commands in Bubblewrap
+then keep that network, and the approval rules and the system call filter are those of a command
+without one. A project, a model or a saved setting can't set it.
+
+The engine can't check this from inside. Set it only where uploads, messages and pushes are
+impossible for the whole machine, and where it runs no service that commands must not use: they
+share its network, so they also reach what listens on `localhost`, such as a database or
+`alysis server`. It is meant for a machine that is made for one job. It has no effect on macOS
+and Windows.
+
 ### macOS Seatbelt
 
 Seatbelt uses `/usr/bin/sandbox-exec`; nothing needs to be installed. Shell commands,
@@ -248,6 +264,11 @@ requests never silently fall back to unsandboxed host execution.
 
 With local-preview access disabled, network-off blocks loopback as well as external
 IP traffic. An explicit local-preview grant permits loopback clients and listeners.
+`verify_run` never has that grant: a check that was refused a local port carries
+`local_port_refused` in its result, stays unpassed, and can run again through `shell_run`
+with `permissions.local_preview`. On Windows a connection to a server outside the sandbox
+times out instead. It carries the same mark only when Alysis itself is connected to that port,
+so a server that is missing stays the failure it is.
 This is
 filesystem/process containment, not a VM or complete isolation from host services.
 Run `alysis sandbox doctor --smoke` to verify native readiness on the current Mac.

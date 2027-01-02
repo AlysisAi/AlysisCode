@@ -846,6 +846,7 @@ def test_shell_scoped_runner_never_changes_following_command(access, monkeypatch
     # Only shell_run sends a Git command to the Git job.
     background = tools["shell_background"].parameters["properties"]["permissions"]["properties"]
     assert "git_metadata" not in background and "network" in background
+    assert "read_files" in permissions and "read_files" in background
     assert "sandbox_permissions" in tools
     assert tools["sandbox_permissions"].run({"action": "list"}) == {"session": None, "profiles": {}}
     tools["shell_run"].run({"cmd": "echo scoped", "permissions": {"network": True}})
@@ -1339,12 +1340,12 @@ def test_a_card_for_a_file_outside_the_project_names_that_file(
 
     review, _ = tools("review")
     review["fs_read"].run({"path": str(outside / ".env")})
-    review["fs_write"].run({"path": str(outside / "notes.txt"), "content": "new", "force": True})
-    # A rule about deleting keeps the deletion's own card beside the one for its folder.
+    # A rule about writing or deleting keeps the step's own card beside the one for its folder.
     with monkeypatch.context() as patch:
-        rule = StandingApproval("ask_person", "rule")
-        patch.setattr(
-            surface, "standing_approval", lambda r: rule if r.kind == "fs_delete" else None
+        rule, own = StandingApproval("ask_person", "rule"), {"fs_write", "fs_delete"}
+        patch.setattr(surface, "standing_approval", lambda r: rule if r.kind in own else None)
+        review["fs_write"].run(
+            {"path": str(outside / "notes.txt"), "content": "new", "force": True}
         )
         review["fs_delete"].run({"path": str(outside / "alt" / "brief.txt")})
     review["fs_delete"].run({"path": "alt/brief.txt"})

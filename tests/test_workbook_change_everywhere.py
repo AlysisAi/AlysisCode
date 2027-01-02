@@ -68,14 +68,20 @@ def test_it_goes_with_other_changes_and_keeps_to_one_sheet(book):
     assert "Müller" in new["Σημειώσεις"]["B7"].value
 
 
-def test_a_cell_that_loses_its_bold_word_is_named(tmp_path):
+def test_a_cell_with_a_bold_word_keeps_it_bold(tmp_path):
     with xlsxwriter.Workbook(tmp_path / "λίστα.xlsx") as made:
         bold = made.add_format({"bold": True})
         made.add_worksheet("Φ").write_rich_string("B7", "Bei ", bold, "Müller", " klingeln")
     result = _edit(tmp_path, [{"find": "Müller", "replace": "Meier"}])
     assert load_workbook(tmp_path / "νέο.xlsx")["Φ"]["B7"].value == "Bei Meier klingeln"
+    book = load_workbook(tmp_path / "νέο.xlsx", rich_text=True)
+    assert [
+        (str(piece), bool(getattr(getattr(piece, "font", None), "b", False)))
+        for piece in book["Φ"]["B7"].value
+    ] == [("Bei ", False), ("Meier", True), (" klingeln", False)]
     [change] = result["details"]["replaced_everywhere"]
-    assert change["cells_now_in_one_look"] == ["Φ!B7"]
+    assert change == {"find": "Müller", "cells": 1}
+    assert "looks_lost" not in result["details"]
 
 
 @pytest.mark.parametrize(

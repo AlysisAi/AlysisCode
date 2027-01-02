@@ -125,6 +125,10 @@ class LinuxBrowserComputer:
                 xserver = subprocess.Popen(
                     [
                         "/usr/bin/Xvfb",
+                        # The display must outlive its first clients: without -noreset it
+                        # resets whenever its last client leaves, and drops one that is just
+                        # connecting.
+                        "-noreset",
                         "-displayfd",
                         str(write_fd),
                         "-screen",

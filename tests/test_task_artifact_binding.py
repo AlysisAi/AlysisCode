@@ -421,9 +421,110 @@ def test_conflicting_roles_and_traversal_remain_unresolved(tmp_path):
                 binding("result.txt", instruction, "preservation_target"),
             ],
         )
-    instruction = 'Write "../outside".'
+    # Behind a folder, which may be a link, a step up names no exact place.
+    instruction = 'Write "docs/../../outside".'
     with pytest.raises(ValueError, match="traversal"):
-        interpret(tmp_path, instruction, [binding("../outside", instruction)])
+        interpret(tmp_path, instruction, [binding("docs/../../outside", instruction)])
+
+
+def _bound(root, instruction, name, directory="", **options):
+    refs = bind_path_interpretation(
+        root=root,
+        instruction=instruction,
+        prior_refs=[],
+        arguments={
+            "paths": [binding(name, "", "existing_input", directory, path_base="active_workdir")]
+        },
+        **options,
+    )
+    return refs[0].path_kind.value, refs[0].absolute_path, refs[0].workspace_relative_path
+
+
+@pytest.mark.parametrize(
+    ("name", "directory"),
+    [
+        ("../άλλος φάκελος/σημειώσεις.txt", ""),
+        ("σημειώσεις.txt", "../άλλος φάκελος"),
+        ("{beside}/άλλος φάκελος/σημειώσεις.txt", ""),
+    ],
+)
+def test_a_file_beside_the_project_is_the_place_its_dots_lead_to(tmp_path, name, directory):
+    root = tmp_path / "έργο"
+    root.mkdir()
+    place = (tmp_path.resolve() / "άλλος φάκελος/σημειώσεις.txt").as_posix()
+    instruction = "Διάβασε το «../άλλος φάκελος/σημειώσεις.txt» και πες μου τι λέει."
+    name = name.format(beside=tmp_path)
+    assert _bound(root, instruction, name, directory) == ("ABSOLUTE_EXTERNAL", place, "")
+
+
+@pytest.mark.parametrize(
+    ("name", "directory"),
+    [
+        (r"..\Übriger Ordner\notes.txt", ""),
+        ("../Übriger Ordner/notes.txt", ""),
+        ("notes.txt", r"..\Übriger Ordner"),
+        (r"C:\Users\Ada\Übriger Ordner\notes.txt", ""),
+    ],
+)
+def test_a_windows_path_with_dots_is_the_same_place_in_either_spelling(name, directory):
+    instruction = r'Was steht in "..\Übriger Ordner\notes.txt"?'
+    place = "C:/Users/Ada/Übriger Ordner/notes.txt"
+    root = Path("C:/Users/Ada/Projekt")
+    assert _bound(root, instruction, name, directory) == ("ABSOLUTE_EXTERNAL", place, "")
+
+
+def test_dots_start_from_the_folder_the_task_works_in(tmp_path):
+    (tmp_path / "app").mkdir()
+    place = (tmp_path / "README.md").resolve().as_posix()
+    inside = _bound(tmp_path, "Read ../README.md.", "../README.md", working_directory="app")
+    assert inside == ("ABSOLUTE_WITHIN_WORKSPACE", place, "README.md")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../../secret.txt", "secret.txt", "../secret.txt", "{beside}/secret.txt", "/secret.txt"],
+)
+def test_only_the_place_the_person_wrote_is_accepted(tmp_path, name):
+    root = tmp_path / "project"
+    root.mkdir()
+    with pytest.raises(ValueError, match="verbatim"):
+        _bound(root, "Read ../other/secret.txt.", name.format(beside=tmp_path))
+
+
+@pytest.mark.parametrize("windows", [False, True])
+@pytest.mark.parametrize("directory", ["..", "../", "..\\", "../..", "{parent}"])
+@pytest.mark.parametrize(
+    "instruction",
+    [
+        "Hmm ... read notes.txt",
+        "Read notes.txt .. please",
+        "Λοιπόν.. διάβασε το notes.txt",
+        "Read ../../ notes.txt ..\\ ../",
+    ],
+)
+def test_dots_that_stand_alone_are_no_folder(tmp_path, instruction, directory, windows):
+    root = Path("C:/Users/Ada/Projekt") if windows else tmp_path / "έργο"
+    parent = "C:\\Users\\Ada" if windows else str(tmp_path)
+    with pytest.raises(ValueError):
+        _bound(root, instruction, "notes.txt", directory.format(parent=parent))
+    with pytest.raises(ValueError):
+        _bound(root, instruction, directory.format(parent=parent))
+
+
+@pytest.mark.parametrize("directory", ["..", "{parent}"])
+def test_a_new_file_goes_beside_one_that_is_written_with_its_dots(tmp_path, directory):
+    root = tmp_path / "έργο"
+    root.mkdir()
+    place = (tmp_path.resolve() / "νέο.docx").as_posix()
+    instruction = "Φτιάξε το νέο.docx δίπλα στο ../παλιό.docx."
+    bound = _bound(root, instruction, "νέο.docx", directory.format(parent=tmp_path))
+    assert bound == ("ABSOLUTE_EXTERNAL", place, "")
+
+
+def test_dots_above_the_top_folder_name_nothing():
+    written = "../" * 9 + "notes.txt"
+    with pytest.raises(ValueError, match="above the top folder"):
+        _bound(Path("C:/work"), f'Read "{written}".', written)
 
 
 def test_absolute_path_plus_directory_is_not_reinterpreted(tmp_path):

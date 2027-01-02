@@ -257,6 +257,21 @@ def test_a_file_that_cannot_be_held_is_read_every_time(tmp_path, full_checks, mo
     assert windows_toolchain._checked_git is None
 
 
+def test_files_are_opened_side_by_side(tmp_path, full_checks, monkeypatch):
+    files = _files_in(tmp_path)
+    hold = windows_toolchain._open_unwritable
+    # Passes only while every file is being opened at the same moment.
+    together = Barrier(len(files), timeout=10)
+
+    def opened(path):
+        together.wait()
+        return hold(path)
+
+    monkeypatch.setattr(windows_toolchain, "_open_unwritable", opened)
+    windows_toolchain._admit_bundled_git_files(tmp_path, files)
+    assert set(windows_toolchain._checked_git._held) == set(files)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Only Windows can keep a file unwritable")
 def test_windows_keeps_held_files_unwritable_by_every_name(tmp_path, full_checks):
     files = _files_in(tmp_path)

@@ -166,6 +166,21 @@ def _literal(value: Any, *, label: str, allow_empty: bool = False, multiline: bo
     return value
 
 
+def _leading_steps_up(parts: tuple[str, ...]) -> int:
+    return next((index for index, part in enumerate(parts) if part != ".."), len(parts))
+
+
+def _place_beside(base: Path, path: str) -> str:
+    """The full path of a relative one that starts with "..", seen from ``base``."""
+    parts = PurePosixPath(path).parts
+    up = _leading_steps_up(parts)
+    windows = PureWindowsPath(str(base))
+    start = windows if windows.drive else PurePosixPath(base.expanduser().resolve())
+    if up > len(start.parents):
+        raise ValueError("The path leads above the top folder")
+    return start.parents[up - 1].joinpath(*parts[up:]).as_posix()
+
+
 def _compose(name: str, directory: str) -> str:
     # Select lexical path semantics from the literal, not this host's OS.
     windows = bool(
@@ -177,7 +192,12 @@ def _compose(name: str, directory: str) -> str:
         path_type(directory).drive and not path_type(directory).is_absolute()
     ):
         raise ValueError("Drive-relative locations do not identify an exact directory")
-    if ".." in leaf.parts or ".." in path_type(directory).parts:
+    # "../other/notes.txt" names one place beside the project. A step up behind a folder or a
+    # drive may start from where a link leads, so that spelling names no exact place.
+    parts = (*path_type(directory).parts, *leaf.parts)
+    # Dots alone name none either: they may be an ellipsis.
+    steps_up = _leading_steps_up(parts)
+    if ".." in parts[steps_up:] or 0 < steps_up == len(parts):
         raise ValueError("Parent traversal requires an unambiguous explicit path")
     if directory and (leaf.is_absolute() or leaf.anchor or leaf.drive):
         raise ValueError("An absolute or drive-qualified name cannot also have a directory")
@@ -266,29 +286,35 @@ def _folder_of_a_written_file(text: str, directory: str) -> bool:
 
 
 def _components_in(text: str, name: str, directory: str) -> bool:
+    # Dots alone may be an ellipsis: they are a folder only where a name follows them.
+    only_up = set(PurePosixPath(directory.replace("\\", "/")).parts) == {".."}
     joined = _joined_literal(name, directory)
     return (bool(directory) and _complete_literal(text, joined)) or (
         _complete_literal(text, name)
         and (
             not directory
-            or _complete_literal(text, directory)
+            or (not only_up and _complete_literal(text, directory))
             or _folder_of_a_written_file(text, directory)
         )
     )
 
 
 def _workspace_spellings(value: str, root: Path) -> tuple[str, ...]:
-    """An absolute spelling may only project the trusted workspace prefix.
+    """An absolute spelling may only project the trusted workspace prefix, or name the same place
+    beside the workspace that the user wrote with "..". With a Windows workspace either slash
+    spells the same path.
 
     This is lexical identity, not filesystem access or basename extraction.
     The resulting complete relative spelling must still occur in user text.
     """
     path_type = PureWindowsPath if PureWindowsPath(str(root)).drive else PurePosixPath
     path, workspace = path_type(value), path_type(str(root))
+    if path_type is PureWindowsPath and not path.anchor:
+        return tuple(dict.fromkeys((value, value.replace("/", "\\"), value.replace("\\", "/"))))
     if not path.is_absolute() or not workspace.is_absolute() or ".." in path.parts:
         return (value,)
     try:
-        relative = path.relative_to(workspace)
+        relative = path.relative_to(workspace, walk_up=True)
     except ValueError:
         return (value,)
     if not relative.parts:
@@ -738,10 +764,13 @@ def bind_path_interpretation(
             path_base == "active_workdir"
             and working_directory != "."
             and not (PurePosixPath(path).is_absolute() or PureWindowsPath(path).drive)
+            and not _leading_steps_up(PurePosixPath(path).parts)
         ):
             path = (
                 PurePosixPath(working_directory) / PurePosixPath(path.replace("\\", "/"))
             ).as_posix()
+        if _leading_steps_up(PurePosixPath(path).parts):
+            path = _place_beside(literal_root, path)
         ref = _resolve_acceptance_path(root=root, raw_text=path, role=role, clause=context)
         if ref is None or ref.path_kind == AcceptancePathKind.UNRESOLVED:
             raise ValueError("The supplied components do not resolve to an exact path")

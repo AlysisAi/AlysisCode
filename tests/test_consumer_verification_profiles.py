@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -10,6 +11,7 @@ import threading
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -245,6 +247,59 @@ def test_consumer_tool_preserves_readonly_and_sensitive_read_denial(tmp_path, mo
         session.close()
 
 
+def test_the_rules_see_behind_a_setting_that_a_windows_shell_is_given(tmp_path, monkeypatch):
+    """`NAME=value program` runs there only in another spelling, and the rules read that one too."""
+    from alysis_code import verify_gate
+    from alysis_code.agent import tools_assembly
+    from alysis_code.agent.errors import AgentRuntimeError
+    from alysis_code.agent_loop import create_session
+    from alysis_code.policy import PolicyDecision
+
+    ran = []
+    for module in (verify_gate, tools_assembly):
+        monkeypatch.setattr(module, "verification_dialect", lambda cfg: "powershell")
+    monkeypatch.setattr(
+        verify_gate.HostShellRunner,
+        "run",
+        lambda self, **kw: (
+            ran.append(kw["cmd"]) or subprocess.CompletedProcess(kw["cmd"], 0, "1 passed\n", "")
+        ),
+    )
+    cfg = AppConfig(model="test-model")
+    cfg.extra_fields = {"verify_sandbox": {"mode": "off"}, "shell_sandbox": {"mode": "off"}}
+    session = create_session(
+        cfg=cfg,
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=1,
+        no_log=True,
+        api_key_override="test",
+        non_interactive=True,
+        session_log_dir_override=tmp_path / "sessions",
+    )
+    monkeypatch.setattr(
+        "alysis_code.command_review_rules.github_write_reason", lambda *args, **kwargs: None
+    )
+    # A program known to check, with words that the rules refuse only once they see its name.
+    monkeypatch.setattr(
+        tools_assembly,
+        "evaluate_shell_command",
+        lambda command, *, dialect=None: PolicyDecision(
+            allowed=not command.startswith("pytest größe"), needs_confirm=False, reason="refused"
+        ),
+    )
+    try:
+        verify = session.tools["verify_run"]
+        with pytest.raises(AgentRuntimeError, match="refused"):
+            verify.run({"commands": ["A=1 pytest größe.py"]})
+        assert not ran
+        verify.run({"commands": ["A=1 pytest preis.py"]})
+        assert ran == ["$env:A='1'; & 'pytest' 'preis.py'"]
+    finally:
+        session.close()
+
+
 def test_library_imports_only_staged_artifact_from_fresh_context(tmp_path, monkeypatch):
     (tmp_path / "product.py").write_text("answer = 7\n", encoding="utf-8")
     poison = tmp_path / "unstaged"
@@ -350,7 +405,7 @@ from pathlib import Path
 rank = int(os.environ['ALYSIS_CONSUMER_RANK'])
 world = int(os.environ['ALYSIS_CONSUMER_WORLD_SIZE'])
 Path(f'rank-{rank}.json').write_text(json.dumps({'rank': rank, 'value': rank + 1}))
-deadline = time.monotonic() + 3
+deadline = time.monotonic() + 30
 while len(list(Path('.').glob('rank-*.json'))) < world:
     assert time.monotonic() < deadline, 'other worker never executed'
     time.sleep(0.02)
@@ -759,3 +814,228 @@ def test_consumer_cannot_rewrite_runtime_probe_and_claim_a_pass(tmp_path):
     )
     assert not result["profile_passed"]
     assert result["consumer_profile_report"]["runtime_metadata_unchanged"] is False
+
+
+# ---- the shell of the Windows sandbox -----------------------------------------
+
+
+def _powershell() -> str | None:
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
+class _PowerShellRunner:
+    """Runs a command as the Windows sandbox does: in PowerShell."""
+
+    def __init__(self) -> None:
+        self.commands: list[str] = []
+
+    def run(self, *, root, cwd, cmd, timeout_s, cancel_check=None):
+        self.commands.append(cmd)
+        return subprocess.run(
+            [_powershell(), "-NoProfile", "-NonInteractive", "-Command", cmd],
+            cwd=cwd,
+            capture_output=True,
+            encoding="utf-8",
+            stdin=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+
+
+@pytest.fixture
+def in_the_windows_sandbox(monkeypatch):
+    """Checks go to the shell they go to in the Windows sandbox, where no python3 exists."""
+    runner = _PowerShellRunner()
+    for module in ("consumer_verification", "verify_gate"):
+        monkeypatch.setattr(f"alysis_code.{module}.verification_dialect", lambda cfg: "powershell")
+    monkeypatch.setattr("alysis_code.verify_gate.HostShellRunner", lambda **kwargs: runner)
+    return runner
+
+
+def _names_a_python3(command: str) -> bool:
+    return "python3" in command or sys.executable in command
+
+
+def test_a_check_in_the_windows_sandbox_is_the_command_itself(
+    tmp_path, monkeypatch, in_the_windows_sandbox
+):
+    ran = []
+
+    def run(*, root, cwd, cmd, timeout_s, cancel_check=None):
+        ran.append((cmd, cwd))
+        (Path(cwd) / re.search(r"-LiteralPath '([^']+)'", cmd)[1]).touch()
+        return subprocess.CompletedProcess(cmd, 0, "consumer import completed\n", "")
+
+    monkeypatch.setattr(in_the_windows_sandbox, "run", run)
+    (tmp_path / "preis_größe.py").write_text("x = 1\n", encoding="utf-8")
+    written = "Get-ChildItem *.py | ForEach-Object { $_.Name }; if ($?) { 'ok' }"
+    result = run_profile(
+        tmp_path,
+        {
+            "profile": "library",
+            "artifacts": ["preis_größe.py"],
+            "python_module": "preis_größe",
+            "checks": [{"name": "names", "command": written}],
+        },
+    )
+
+    assert result["profile_passed"], result
+    (names, stage), (imported, _) = ran
+    # One line in front and one behind, and the command as it was written between them: no pattern
+    # filled in, nothing quoted.
+    assert names.split("\n")[1:-1] == [written]
+    assert imported.split("\n")[1:-1] == ["& 'python' '.consumer-import.py'"]
+    assert not any(_names_a_python3(command) for command, _ in ran)
+    prepared = names.split("\n", 1)[0]
+    assert "$env:PYTHONPATH=$null" in prepared
+    assert f"$env:npm_config_cache='{Path(stage) / '.consumer-cache' / '0' / 'npm'}'" in prepared
+
+
+@pytest.mark.skipif(_powershell() is None, reason="needs PowerShell")
+def test_checks_really_run_in_powershell(tmp_path, monkeypatch, in_the_windows_sandbox):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "elsewhere"))
+    (tmp_path / "Größe.txt").write_text("42", encoding="utf-8")
+    result = run_profile(
+        tmp_path,
+        {
+            "profile": "cli",
+            "artifacts": ["Größe.txt"],
+            "checks": [
+                {
+                    "name": "reads",
+                    "command": "$n = Get-Content 'Größe.txt'; \"value $n\"; "
+                    '"path [$env:PYTHONPATH] rank $env:ALYSIS_CONSUMER_RANK"',
+                    "stdout_contains": ["value 42", "path [] rank 0"],
+                },
+                {
+                    "name": "refuses",
+                    "kind": "negative",
+                    "command": "Get-Item 'nothing here' -ErrorAction Stop",
+                    "expected_exit": 1,
+                },
+            ],
+        },
+        timeout=60,
+    )
+    assert result["profile_passed"], result
+
+
+@pytest.mark.skipif(_powershell() is None, reason="needs PowerShell")
+def test_a_text_powershell_cannot_read_is_no_refused_input(tmp_path, in_the_windows_sandbox):
+    """It ends with the exit code 1 that a check of a refusal waits for."""
+    (tmp_path / "Größe.txt").write_text("42", encoding="utf-8")
+
+    def check(command):
+        result = run_profile(
+            tmp_path,
+            {
+                "profile": "cli",
+                "artifacts": ["Größe.txt"],
+                "checks": [
+                    {"name": "x", "kind": "negative", "command": command, "expected_exit": 1}
+                ],
+            },
+            timeout=60,
+        )
+        (receipt,) = result["consumer_profile_report"]["checks"]
+        return receipt["exit_code"], receipt["executed"], receipt["passed"]
+
+    assert check("if (1 { 'größer' }") == (1, False, False)
+    # A program that names such an error in its own words did run.
+    assert check("'ParserError: line 3'; exit 1") == (1, True, True)
+
+
+@pytest.mark.skipif(_powershell() is None, reason="needs PowerShell")
+def test_a_check_sees_the_exit_code_that_the_program_ended_with(tmp_path, in_the_windows_sandbox):
+    """PowerShell says 1 for each of them. A program that refuses an option mostly ends with 2."""
+    (tmp_path / "größe.py").write_text("import sys; sys.exit(int(sys.argv[1]))", encoding="utf-8")
+    python = f"& '{sys.executable}' 'größe.py'"
+    ends = {
+        f"{python} 2": 2,
+        f"{python} 5  # nothing found": 5,
+        f"{python} 0": 0,
+        f"{python} 2; 'and then went on'": 0,
+        f"{python} 2; if ($LASTEXITCODE -eq 2) {{ 'refused' }}": 0,
+        "Get-Item 'nothing here' -ErrorAction SilentlyContinue": 1,
+        "throw 'größer'": 1,
+        "exit 7": 7,
+    }
+    result = run_profile(
+        tmp_path,
+        {
+            "profile": "cli",
+            "artifacts": ["größe.py"],
+            "checks": [
+                {"name": command, "command": command, "expected_exit": code}
+                for command, code in ends.items()
+            ],
+        },
+        timeout=120,
+    )
+    receipts = result["consumer_profile_report"]["checks"]
+    assert {item["name"]: item["exit_code"] for item in receipts} == ends
+    assert result["profile_passed"], result
+
+
+@pytest.mark.parametrize(
+    ("mode", "backend", "expected"),
+    [
+        ("off", "windows-mxc", "cmd"),
+        ("strict", "windows-mxc", "powershell"),
+        ("strict", "windows-native", "powershell"),
+        ("strict", "host", "cmd"),
+        ("strict", None, "powershell"),
+    ],
+)
+def test_the_shell_of_a_check_is_the_one_its_runner_uses(monkeypatch, mode, backend, expected):
+    from alysis_code import verify_gate
+    from alysis_code.config import ConfigError
+
+    def select(settings):
+        if backend is None:
+            raise ConfigError("no sandbox")
+        return SimpleNamespace(backend=backend)
+
+    monkeypatch.setattr(verify_gate, "resolve_verify_sandbox_mode", lambda cfg: mode)
+    monkeypatch.setattr(verify_gate, "select_shell_sandbox_backend", select)
+    monkeypatch.setattr(verify_gate, "os", SimpleNamespace(**{**vars(os), "name": "nt"}))
+    assert verify_gate.verification_dialect(AppConfig(model="test")) == expected
+    monkeypatch.setattr(verify_gate, "os", SimpleNamespace(**{**vars(os), "name": "posix"}))
+    assert verify_gate.verification_dialect(AppConfig(model="test")) == "posix"
+
+
+@pytest.mark.parametrize("module", ["υπολογισμός", "größe.übung", "計算", "_x.y1"])
+def test_a_library_may_have_a_name_in_any_language(tmp_path, module):
+    from alysis_code.consumer_verification import validate_consumer_profile
+
+    path = tmp_path.joinpath(*module.split(".")).with_suffix(".py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("wert = 7\n", encoding="utf-8")
+    artifact = module.split(".")[0] + ("" if "." in module else ".py")
+    spec = {
+        "profile": "library",
+        "artifacts": [artifact],
+        "python_module": module,
+        "checks": [
+            {
+                "name": "x",
+                "command": f'"{sys.executable}" -c "from {module} import wert; print(wert)"',
+            }
+        ],
+    }
+    assert validate_consumer_profile(spec)["python_module"] == module
+    assert run_profile(tmp_path, spec)["profile_passed"]
+
+
+@pytest.mark.parametrize("module", ["", "a.", "1a", "a-b", "a b", "a;import os", "größe'"])
+def test_what_is_no_name_in_python_is_no_library(module):
+    from alysis_code.consumer_verification import validate_consumer_profile
+
+    spec = {
+        "profile": "library",
+        "artifacts": ["a.py"],
+        "python_module": module,
+        "checks": [{"name": "x", "command": "python x.py"}],
+    }
+    with pytest.raises(ValueError, match="module name"):
+        validate_consumer_profile(spec)

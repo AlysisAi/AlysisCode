@@ -30,6 +30,8 @@ from ..file_classification import (
     derived_artifact_reason,
     is_utf16_text,
 )
+from ..file_worker_confinement import worker_is_confined
+from ..git_safe import check_ignore_input, check_ignore_output, git_spelling
 from ..host_file_handles import (
     admit_host_path,
     chmod_host_fd,
@@ -55,6 +57,7 @@ from ..text_file_encoding import (
 )
 from ..unicode_text import plain_characters, well_formed_text, words_as_stored
 from .errors import ToolError
+from .ignore_rules import IgnoreRules, as_git_reads
 from .path_globs import glob_spellings, without_alternatives
 
 
@@ -86,7 +89,7 @@ _DEFAULT_IGNORE_DIRS = {
     ".vscode",
 } | set(RUNTIME_ARTIFACT_DIR_NAMES)
 # People name folders like this too. What programs build there is mostly more than a few files.
-_ALSO_PERSONAL_DIR_NAMES = frozenset({"build", "dist"})
+ALSO_PERSONAL_DIR_NAMES = frozenset({"build", "dist"})
 _FEW_FILES = 20
 _DEFAULT_READ_WINDOW_MAX_LINES = 200
 _READ_CHUNK_BYTES = 8_192
@@ -154,6 +157,10 @@ class PreparedFsWrite:
     #: The replaced file ended its lines as Windows does, and so does this text now.
     kept_crlf: bool = False
 
+    @property
+    def new_text(self) -> str:
+        return self.content
+
 
 @dataclass(frozen=True)
 class PreparedFsEdit:
@@ -174,6 +181,10 @@ class PreparedFsEdit:
     @property
     def updated_text(self) -> str:
         return well_formed_text(self.updated_content)
+
+    @property
+    def new_text(self) -> str:
+        return self.updated_text
 
 
 def _content_sha256(data: bytes) -> str:
@@ -1191,6 +1202,14 @@ def prepare_fs_write(
     )
 
 
+def text_to_replace(prepared: PreparedFsWrite) -> str:
+    """The text of the file that ``prepared`` was made for; one that changed since is an error."""
+    data, precondition = _snapshot_existing_file(prepared.path_obj, prepared.path)
+    if precondition != prepared.precondition:
+        raise StaleFileError(prepared.path)
+    return well_formed_text(decode_text_file(data)[0])
+
+
 def write_prepared_fs_write(
     prepared: PreparedFsWrite, *, root: Path, in_place: bool = False
 ) -> dict[str, Any]:
@@ -2032,7 +2051,7 @@ def _git_check_ignored(
     cp = ask_git(
         repo_root,
         ["check-ignore", "--stdin", "-z"],
-        input=b"\0".join(os.fsencode(path) for path in rel_paths) + b"\0",
+        input=check_ignore_input(rel_paths),
     )
     if cp is None or cp.returncode not in (0, 1):
         if evidence_sources is not None:
@@ -2044,11 +2063,11 @@ def _git_check_ignored(
     # never override Git's own matching semantics, including nested paths.
     if cp.returncode == 1:
         return set()
-    return {Path(os.fsdecode(path)).as_posix() for path in cp.stdout.split(b"\0") if path}
+    return check_ignore_output(cp.stdout, rel_paths)
 
 
 def _git_ignored_folders(base: Path) -> set[str]:
-    """The folders below ``base`` of which Git ignores every file, as paths from ``base``."""
+    """The folders below ``base`` of which Git ignores every file, from there, in Git's spelling."""
     from ..bounded_capture import ask_git
 
     answer = ask_git(
@@ -2068,7 +2087,8 @@ def _git_tracked_paths(repo_root: Path, rel_paths: list[str]) -> set[str]:
     cp = ask_git(repo_root, ["ls-files", "-z", "--", *rel_paths])
     if cp is None or cp.returncode != 0:
         return set()
-    return {Path(os.fsdecode(item)).as_posix() for item in cp.stdout.split(b"\0") if item}
+    tracked = {os.fsdecode(item) for item in cp.stdout.split(b"\0") if item}
+    return {rel for rel in rel_paths if git_spelling(rel) in tracked}
 
 
 def _fallback_gitignore_ignored_untracked(repo_root: Path, rel_paths: list[str]) -> set[str]:
@@ -2098,8 +2118,9 @@ def _fallback_gitignore_ignored(repo_root: Path, rel_paths: list[str]) -> set[st
             continue
         pattern = pattern.lstrip("/").replace("\\", "/")
         for rel in normalized_paths:
-            name = rel.rsplit("/", 1)[-1]
-            matched = fnmatch(rel, pattern) or ("/" not in pattern and fnmatch(name, pattern))
+            spelled = git_spelling(rel)
+            name = spelled.rsplit("/", 1)[-1]
+            matched = fnmatch(spelled, pattern) or ("/" not in pattern and fnmatch(name, pattern))
             if not matched:
                 continue
             if negated:
@@ -2178,7 +2199,7 @@ def lists_one_level(globs: Any) -> bool:
     )
 
 
-def _holds_few_files(folder: Path) -> bool:
+def holds_few_files(folder: Path) -> bool:
     """Whether a listing can show everything in ``folder``, or ``folder`` is a file itself."""
     if folder.is_symlink() or os.path.isjunction(folder):
         return False
@@ -2196,6 +2217,7 @@ def _folders_directly_in(
     *,
     left_out: Callable[[tuple[str, ...]], int | None],
     repo_root: Path | None,
+    rules: IgnoreRules | None,
     without_keys: bool,
 ) -> list[str]:
     """Names of the folders in ``base`` whose files a listing of it could show."""
@@ -2206,6 +2228,8 @@ def _folders_directly_in(
             if item.is_symlink() or os.path.isjunction(item.path):
                 continue
             if without_keys and in_key_folder(item.name):
+                continue
+            if rules and rules.leave_out((item.name,), is_dir=True):
                 continue
             if item.is_dir(follow_symlinks=False) and left_out((item.name,)) is None:
                 names.append(item.name)
@@ -2235,6 +2259,13 @@ def fs_list(
     ignore_set = set(ignore or [])
 
     repo_root = _git_repo_root(base, boundary=root)
+    # Git can't be asked in a folder without a repository, such as a project unpacked from an
+    # archive. A confined worker reads no ignore file: it can be a second name of any file.
+    rules = (
+        IgnoreRules(base, as_git_reads, root=containing_root(root, base))
+        if repo_root is None and not worker_is_confined()
+        else None
+    )
     entries: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
     gitignore_evidence_sources: set[str] = set()
@@ -2256,11 +2287,11 @@ def fs_list(
         for index, part in enumerate(parts):
             if part not in excluded_parts:
                 continue
-            if part in ignore_set or part not in _ALSO_PERSONAL_DIR_NAMES:
+            if part in ignore_set or part not in ALSO_PERSONAL_DIR_NAMES:
                 return index
             folder = parts[: index + 1]
             if folder not in few_files:
-                few_files[folder] = _holds_few_files(base.joinpath(*folder))
+                few_files[folder] = holds_few_files(base.joinpath(*folder))
             if not few_files[folder]:
                 return index
         return None
@@ -2308,11 +2339,16 @@ def fs_list(
                     folders_not_opened.add("/".join(parts[: left_out + 1]))
                 continue
             if ignored_folders and not traverse_parent:
-                above = itertools.accumulate(parts[:-1], lambda folder, part: f"{folder}/{part}")
+                folders_above = map(git_spelling, parts[:-1])
+                above = itertools.accumulate(folders_above, lambda folder, part: f"{folder}/{part}")
                 if not ignored_folders.isdisjoint(above):
                     if not p.is_dir():
                         git_ignored.add(rel_path.as_posix())
                     continue
+            if rules and not traverse_parent and rules.leave_out(parts):
+                if not p.is_dir():
+                    git_ignored.add(rel_path.as_posix())
+                continue
             try:
                 resolved_path = p.resolve()
                 resolved_rel = resolved_path.relative_to(base)
@@ -2330,6 +2366,9 @@ def fs_list(
                 continue
 
             rel = rel_path.as_posix()
+            if rules and traverse_parent and rules.leave_out(rel_path.parts):
+                git_ignored.add(rel)
+                continue
             rel_git: str | None = None
             if repo_root:
                 try:
@@ -2366,10 +2405,16 @@ def fs_list(
         folders = [
             name
             for name in _folders_directly_in(
-                base, left_out=_left_out, repo_root=repo_root, without_keys=without_keys
+                base,
+                left_out=_left_out,
+                repo_root=repo_root,
+                rules=rules,
+                without_keys=without_keys,
             )
             if name not in shown
         ]
+    if rules and rules.found_any:
+        gitignore_evidence_sources.add("gitignore_files")
 
     return {
         "root": os.fspath(base),

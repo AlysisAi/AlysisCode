@@ -138,6 +138,8 @@ def test_screenshots_deliver_pixels_once_without_persisting_base64(tmp_path):
 
 
 class PanelClient:
+    model = "stand-in"
+
     def __init__(self):
         self.calls = []
 

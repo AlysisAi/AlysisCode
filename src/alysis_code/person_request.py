@@ -41,7 +41,11 @@ operations below. The host still checks permissions before committing. Their rec
 ``receiptServers`` names servers the host itself runs for the request whose word that a step ran
 to its end (``_meta.alysis.completed``, a command that exited 0) it vouches for. The word of a
 server in ``hostServers`` counts the same way, on every turn. Any other server's such mark is
-ignored: a connector can't make its own step count as seen through.
+ignored: a connector can't make its own step count as seen through. What it answers is something
+the owl saw, and no more (``answered_outside``). The same servers can say that
+work they started or asked the person about isn't over (``_meta.alysis.waiting``, its id) and which
+work they saw end, well or not (``_meta.alysis.job``): the owl may wait on without repeating itself,
+and what it started stays unconfirmed until that end.
 
 ``askingServers`` names servers the host itself runs for the request that put their calls to the
 person themselves, in a place no owl can answer: the desktop app's own window, with Allow, Always
@@ -55,6 +59,7 @@ inherit ContextVars, so each tool call is bound to it, as project folders are.
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -67,7 +72,10 @@ MAX_TOOLS_PER_SERVER = 64
 MAX_NAME_CHARS = 128
 
 #: The host's own built-in servers it may vouch for in ``owlHostActions`` and name in ``hostServers``.
-OWL_HOST_ACTION_SERVERS = ("agents", "data", "email")
+OWL_HOST_ACTION_SERVERS = ("agents", "data", "email", "device", "computer")
+#: Those that give no receipt: a tap on the phone, or a click on the owl's Cloud computer, is answered
+#: with what the screen shows.
+_SHOWS_ITS_ANSWER = frozenset({"device", "computer"})
 # The host's Email tools whose receipt confirms the step happened, by the receipt kind it gives.
 _EMAIL_RECEIPTS = {
     "EMAIL_SEND_MESSAGE": "messageSent",
@@ -156,6 +164,39 @@ def engine_step_receipt(
     return None
 
 
+def answered_outside(metadata: Mapping[str, Any], result: Mapping[str, Any], grant: Any) -> bool:
+    """Whether an app or tool server the person connected, or the host's server for the phone or the
+    Cloud computer, answered a step, and not with an error.
+
+    Its answer is something the owl saw, and all there is to see: nobody else can say what the
+    step did. It confirms no more than that. The host's other servers confirm their steps with
+    receipts, so one without a receipt stays unconfirmed.
+    """
+    from .hub_apps import AnsweredHubStep, is_hub_plugin
+
+    if metadata.get("tool_type") != "mcp":
+        return False
+    if is_hub_plugin(metadata.get("plugin_id")):
+        return isinstance(result, AnsweredHubStep)
+    server_id = result.get("server_id")
+    if (
+        not isinstance(server_id, str)
+        or metadata.get("mcp_server_id") != server_id
+        or metadata.get("mcp_tool_id") != result.get("tool_name")
+        or result.get("is_error") is not False
+        or "waiting_for_job" in result
+    ):
+        return False
+    # A built-in server's id gets a number behind it when another server has the name.
+    name, _separator, number = server_id.rpartition("-")
+    built_in = name if number.isdigit() else server_id
+    if built_in in _SHOWS_ITS_ANSWER:
+        return True
+    return built_in not in OWL_HOST_ACTION_SERVERS and not (
+        isinstance(grant, OwnComputerGrant) and grant.names(server_id)
+    )
+
+
 def is_call_through(server_id: str | None, tool_name: str) -> bool:
     """Whether this tool is the agents server's way to run another of its tools."""
     return server_id == "agents" and tool_name == _AGENTS_CALL_THROUGH
@@ -168,7 +209,13 @@ def called_through(
     if not is_call_through(server_id, tool_name):
         return None
     name = arguments.get("name") if isinstance(arguments, Mapping) else None
-    return name if isinstance(name, str) and name and name != _AGENTS_CALL_THROUGH else None
+    if not isinstance(name, str):
+        return None
+    # The owl chooses the spelling. One name per step, the one an approval is bound to (its
+    # identity drops the space around a name), so a rule of the person's and a kept choice read
+    # the same step.
+    name = unicodedata.normalize("NFC", name).strip()
+    return name if name and name != _AGENTS_CALL_THROUGH else None
 
 
 class PersonRequestError(ValueError):
@@ -248,6 +295,14 @@ class OwnComputerGrant:
             and server_id in self.host_servers
             and any(server == server_id for server, _tool in self.tools)
             and (server_id, name) not in self.tools
+        )
+
+    def names(self, server_id: str) -> bool:
+        """Whether the host names this server as one of its own, in whatever way."""
+        return (
+            server_id in self.declared_servers | self.receipt_servers | self.asking_servers
+            or self.runs(server_id)
+            or any(server == server_id for server, _tool in self.tools)
         )
 
     def runs(self, server_id: Any) -> bool:
@@ -484,6 +539,12 @@ def shows_own_screen(server_id: str | None, tool_name: str, *, host: bool) -> bo
     there, so it never waits for an approval, whoever started the turn.
     """
     return host and server_id == "agents" and tool_name == "show_screen"
+
+
+def hides_persons_words(server_id: str | None, tool_name: str, *, host: bool) -> bool:
+    """The host's own step that hides a password, code, key or card number the person wrote in
+    the conversation (hidden_words.py): the engine's copies lose the same words."""
+    return host and server_id == "agents" and tool_name == "hide_secret"
 
 
 def asked_by_host(server_id: str | None) -> bool:
@@ -728,6 +789,7 @@ __all__ = [
     "OwnComputerGrant",
     "PersonRequestError",
     "agents_step_receipt",
+    "answered_outside",
     "called_through",
     "engine_step_receipt",
     "grant_scope",

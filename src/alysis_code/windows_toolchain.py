@@ -104,19 +104,32 @@ class _CheckedFiles:
 
     def check(self) -> bool:
         """Check every file as ``_verify_bundled_git_files`` does; tell whether all are held."""
-        # Held first, then checked: what is read below can't change afterwards.
-        for relative in self.files:
-            descriptor = _open_unwritable(self.root / relative)
-            if descriptor is None:
-                self.close()
-                break
-            self._held[relative] = (descriptor, _identity(os.fstat(descriptor)))
+        from concurrent.futures import ThreadPoolExecutor
+
+        # Held first, then checked: what is read below can't change afterwards. A virus scanner
+        # looks at each file when it is first opened, so one after the other can take a minute.
         try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                held = list(pool.map(self._hold, self.files))
+            if not all(held):
+                self.close()
             _verify_bundled_git_files(self.root, self.files)
         except BaseException:
             self.close()
             raise
         return bool(self._held) and self.still_there()
+
+    def _hold(self, relative: str) -> bool:
+        descriptor = _open_unwritable(self.root / relative)
+        if descriptor is None:
+            return False
+        try:
+            identity = _identity(os.fstat(descriptor))
+        except OSError:
+            os.close(descriptor)
+            return False
+        self._held[relative] = (descriptor, identity)
+        return True
 
     def still_there(self) -> bool:
         """Whether each path still leads, without a link, to the file that is held."""

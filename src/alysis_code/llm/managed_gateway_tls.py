@@ -5,8 +5,9 @@ TLS with its own root. The privileged launcher attests that root by digest, toge
 address of the Cloud service that made this server: each region has a service of its own. The root
 is trusted, in addition to the public roots, only for that one service's exact routes: the model
 gateway, the account reads an owl's session makes before it can pick a model (the plan, the
-models the gateway serves, what pictures it may make), the picture requests themselves, and the
-owl computers API that a Cloud server's computer host asks for its owls' computers. Other clients
+models the gateway serves, what pictures it may make), the picture requests themselves, the
+account's connected apps, and the owl computers API that a Cloud server's computer host asks for
+its owls' computers. Other clients
 that carry Alysis credentials keep the public roots alone. Public web pages, which carry none, use
 the platform's own store (``safety.safe_http.public_web_tls``).
 """
@@ -37,9 +38,10 @@ _RECEIPT = re.compile(
     r"(?P<digest>[a-f0-9]{64})"
     r"(?:@(?P<host>cloud-service\.[a-z0-9-]{1,63}\.[a-z0-9]{1,32}\.azurecontainerapps\.io))?"
 )
+# The gateway's model calls: one route per wire the account's models are served on.
 _GATEWAY_PATHS = frozenset(
     "/account/llm/v1/" + route
-    for route in ("responses", "responses/input_tokens", "chat/completions")
+    for route in ("responses", "responses/input_tokens", "chat/completions", "messages")
 )
 # The account reads, with the same plan key, that come before any model call: without them a
 # Cloud owl can't tell which models its plan offers and no turn starts (account_login.py,
@@ -51,6 +53,9 @@ _ACCOUNT_PATHS = frozenset(
 _PICTURE_PATHS = frozenset(
     {"/account/images/v1/images/generations", "/account/images/v1/images/edits"}
 )
+# The account's connected apps (hub_apps.py): one client per account, or per owl of it, whose
+# every request goes under this one path.
+_APPS_PATHS = frozenset({"/account/apps"})
 # The Cloud service's owl computers API (owl_computer/cloud.py): one client per Cloud server, whose
 # every request, its screen's WebSocket included, goes under this one path.
 _COMPUTERS_PATHS = frozenset({"/v1/computers"})
@@ -113,15 +118,32 @@ def managed_account_trust(url: str) -> ManagedGatewayTrust | None:
     return _attested_trust()
 
 
-def account_opener(url: str, *handlers: Any) -> urllib.request.OpenerDirector:
-    """A urllib opener for ``url`` with ``handlers``: on one of the account routes of a Cloud
-    server, it also trusts the attested root; everywhere else it is urllib's own."""
-    trust = managed_account_trust(url)
+def _opener(trust: ManagedGatewayTrust | None, handlers: tuple[Any, ...]) -> Any:
     if trust is None:
         return urllib.request.build_opener(*handlers)
     return urllib.request.build_opener(
         *handlers, urllib.request.HTTPSHandler(context=trust.context)
     )
+
+
+def account_opener(url: str, *handlers: Any) -> urllib.request.OpenerDirector:
+    """A urllib opener for ``url`` with ``handlers``: on one of the account routes of a Cloud
+    server, it also trusts the attested root; everywhere else it is urllib's own."""
+    return _opener(managed_account_trust(url), handlers)
+
+
+def managed_apps_trust(scope: str) -> ManagedGatewayTrust | None:
+    """The attested root for a client of the account's connected apps, given the apps API's own
+    address (``alysis_cloud.apps_url()``); None anywhere else."""
+    if sys.platform != "linux" or not _is_first_party(scope, _APPS_PATHS):
+        return None
+    return _attested_trust()
+
+
+def apps_opener(scope: str, *handlers: Any) -> urllib.request.OpenerDirector:
+    """A urllib opener, with ``handlers``, for a client of the connected apps API at ``scope``:
+    on a Cloud server it also trusts the attested root; everywhere else it is urllib's own."""
+    return _opener(managed_apps_trust(scope), handlers)
 
 
 def managed_pictures_trust(url: str) -> ManagedGatewayTrust | None:

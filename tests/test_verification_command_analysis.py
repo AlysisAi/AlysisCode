@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import shlex
 from pathlib import Path
 
@@ -200,3 +201,87 @@ def test_a_program_in_a_here_document_is_no_path() -> None:
     command = "python - <<'PY'\nassert open('tests/check.py')\nPY"
 
     assert analyze_verification_command(command, trusted=True).uses_opaque_inline_code
+
+
+@pytest.mark.parametrize("runner", ["npm run", "pnpm run", "yarn", "yarn run", "bun run"])
+@pytest.mark.parametrize("script", ["check:sum", "lint:styles", "verify:τιμές", "test:unit"])
+def test_a_projects_own_name_behind_a_checks_name_is_that_check(runner, script) -> None:
+    analysis = analyze_verification_command(f"{runner} {script}", trusted=False)
+    assert analysis.is_valid_verifier
+    assert analysis.command_family == f"{runner.split()[0]}:{script.partition(':')[0]}"
+
+
+@pytest.mark.parametrize(
+    "body, checks",
+    [
+        ("node prüfungen/tests/summe.js", True),
+        ("vitest run", True),
+        ("tsc --noEmit && node --test", True),
+        ("npm run check:sum", True),
+        ("echo fertig", False),
+        ("node server.js", False),
+        ("node --test || true", False),
+        ("node --test | cat", False),
+        ("node --test; exit 0", False),
+        ("node --test\ntrue", False),
+        ("node --test\r\ntrue", False),
+        ("npm run έλεγχος", False),
+        ("", False),
+        (["node --test"], False),
+    ],
+)
+def test_a_script_in_any_language_is_a_check_when_it_starts_one(tmp_path, body, checks) -> None:
+    web = tmp_path / "web"
+    web.mkdir()
+    (web / "package.json").write_text(
+        json.dumps({"scripts": {"έλεγχος": body}}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    def known(command: str, root: Path | None) -> bool:
+        analysis = analyze_verification_command(command, trusted=False, workspace_root=root)
+        return analysis.is_valid_verifier
+
+    assert known("npm run έλεγχος", web) is checks
+    assert known("cd web && npm run έλεγχος", tmp_path) is checks
+    # Nothing is known without the file, or about a script it doesn't have.
+    assert not known("npm run έλεγχος", None)
+    assert not known("npm run έλεγχος", tmp_path)
+    assert not known("npm run 檢查", web)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "[]", "{", '{"scripts": []}', "[" * 100_000],
+    # The text itself would be too long a name for Windows.
+    ids=["empty", "a list", "cut off", "scripts as a list", "nested too deep"],
+)
+def test_a_damaged_package_file_says_nothing_about_its_scripts(tmp_path, text) -> None:
+    (tmp_path / "package.json").write_text(text, encoding="utf-8")
+    analysis = analyze_verification_command(
+        "npm run έλεγχος", trusted=False, workspace_root=tmp_path
+    )
+    assert not analysis.is_valid_verifier
+
+
+@pytest.mark.parametrize(
+    ("command", "family"),
+    [
+        ("python -B -c 'from größe import wert; assert wert == 2'", "assertion:python_snippet"),
+        ("python3.12 -Bc 'assert größe()'", "assertion:python_snippet"),
+        ("python -X utf8 -W error -I -c 'assert größe()'", "assertion:python_snippet"),
+        (r'"C:\Python 3\python.exe" -B -c "assert größe()"', "assertion:python_snippet"),
+        ("python -B -m pytest -q", "pytest"),
+        ("python -W error -m unittest", "unittest"),
+        # These switches take every assert out of the code, so such a check can't fail.
+        ("python -O -c 'assert größe()'", None),
+        ("python -BO -c 'assert größe()'", None),
+        ("PYTHONOPTIMIZE=1 python -B -c 'assert größe()'", None),
+        ("env WERT=ä PYTHONOPTIMIZE=2 python3 -c 'assert größe()'", None),
+        ("PYTHONOPTIMIZE=ja python3 -c 'assert größe()'", None),
+        ("PYTHONOPTIMIZE= python3 -c 'assert größe()'", "assertion:python_snippet"),
+        ("PYTHONOPTIMIZE=0 python3 -c 'assert größe()'", "assertion:python_snippet"),
+        ("python -B -c 'x = größe()'", None),
+    ],
+)
+def test_switches_of_python_leave_a_check_the_check_it_is(command, family):
+    assert analyze_verification_command(command).command_family == family

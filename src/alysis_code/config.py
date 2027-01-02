@@ -716,6 +716,12 @@ class AppConfig(BaseModel):
     # let it (see sandbox_settings.cfg_for_permission_mode). Never persisted: a mode chosen
     # for one chat must not become the sandbox of the next.
     _sandbox_permission_mode: str | None = PrivateAttr(default=None)
+    # Session-only. The reasoning effort a host chose for this session, over the one of its
+    # process; empty: the saved one (see model_reasoning.run_reasoning_effort). Never persisted.
+    _run_reasoning_effort: str | None = PrivateAttr(default=None)
+    # Session-only. Whether that mode was chosen after this process got its environment, which
+    # then can't allow more than the mode does.
+    _sandbox_mode_over_environment: bool = PrivateAttr(default=False)
 
     web_search_base_url: str | None = None
     web_search_model: str | None = None
@@ -2707,10 +2713,10 @@ def resolve_crash_diagnostic_log_path(
 
 
 def resolve_llm_enable_thinking(cfg: AppConfig | None) -> bool | None:
-    invocation = env_get("ALYSIS_RUN_REASONING_EFFORT")
-    if invocation is not None:
-        from .model_reasoning import invocation_reasoning_settings
+    from .model_reasoning import invocation_reasoning_settings, run_reasoning_effort
 
+    invocation = run_reasoning_effort(cfg)
+    if invocation is not None:
         if cfg is None:
             raise ConfigError("Reasoning effort requires a selected provider/model.")
         return invocation_reasoning_settings(cfg, invocation)[1]
@@ -2750,10 +2756,10 @@ def _legacy_reasoning_effort_hint(cfg: AppConfig | None) -> str | None:
 
 
 def resolve_llm_reasoning_effort(cfg: AppConfig | None) -> str | None:
-    invocation = env_get("ALYSIS_RUN_REASONING_EFFORT")
-    if invocation is not None:
-        from .model_reasoning import invocation_reasoning_settings
+    from .model_reasoning import invocation_reasoning_settings, run_reasoning_effort
 
+    invocation = run_reasoning_effort(cfg)
+    if invocation is not None:
         if cfg is None:
             raise ConfigError("Reasoning effort requires a selected provider/model.")
         return invocation_reasoning_settings(cfg, invocation)[0]

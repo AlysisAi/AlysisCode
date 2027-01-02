@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import io
+import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from rich.console import Console
@@ -69,6 +71,37 @@ def test_reading_a_folder_says_how_to_list_it(root) -> None:
     with pytest.raises(Exception, match=r"Αρχείο/旧 is a folder.*fs_list.*root_path"):
         tools["fs_read"].run({"path": "Αρχείο/旧"})
     assert "x.txt" in str(tools["fs_list"].run({"root_path": "Αρχείο/旧", "globs": ["*"]}))
+
+
+def test_a_folder_that_windows_refuses_to_open_as_a_file_is_held_as_one(root, monkeypatch) -> None:
+    from alysis_code import host_file_handles as handles
+    from alysis_code.host_file_policy import HostFilePolicy
+
+    refused = root / "κλειδωμένο.txt"
+    refused.write_text("x", encoding="utf-8")
+    opened: list[tuple[Path, bool]] = []
+
+    def as_windows(path: Path, *, directory: bool, deny_writes: bool = False):
+        # A folder opened as a file gets the same error as a file one may not read.
+        if not directory and (path.is_dir() or path == refused):
+            raise PermissionError(13, "Access is denied")
+        opened.append((path, directory))
+        return len(opened), path
+
+    closed: list[int] = []
+    system = SimpleNamespace(name="nt", path=os.path)
+    monkeypatch.setattr(handles, "os", system)
+    monkeypatch.setattr(handles, "_windows_open", as_windows, raising=False)
+    kernel = SimpleNamespace(CloseHandle=closed.append)
+    monkeypatch.setattr(handles, "_kernel", kernel, raising=False)
+    action = handles.FileAction(HostFilePolicy.capture(), readonly=True)
+    folder = root / "Αρχείο" / "旧"
+    action.admit(folder)
+    assert (folder, True) in opened and (folder, False) not in opened
+    with pytest.raises(PermissionError):
+        action.admit(refused)
+    action.close()
+    assert sorted(closed) == list(range(1, len(opened) + 1))
 
 
 def test_a_missing_file_is_not_called_a_refusal(root) -> None:

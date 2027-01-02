@@ -498,6 +498,82 @@ def test_shell_output_reads_snapshot_with_since(
         session.close()
 
 
+@pytest.mark.parametrize("cmd, asked", [("./δείξε", False), ("git show HEAD -- .env", True)])
+def test_background_output_leaves_out_the_changes_of_secret_files(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cmd: str, asked: bool
+) -> None:
+    patch = "diff --git a/{0} b/{0}\n--- a/{0}\n+++ b/{0}\n@@ -0,0 +1 @@\n+τιμή={0}\n"
+    printed = patch.format(".env") + patch.format("λίστα.txt")
+    runner = FakeBackgroundRunner(stdout_text=printed, auto_exit=True)
+    session = _session_with_runner(monkeypatch, tmp_path, runner)
+    try:
+        process_id = str(session.tools["shell_background"].run({"cmd": cmd})["process_id"])
+        _wait_for_process_exit(session, process_id)
+        for tool in ("shell_output", "shell_wait"):
+            result = session.tools[tool].run({"process_id": process_id, "since": 0})
+            text = "".join(line["text"] for line in result["lines"])
+            assert "τιμή=λίστα.txt" in text and ("τιμή=.env" in text) is asked
+            left_out = result.get("secret_files_left_out", {}).get("files", [])
+            assert left_out == ([] if asked else [".env"])
+    finally:
+        session.close()
+
+
+def _reasons_of_background_cards(monkeypatch, tmp_path, mode: str, commands: list[str]):
+    """What the person reads before each command, where no sandbox is proven to bound it."""
+    monkeypatch.setattr("alysis_code.sandbox_runner.contained_backend", lambda *a, **k: None)
+    surface = RecordingSurface()
+    session = _session_with_runner(
+        monkeypatch,
+        tmp_path,
+        FakeBackgroundRunner(auto_exit=True),
+        mode=mode,
+        yes=False,
+        non_interactive=False,
+        surface=surface,
+    )
+    try:
+        for cmd in commands:
+            session.tools["shell_background"].run({"cmd": cmd})
+    finally:
+        session.close()
+    return [request.reason for request in surface.requests]
+
+
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+def test_the_question_before_a_background_command_names_the_secret_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    named, harmless, sent = _reasons_of_background_cards(
+        monkeypatch,
+        tmp_path,
+        mode,
+        ["git show HEAD -- 'ρυθμίσεις/.env'", "git show HEAD", "git push"],
+    )
+    assert named == "This command needs a check: uses a credential file (ρυθμίσεις/.env)"
+    assert "needs a check" not in harmless
+    assert sent == "This sends changes to a remote Git repository"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="what PowerShell makes of a command isn't read")
+@pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
+def test_a_change_at_a_remote_is_named_beside_a_secret_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str
+) -> None:
+    sent, *github = _reasons_of_background_cards(
+        monkeypatch,
+        tmp_path,
+        mode,
+        [
+            "git push; cat 'ρυθμίσεις/.env'",
+            "gh -R a/b pr merge 5; cat 'ρυθμίσεις/.env'",
+            "gh pr -R a/b merge 5; cat 'ρυθμίσεις/.env'",
+        ],
+    )
+    assert sent == "This sends changes to a remote Git repository"
+    assert github == ["This may change something on GitHub"] * 2
+
+
 def test_shell_output_unknown_process_id_returns_recovery_payload(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

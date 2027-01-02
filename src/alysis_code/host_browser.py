@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import base64
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -103,9 +105,8 @@ def _wsl_browser_commands(url: str) -> tuple[tuple[str, ...], ...]:
                 "-NoLogo",
                 "-NoProfile",
                 "-NonInteractive",
-                "-Command",
-                "Start-Process -FilePath $args[0]",
-                url,
+                "-EncodedCommand",
+                _encoded_command(f"Start-Process -FilePath {_powershell_text(url)}"),
             )
         )
 
@@ -116,6 +117,19 @@ def _wsl_browser_commands(url: str) -> tuple[tuple[str, ...], ...]:
     if protocol_handler:
         commands.append((protocol_handler, "url.dll,FileProtocolHandler", url))
     return tuple(commands)
+
+
+def _powershell_text(text: str) -> str:
+    """*text* as PowerShell reads it unchanged: in single quotes, with each quote doubled.
+
+    PowerShell takes every one of these signs for a single quote.
+    """
+    return "'" + re.sub("(['\u2018\u2019\u201a\u201b])", r"\1\1", text) + "'"
+
+
+def _encoded_command(command: str) -> str:
+    # An encoded command keeps the address as plain text.
+    return base64.b64encode(command.encode("utf-16-le")).decode("ascii")
 
 
 def _windows_executable(name: str, fallback: Path) -> str | None:

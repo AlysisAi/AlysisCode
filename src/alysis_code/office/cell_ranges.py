@@ -7,7 +7,9 @@ from copy import copy
 from openpyxl.formula import Tokenizer
 from openpyxl.formula.tokenizer import TokenizerError
 from openpyxl.formula.translate import Translator
-from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter, range_boundaries
+from openpyxl.utils.cell import coordinate_to_tuple, get_column_letter
+
+from alysis_code.office.formula_results import area_of
 
 GUIDE = (
     "One change can fill a range: {sheet, range: 'E2:E61', formula: '=D2*20%', format_like: 'D2'}. "
@@ -16,7 +18,9 @@ GUIDE = (
     "works with a single cell: it copies the look of an existing cell (font, fill, borders, "
     "number format, column width for a new column) and moves along with the range too. Cells that "
     "don't exist yet, such as a new column or new rows under the data, are added. Rows written "
-    "directly below a table join it, as when typing them; see extended_tables in the result. A row "
+    "directly below a table join it, as when typing them; see extended_tables in the result. What "
+    "covers a whole list, such as its filter, colour rules, drop-downs, names, charts and print "
+    "area, takes them along too (extended_ranges). A row "
     "of totals stays outside: give it formulas over the table's rows, not typed sums. A new text in "
     "a table's header cell renames the column."
 )
@@ -137,8 +141,8 @@ def _uses_like_a_total(formula: str, row: int, sheet: str, bounds) -> bool:
         if separator and other.casefold() != sheet.casefold():
             continue
         try:
-            first_column, first, last_column, last = range_boundaries(area)
-        except (ValueError, TypeError):
+            first_column, first, last_column, last = area_of(area)
+        except ValueError:
             continue  # a name
         if (first_column or 1) <= right and (last_column or right) >= left:
             if first is not None and first <= row <= (last or row):

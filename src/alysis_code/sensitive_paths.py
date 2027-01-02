@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from fnmatch import fnmatchcase
+from typing import Any
+
+_SHOWN = 20
 
 _SAFE_ENV_TEMPLATE_SUFFIXES = (
     ".example",
@@ -103,6 +107,64 @@ def sensitive_path_category(path: str | os.PathLike[str]) -> str | None:
         return "credential_file"
     if len(parts) >= 2 and parts[-2:] == [".azure", "accesstokens.json"]:
         return "credential_file"
+    return None
+
+
+def git_names_secret_file(word: str) -> bool:
+    """Whether a word of a Git command names a file that may hold secrets, in any of Git's ways.
+
+    The question before a command and the reader that answers it both ask here, so nothing is
+    shown that the question didn't see. Quotes don't count: a shell may leave them in the word.
+    """
+
+    word = word.replace("'", "").replace('"', "")
+    if word.startswith("--"):
+        return False
+    names = [] if word.startswith("-") else [word]
+    for colon in re.finditer(":", word):
+        # A file of a commit or of the index (``HEAD:a/b``, ``:0:b``), lines of one
+        # (``-L1,5:b``), or a path with a sign for how to read it (``:/b``, ``:(icase)b``).
+        name = word[colon.end() :]
+        if sign := re.match(r"\(([^)]*)\)", name):
+            if "exclude" in sign[1]:
+                continue
+            name = name[sign.end() :]
+        if not name[:1].isspace():
+            names.append(name)
+    # Git fills in a wildcard itself where a shell leaves it as it is.
+    return any(
+        sensitive_path_category(name) or wildcard_can_name_sensitive_path(name, by_shell=False)
+        for name in names
+    )
+
+
+def secret_files_note(names: Iterable[str] | None, *, instead: str) -> dict[str, Any]:
+    """What a tool that reads many files says about those it left out for their name.
+
+    The names must come from the scope alone. Those of matching files would tell what is in them.
+    ``None`` says that there was no time to look for the names.
+    """
+
+    note = f"Files that may hold passwords or keys are left out, whatever is in them. {instead}"
+    if names is None:
+        return {"secret_files_left_out": {"note": f"{note} There was no time to list them."}}
+    shown = sorted({_key_folder_of(name) or name for name in names})
+    if not shown:
+        return {}
+    return {
+        "secret_files_left_out": {
+            "files": sorted(shown, key=lambda name: name.count("/"))[:_SHOWN],
+            "count": len(shown),
+            "note": note,
+        }
+    }
+
+
+def _key_folder_of(path: str) -> str | None:
+    parts = path.split("/")
+    for index, part in enumerate(parts[:-1], start=1):
+        if in_key_folder(part):
+            return "/".join(parts[:index]) + "/"
     return None
 
 

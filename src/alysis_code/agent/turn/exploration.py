@@ -288,6 +288,32 @@ def _owl_step_reads(tool_metadata: Any, arguments: Any = None, grant: Any = None
     )
 
 
+def _owl_job(field: str, tool_metadata: Any, result: Any, grant: Any) -> str | None:
+    """The longer work a step's result speaks of (``waiting_for_job`` or ``ended_job``), only on
+    the word of a server the host vouches for, through the Engine's own binding of that server."""
+    from ...person_request import OwnComputerGrant
+
+    server_id = result.get("server_id") if isinstance(result, dict) else None
+    if (
+        isinstance(grant, OwnComputerGrant)
+        and isinstance(tool_metadata, dict)
+        and tool_metadata.get("tool_type") == "mcp"
+        and tool_metadata.get("mcp_server_id") == server_id
+        and grant.vouches_completion(server_id)
+    ):
+        return result.get(field)
+    return None
+
+
+def _owl_step_waits(tool_metadata: Any, arguments: Any, result: Any, grant: Any) -> bool:
+    """Whether a look only waited for longer work that isn't over yet: looking again repeats
+    nothing, for as long as the server that runs the work says so."""
+    return (
+        _owl_step_reads(tool_metadata, arguments, grant)
+        and _owl_job("waiting_for_job", tool_metadata, result, grant) is not None
+    )
+
+
 OwlLastAction = tuple[str, str | None]
 
 

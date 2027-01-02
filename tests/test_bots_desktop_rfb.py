@@ -235,6 +235,67 @@ def test_duplex_read_wakes_on_write_and_rejects_replayed_write(monkeypatch):
         rfb.close()
 
 
+def quiet_stream(seconds):
+    """A viewer's running stream that nothing asked for in this many seconds."""
+    from types import SimpleNamespace
+
+    from alysis_code.bots import desktop_rfb
+
+    ours, _ = pair = socket.socketpair()
+    process = SimpleNamespace(poll=lambda: 0 if ours.fileno() == -1 else None, pair=pair)
+    process.terminate = process.wait = lambda **_: None
+    return desktop_rfb._Stream(ours, process, touched=time.monotonic() - seconds)
+
+
+def test_a_stream_outlives_the_longest_request_a_viewer_waits_behind_and_no_dead_viewer():
+    """A Mac owl's computer takes one request at a time (local_vm._Turns): while an owl's step
+    holds it, a watching viewer's next read waits, and its picture must still be there after."""
+    from alysis_code.bots import desktop_rfb
+    from alysis_code.bots.local_vm import LONGEST_REQUEST_SECONDS
+
+    # The stream runs alone inside the computer, so it keeps its own copy of the limit.
+    assert desktop_rfb.LINE_SECONDS == LONGEST_REQUEST_SECONDS
+    streams = RfbSessions(":7", {})
+    try:
+        behind_a_step, gone = quiet_stream(LONGEST_REQUEST_SECONDS + 5), quiet_stream(600)
+        with streams.lock:
+            streams.sessions.update({"a" * 32: behind_a_step, "b" * 32: gone})
+        deadline = time.monotonic() + 10
+        while "b" * 32 in streams.sessions and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert list(streams.sessions) == ["a" * 32]
+        behind_a_step.process.pair[1].sendall(b"pixels")
+        assert base64.b64decode(streams.exchange(packet("read", 1))["data"]) == b"pixels"
+    finally:
+        streams.close()
+
+
+def test_a_new_viewer_takes_the_place_of_one_that_is_gone_but_not_of_one_that_watches(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    from alysis_code.bots import desktop_rfb
+
+    def spawn(argv, stdin, **_):
+        process = SimpleNamespace(poll=lambda: None, held=stdin.dup())
+        process.terminate = process.wait = lambda **_: None
+        return process
+
+    monkeypatch.setattr(desktop_rfb.subprocess, "Popen", spawn)
+    streams = RfbSessions(":7", {})
+    try:
+        with streams.lock:
+            streams.sessions.update({"a" * 32: quiet_stream(20), "b" * 32: quiet_stream(1)})
+        streams.exchange(packet(client="c" * 32))
+        assert set(streams.sessions) == {"b" * 32, "c" * 32}
+        with pytest.raises(ValueError, match="busy"):
+            streams.exchange(packet(client="d" * 32))
+        assert set(streams.sessions) == {"b" * 32, "c" * 32}
+    finally:
+        streams.close()
+
+
 def test_live_routes_authenticate_and_status_does_not_capture(tmp_path):
     settings = Settings(
         tmp_path / "bots.db", "t" * 40, "fixture", "https://example.invalid", "fixture", max_calls=0

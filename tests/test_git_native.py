@@ -8,6 +8,7 @@ import pytest
 
 from alysis_code.config import ConfigError
 from alysis_code.git_native import (
+    asks_at_a_terminal,
     native_argv,
     programs_exposed,
     repository_metadata,
@@ -132,7 +133,9 @@ def test_native_read_family_never_selects_mutations_or_shell_expressions():
     assert native_argv("git branch -avv", inspection=True)
     assert native_argv("git branch -D topic", inspection=True) is None
     assert native_argv("git branch new-branch", inspection=True) is None
-    assert native_argv("git diff --cached --stat", inspection=True)
+    # The fixed reader answers this one and leaves out what may hold secrets. Git does the rest.
+    assert shell_git_route("git diff --cached --stat")[0] == "reader"
+    assert native_argv("git diff --cached --word-diff", inspection=True)
     assert native_argv("git diff --stat", inspection=True) is None
     assert native_argv("git check-attr --all -- base.txt", inspection=True) is None
     assert native_argv("git check-ignore -v base.txt", inspection=True) is None
@@ -651,6 +654,48 @@ def test_the_git_job_commits_under_the_name_in_the_command(git_job, tmp_path):
     log = ["git", "log", "-1", "--format=%an|%ae|%B"]
     written = subprocess.run(log, cwd=project, check=True, capture_output=True).stdout.decode()
     assert written.strip() == "Ζωή Π.|zoe@example.invalid|Λίστα\n\n- γάλα"
+
+
+def test_only_what_asks_at_a_terminal_is_refused(git_job, tmp_path):
+    project = tmp_path / "Έργο"
+    assert git_job(project, "init", "-q").returncode == 0
+    named = ("-c", "user.name=Ζ", "-c", "user.email=z@example.invalid")
+    for text in ("ένα", "δύο"):
+        (project / "λίστα.txt").write_text(text, encoding="utf-8")
+        verb = ("add", "-A") if text == "ένα" else (*named, "stash", "push", "-q")
+        assert git_job(project, *verb, decided=True).returncode == 0
+        if text == "ένα":
+            done = git_job(project, *named, "commit", "-qm", "x", "--no-gpg-sign", decided=True)
+            assert done.returncode == 0, done.stderr
+    _, argv = shell_git_route("git stash show -p")
+    shown = git_job(project, *argv, decided=True)
+    assert shown.returncode == 0 and "+δύο" in shown.stdout
+    for command in (
+        "stash list -p",
+        "stash show --patch 'stash@{0}'",
+        "tag -l -i 'V*'",
+        "commit -i λίστα.txt -m y",
+        "fetch -p origin",
+        "add -- -p",
+    ):
+        assert not asks_at_a_terminal(shell_git_route("git " + command)[1])
+    for command in (
+        "add -p",
+        "--no-pager add -i",
+        "checkout --patch",
+        "clean -i",
+        "commit -p",
+        "commit --interactive",
+        "rebase -i HEAD~2",
+        "rebase --edit-todo",
+        "reset -p",
+        "-C sub restore -p .",
+        "stash -p",
+        "stash push -u -p",
+        "stash save --patch",
+    ):
+        with pytest.raises(ConfigError, match="non-interactive"):
+            git_job(project, *native_argv("git " + command))
 
 
 def test_an_ordinary_folder_gets_its_repository_directly(git_job, tmp_path):

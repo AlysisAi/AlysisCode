@@ -657,6 +657,20 @@ test("secret redaction covers Authorization headers whose scheme is not bearer o
   assert.equal(redactContextSecrets("the authorization flow is documented"), "the authorization flow is documented");
 });
 
+test("secret redaction leaves no part of a newer GitHub app key", () => {
+  const part = (value: string | Buffer): string => Buffer.from(value).toString("base64url");
+  const signature = Buffer.from(Array.from({ length: 256 }, (_, index) => index));
+  // Made up, and put together here so that no scan for keys stops at this file.
+  const key = `${"gh"}${"s_"}1234567_${part('{"alg":"RS256","typ":"JWT"}')}.${part('{"iss":"github"}')}.${part(signature)}`;
+  for (const text of ["{}", "git clone https://x-access-token:{}@github.com/octo/app.git", "το κλειδί μου είναι {}, εντάξει;", "密钥{}在这里", "{}."]) {
+    const sanitized = redactContextSecrets(text.replace("{}", key));
+    for (const piece of key.split(/[._]/).filter((value) => value.length >= 8)) {
+      assert.ok(!sanitized.includes(piece), text);
+    }
+  }
+  assert.equal(redactContextSecrets("ghs_report_final.xlsx"), "ghs_report_final.xlsx");
+});
+
 function collector(source: IdeContextSource, limits: Record<string, number> = {}): IdeContextCollector {
   return new IdeContextCollector(source, { limits, now: () => FIXED_NOW });
 }

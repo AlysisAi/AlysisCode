@@ -24,6 +24,16 @@ from pathlib import Path
 MAX_PRESSES = 32
 
 
+class InputUnconfirmed(ValueError):
+    """The input helper gave no answer, or not a whole one: what landed is not known."""
+
+
+def paste_ignored(result):
+    """Whether the computer answered that nothing on its screen took the pasted text (no text
+    field had the keyboard). Any other failure is an error, not an answer."""
+    return isinstance(result, dict) and result.get("taken") is False
+
+
 def integer(value, lower, upper):
     if type(value) is not int or not lower <= value <= upper:
         raise ValueError("Invalid input coordinate or count.")
@@ -329,6 +339,7 @@ def paste(display_name, text, env, xdo, *, persistent=False):
     Use the X11 INCR handshake even for short text. A receiver can leave an
     ordinary property in place after reading it. INCR explicitly acknowledges
     each data chunk before the sender publishes the end of the transfer.
+    Returns False when nothing asked for the text: no text field had the keyboard.
     Persistent ownership ends when HumanInput replaces or releases this helper.
     """
     ptr, ulong = ctypes.c_void_p, ctypes.c_ulong
@@ -458,7 +469,7 @@ def paste(display_name, text, env, xdo, *, persistent=False):
                     del transfers[key]
                     x11.XSync(display, 0)  # Publish the terminator before replacing this owner.
                     if not persistent:
-                        return
+                        return True
                     if not acknowledged:
                         print("consumed", flush=True)
                         acknowledged = True
@@ -501,6 +512,9 @@ def paste(display_name, text, env, xdo, *, persistent=False):
                     notify.selection.property = prop
             x11.XSendEvent(display, request.requestor, 0, 0, ctypes.byref(notify))
             x11.XFlush(display)
+        if not transfers:
+            return False
+        # Something began to read the text and did not finish: what it got is not known.
         raise ValueError("Paste consumption was not confirmed.")
     finally:
         if window:
@@ -554,14 +568,15 @@ def dispatch(display, event, *, persistent=False):
             bind_keys(display, [key for keys in event["presses"] for key in keys])
             xdo("key", "--clearmodifiers", *("+".join(keys) for keys in event["presses"]))
         elif kind == "text":
-            paste(display, event["text"], env, xdo, persistent=persistent)
+            return paste(display, event["text"], env, xdo, persistent=persistent)
     finally:
         release(display)
 
 
 def _clipboard_owner(display, event, channel):
     # Fork only inside the single-threaded, credential-free input helper.
-    # A new owner keeps serving repeated selection requests after its receipt.
+    # A new owner keeps serving repeated selection requests after its receipt. None when
+    # nothing took the text.
     read, write = os.pipe()
     try:
         pid = os.fork()
@@ -571,7 +586,8 @@ def _clipboard_owner(display, event, channel):
                 os.close(read)
                 os.dup2(write, 1)
                 os.close(write)
-                dispatch(display, event, persistent=True)
+                if dispatch(display, event, persistent=True) is False:
+                    print("ignored", flush=True)
             finally:
                 os._exit(1)
     except BaseException:
@@ -580,13 +596,17 @@ def _clipboard_owner(display, event, channel):
         raise
     os.close(write)
     try:
-        if os.read(read, 32) != b"consumed\n":
+        answer = os.read(read, 32)
+        if answer not in {b"consumed\n", b"ignored\n"}:
             raise ValueError("Human paste was not confirmed.")
     except BaseException:
         _end_owner(pid)
         raise
     finally:
         os.close(read)
+    if answer == b"ignored\n":
+        _end_owner(pid)
+        return None
     return pid
 
 
@@ -606,16 +626,18 @@ def _serve_gestures(display):
             while packet := channel.recv(65537):
                 if len(packet) > 65536:
                     raise ValueError("Private input exceeded its allowance.")
-                event = json.loads(packet)
+                event, receipt = json.loads(packet), b"1"
                 if event.get("kind") in {"text", "release"}:
                     _end_owner(owner)
                     owner = None
                 if event.get("kind") == "text":
                     owner = _clipboard_owner(display, event, channel)
+                    if owner is None:
+                        receipt = b"0"
                 else:
                     dispatch(display, event)
                 del packet, event
-                channel.sendall(b"1")
+                channel.sendall(receipt)
         finally:
             _end_owner(owner)
 
@@ -690,8 +712,11 @@ class HumanInput:
                 if event.get("kind") == "text":
                     self._private_clipboard = True
                 self._channel.sendall(packet)
-                if self._channel.recv(1) != b"1":
-                    raise ValueError(
+                receipt = self._channel.recv(1)
+                if receipt == b"0" and event.get("kind") == "text":
+                    return {"dispatched": True, "taken": False}
+                if receipt != b"1":
+                    raise InputUnconfirmed(
                         "Human paste was not confirmed."
                         if event.get("kind") == "text"
                         else "Human input was not confirmed."
@@ -720,9 +745,12 @@ if __name__ == "__main__":
         elif len(sys.argv) == 3 and sys.argv[2] == "--gestures":
             _serve_gestures(sys.argv[1])
         elif len(sys.argv) == 3 and sys.argv[2] == "--paste":
-            dispatch(sys.argv[1], json.loads(sys.stdin.buffer.readline(65537)), persistent=True)
+            event = json.loads(sys.stdin.buffer.readline(65537))
+            if dispatch(sys.argv[1], event, persistent=True) is False:
+                raise ValueError("Nothing took the text.")
         elif len(sys.argv) == 2:
-            dispatch(sys.argv[1], json.loads(sys.stdin.buffer.read(65537)))
+            if dispatch(sys.argv[1], json.loads(sys.stdin.buffer.read(65537))) is False:
+                raise ValueError("Nothing took the text.")
         else:
             raise ValueError("Invalid invocation.")
     except Exception:

@@ -67,6 +67,9 @@ class ReviewModal:
         self.base = TextArea(text="", height=1, multiline=False, prompt="Base: ")
         self.head = TextArea(text="HEAD", height=1, multiline=False, prompt="Head: ")
         self.revision = TextArea(text="HEAD", height=1, multiline=False, prompt="Commit: ")
+        self.instructions = TextArea(
+            text="", height=1, multiline=False, prompt="What to look at (optional): "
+        )
         self.details = PanelText(height=D(min=3))
         self.findings = FormattedTextControl(self._finding_text, focusable=True)
         self.focus_target = self.scope
@@ -101,7 +104,7 @@ class ReviewModal:
             lambda: (
                 not any(
                     get_app().layout.has_focus(field)
-                    for field in (self.base, self.head, self.revision)
+                    for field in (self.base, self.head, self.revision, self.instructions)
                 )
             )
         )
@@ -161,6 +164,7 @@ class ReviewModal:
                                 self.revision,
                                 filter=Condition(lambda: self.scope.current_value == "commit"),
                             ),
+                            self.instructions,
                             self.start_button,
                         ]
                     ),
@@ -184,6 +188,15 @@ class ReviewModal:
                                 FormattedTextControl(self._coverage_status),
                                 height=D(min=1, max=3),
                                 wrap_lines=True,
+                            ),
+                            ConditionalContainer(
+                                Window(
+                                    FormattedTextControl(self._reviewer_text),
+                                    height=D(min=1, max=3),
+                                    wrap_lines=True,
+                                    dont_extend_height=True,
+                                ),
+                                filter=Condition(lambda: bool(self._reviewer_text())),
                             ),
                             Window(self.findings, height=1),
                             self.details,
@@ -228,6 +241,7 @@ class ReviewModal:
             base=self.base.text,
             head=self.head.text,
             revision=self.revision.text,
+            instructions=self.instructions.text,
         )
 
     def start(self):
@@ -309,6 +323,14 @@ class ReviewModal:
             + (" · C: coverage details" if incomplete or warning_count else "")
         )
 
+    def _reviewer_text(self):
+        result = self.controller.result
+        if result is None or result.reviewer is None:
+            return ""
+        failed = "chosen_reviewer_failed" in result.summary.warnings
+        why = "the chosen one failed" if failed else result.reviewer.reason
+        return f"Reviewer: {result.reviewer.name}" + (f" · {why}" if why else "")
+
     def select(self, offset: int):
         result = self.controller.result
         if result is not None and result.findings:
@@ -330,9 +352,12 @@ class ReviewModal:
             )
         )
         if self.detail_mode == "coverage":
+            reviewer = self._reviewer_text()
             self.details.text = (
-                f"{coverage}\n{warnings}\n{summary.overview}\n\n"
-                "Repository changes only; no authorship attribution."
+                f"{coverage}\n"
+                + (f"{reviewer}\n" if reviewer else "")
+                + f"{warnings}\n{summary.overview}\n\n"
+                + "Repository changes only; no authorship attribution."
             )
             return
         if not result.findings:

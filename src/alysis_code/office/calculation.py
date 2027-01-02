@@ -14,7 +14,7 @@ import tempfile
 import warnings
 import zipfile
 from collections.abc import Collection
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -137,9 +137,11 @@ def save_result(cell, result: Any) -> bool:
         kind, text = "str", result
         if _NOT_AS_TEXT.search(text):
             return False
-    else:
+    elif isinstance(result, (int, float)):
         whole = isinstance(result, float) and result.is_integer()
         kind, text = None, repr(int(result) if whole else result)
+    else:
+        return False
     _set_result(cell, kind, text)
     return True
 
@@ -189,13 +191,18 @@ def _formula_results(
                 filled.append(bounds)
                 if formula.getparent().get("cm"):
                     growing.append(bounds[:2])  # It fills as many cells as it then needs.
+        numbers = {
+            cell.get("r"): number.text
+            for cell in trees[name].iter(f"{{{NS}}}c")
+            if cell.get("t", "n") == "n" and (number := cell.find(f"{{{NS}}}v")) is not None
+        }
         rows = book[name]
         rows.reset_dimensions()
         cells = {
             (cell.row, cell.column): (
                 _saved(*kept[name, cell.coordinate])
                 if (name, cell.coordinate) in kept
-                else _held(cell)
+                else _held(cell, numbers)
             )
             for row in rows.iter_rows()
             for cell in row
@@ -223,7 +230,7 @@ def _formula_results(
     return FormulaResults(value, last_cell)
 
 
-def _saved(kind: str | None, text: str) -> Any:
+def _saved(kind: str | None, text: str | float) -> Any:
     if kind == "str":
         return _UNKNOWN if _NOT_AS_TEXT.search(text) else text
     if kind == "b":
@@ -234,15 +241,22 @@ def _saved(kind: str | None, text: str) -> Any:
     return int(number) if number.is_integer() else number
 
 
-def _held(cell) -> Any:
+def _held(cell, numbers: dict[str, str]) -> Any:
+    """What a cell holds, for FormulaResults. ``numbers`` are the sheet's numbers as saved."""
     value = cell.value
     if cell.data_type == "f":
         return (value,) if isinstance(value, str) else _UNKNOWN
     if cell.data_type == "e":
         return _UNKNOWN
-    if isinstance(value, datetime) and value == datetime.combine(value.date(), datetime.min.time()):
-        return value.date()
-    return value
+    if not isinstance(value, (date, time, timedelta)):
+        return value
+    from openpyxl.utils.datetime import to_excel
+
+    # Read as a date or a time, a number is rounded to a thousandth of a second.
+    number = _saved(None, numbers.get(cell.coordinate) or to_excel(value))
+    # Before March 1900 programs don't agree which day a number is.
+    whole_day = isinstance(value, datetime) and type(number) is int and number > 60
+    return value.date() if whole_day else number
 
 
 def work_out(

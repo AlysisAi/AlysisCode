@@ -24,6 +24,7 @@ from .config import (
     resolve_feedback_open_browser,
 )
 from .git_ops import GitOpsError, ensure_git_repo, ensure_runtime_artifact_excludes
+from .github_tokens import GITHUB_TOKEN
 from .host_browser import open_url
 from .logging_redaction import redact_log_text
 from .serialized_paths import (
@@ -129,7 +130,7 @@ _SECRET_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "[REDACTED PRIVATE KEY]",
     ),
-    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"), "[REDACTED]"),
+    (re.compile(rf"(?:(?<![A-Za-z0-9_])|(?<=\\[nrt])){GITHUB_TOKEN}"), "[REDACTED]"),
 )
 
 # Provider continuation state is required inside a live session but must never

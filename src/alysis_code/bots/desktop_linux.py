@@ -32,6 +32,10 @@ MAX_REPLY_BYTES = 4 * 1024 * 1024
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 # Captured from the trusted controller installation, never supplied by a Bot.
 PYTHON = sys.executable
+# The list of certificate authorities the computer's own pip checks a package index against:
+# Debian's pip reads it at this path, and OpenSSL's default file links to it. A shell with a
+# package-index guard gets this one file, read-only, or pip stops before it connects.
+SYSTEM_CA_FILE = Path("/etc/ssl/certs/ca-certificates.crt")
 
 
 def runtime_paths() -> tuple[Path, ...]:
@@ -103,8 +107,18 @@ class DesktopNotSent(DesktopError):
     tried again after a new look."""
 
 
+class DesktopNotStarted(DesktopNotSent):
+    """A computer whose desktop ended while it came up: nothing was opened on it yet, so the same
+    computer may be asked to start it again."""
+
+
 class ComputerActionUncertain(DesktopError):
     """An action may have run; end this task instead of offering a retry."""
+
+
+class ComputerRefused(DesktopError):
+    """The running computer's own complete answer that it did not take what it was asked, unlike
+    a request it failed at midway or never answered (``ComputerActionUncertain``)."""
 
 
 class ComputerReplyTooLarge(DesktopError):
@@ -321,6 +335,8 @@ class OfflineLinuxDesktop:
 
             # Read-only: the shell can connect to the guard's socket, never replace it.
             args.extend(["--ro-bind", str(self.packages), PACKAGES_IN_COMPUTER])
+            if SYSTEM_CA_FILE.is_file() and not SYSTEM_CA_FILE.is_symlink():
+                args.extend(["--ro-bind", str(SYSTEM_CA_FILE), str(SYSTEM_CA_FILE)])
         paths = runtime_paths()
         # A bundled interpreter can itself live under /tmp. Mount it after the
         # private /tmp and seal its virtual ancestors, without exposing siblings.

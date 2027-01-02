@@ -27,6 +27,7 @@ from .host_read_worker import (
     MAX_REQUEST_BYTES,
     MAX_RESULT_BYTES,
     READ_TOOLS,
+    READS_GIT_ITSELF,
     REPOSITORY_TOOLS,
     WRITE_TOOLS,
 )
@@ -433,6 +434,11 @@ class ContainedReadTools:
         folders = [str(path) for path in allowed_roots(self.root)[1:]]
         if folders:
             request["project_folders"] = folders
+        if READS_GIT_ITSELF and name in REPOSITORY_TOOLS:
+            from .git_native import line_end_settings
+
+            # Read out here: the worker reaches none of the files the person's Git goes by.
+            request["git_settings"] = line_end_settings()
         return json.dumps(request, ensure_ascii=True).encode()
 
     def _invoke(

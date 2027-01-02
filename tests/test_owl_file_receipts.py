@@ -295,8 +295,10 @@ def test_a_connected_tool_of_the_same_name_attests_nothing(workspace, monkeypatc
         )
         owl.steps = [("fs_write", STEPS["fs_write"])]
         events = _ask(engine, sid, "elsewhere")
-    assert events[-1]["type"] == "turn.blocked", events[-1]
-    assert not _shown(events)
+    # What the tool answered is something the owl saw. It vouches for no file of the person's.
+    assert events[-1]["type"] == "turn.done", events[-1]
+    assert [proof["kind"] for proof in events[-1]["proof"]] == ["observedRead"]
+    assert not (workspace / STEPS["fs_write"]["path"]).exists()
 
 
 def test_a_request_after_a_stopped_first_one_carries_no_doubt_of_its_own(

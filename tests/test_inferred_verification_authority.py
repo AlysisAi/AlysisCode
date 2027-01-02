@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 
 # Reuse the socket/HTTP deny guard, including inherited Python subprocesses.
 # It is installed before any session factory, independently of test credentials.
@@ -45,6 +46,7 @@ _REQUIRED = f"{_SELECTED} -p test_logic.py"
 _FIXED = "def add(a, b):\n    return a + b\n"
 
 
+@reads_answers()
 class _ScriptedClient:
     def __init__(self, responses: list[LLMResponse], *, model: str, **_kwargs: Any) -> None:
         self.model = model

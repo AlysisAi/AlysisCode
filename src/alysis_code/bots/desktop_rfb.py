@@ -19,6 +19,12 @@ from dataclasses import dataclass, field
 
 MAX_INPUT = 32768
 MAX_OUTPUT = 192 * 1024
+# A viewer that is still there asks again within this long, once the computer is free to answer.
+VIEWER_SECONDS = 15
+# How long one request can hold the only connection into a Mac owl's computer, with the viewer's next
+# one waiting behind it (local_vm.LONGEST_REQUEST_SECONDS; a test keeps the two the same, since this
+# file runs alone in the computer).
+LINE_SECONDS = 65
 
 
 def validate(value):
@@ -82,8 +88,17 @@ class RfbSessions:
         while not self.stopped.wait(2):
             with self.lock:
                 for identity, item in list(self.sessions.items()):
-                    if time.monotonic() - item.touched > 15 or item.process.poll() is not None:
+                    quiet = time.monotonic() - item.touched
+                    if quiet > LINE_SECONDS + VIEWER_SECONDS or item.process.poll() is not None:
                         self._drop(identity)
+
+    def _make_room(self):
+        """A stream kept only in case its viewer waits behind a long request gives its place to a
+        new viewer: requests keep their order, so that viewer would have asked before this one."""
+        if len(self.sessions) >= 2:
+            identity, item = min(self.sessions.items(), key=lambda entry: entry[1].touched)
+            if time.monotonic() - item.touched > VIEWER_SECONDS:
+                self._drop(identity)
 
     def close(self):
         self.stopped.set()
@@ -101,6 +116,7 @@ class RfbSessions:
                 self._drop(identity)
                 return {"data": "", "sequence": sequence, "closed": True}
             if action == "open":
+                self._make_room()
                 if sequence != 0 or identity in self.sessions or len(self.sessions) >= 2:
                     raise ValueError("Desktop stream already open or busy.")
                 parent, child = socket.socketpair()

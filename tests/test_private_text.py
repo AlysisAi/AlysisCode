@@ -12,7 +12,12 @@ import pytest
 from alysis_code.acp.owl_text import screened_prose
 from alysis_code.ide import protocol
 from alysis_code.owls_artifacts import OutputError, create_output, read_output
-from alysis_code.private_text import holds_private_text, private_spans, without_private_text
+from alysis_code.private_text import (
+    holds_private_link,
+    holds_private_text,
+    private_spans,
+    without_private_text,
+)
 from tests.test_acp_agent import _owl_events, _owl_prompt, _voice_session
 from tests.test_acp_agent import host_for as _host_fixture
 from tests.test_acp_session_load import _Engine, _Model, _said
@@ -133,13 +138,12 @@ def test_an_owl_gets_the_sentence_and_its_answer_is_shown(host_for, text):
 @pytest.mark.parametrize(
     "text",
     [
-        "My wifi password: Kalokairi2026!",
-        "Ο κωδικός (password): Καλοκαίρι2026",
         "Use sk-" + "proj-abcdefghijklmnop1234567890 for it",
-        "Open https://api.example.com/v1/list?api_key=q8Zx81kdPq0sWm22",
+        "Το κλειδί: sk-" + "proj-abcdefghijklmnop1234567890",
+        "我的 password：gh" + "p_abcdefghijklmnopqrstuvwxyz0123456789",
     ],
 )
-def test_an_owl_never_gets_a_key_or_a_password(host_for, text):
+def test_an_owl_never_gets_a_key(host_for, text):
     said = []
     host = host_for(lambda session, message, token: said.append(message) or 0)
     sid = _voice_session(host)
@@ -154,7 +158,11 @@ def test_an_owl_never_gets_a_key_or_a_password(host_for, text):
 def test_an_earlier_chat_comes_back_as_it_was_written_but_for_its_keys(workspace, monkeypatch):
     model = _Model("Εντάξει.")
     history = "\n".join(
-        [*(f"User: {text}" for text in SENTENCES), "User: password: Kalokairi2026!"]
+        [
+            *(f"User: {text}" for text in SENTENCES),
+            "User: Ο κωδικός, password: Kalokairi2026!",
+            "User: Use sk-" + "proj-abcdefghijklmnop1234567890",
+        ]
     )
     with closing(_Engine(workspace, monkeypatch, model)) as engine:
         setup = engine.setup("")
@@ -175,7 +183,8 @@ def test_an_earlier_chat_comes_back_as_it_was_written_but_for_its_keys(workspace
         engine.call("session/prompt", params)
     sent = "\n".join(_said(model.requests[0], "user"))
     assert all(text in sent for text in SENTENCES)
-    assert "Kalokairi2026" not in sent
+    assert "Kalokairi2026!" in sent
+    assert "abcdefghijklmnop1234567890" not in sent
 
 
 @pytest.mark.parametrize("name", ["notes.txt", "notes.md", "notes.docx", "notes.pdf"])
@@ -206,3 +215,24 @@ def test_a_document_never_holds_the_password_itself(tmp_path, name, text, privat
     with pytest.raises(OutputError, match="private credentials"):
         create_output(tmp_path, "owl", {"name": name, "summary": "Notes", "text": text})
     assert not any(files for _, _, files in os.walk(tmp_path))
+
+
+@pytest.mark.parametrize(
+    ("text", "private"),
+    [
+        ("Reset: https://example.com/reset?password_reset_token=q8Zx81kdPq0sWm22", True),
+        ("看：example.com/a?token=abc123def456ghi789，谢谢", True),
+        ("https://x.example/cb#id_token=abc123def456ghi789", True),
+        ("https://store.example/a?sv=2026&sig=abcDEF%2B123456%3D", True),
+        ("https://sso.example/in?ticket=ST-1856339-aA5Yuvrxzpv8Tau1cYQ7", True),
+        ("https://x.example/a?access_token=<redacted>&u=1", True),
+        ("https://help.example.com/?ticket=OPS-1234", False),
+        ("https://example.com/forgot?reset_password=1", False),
+        ("https://example.com/design/tokens?page=abc123def456ghi789", False),
+        ("https://example.com/authors?author=maria-papadopoulou", False),
+        ("Το token=abc123def456ghi789 δεν είναι σύνδεσμος", False),
+        ("Schau auf https://example.com/ nach, token=abc123def456ghi789", False),
+    ],
+)
+def test_a_link_that_lets_its_reader_in_is_told_from_every_other(text, private):
+    assert holds_private_link(text) is private

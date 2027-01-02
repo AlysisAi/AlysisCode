@@ -9,6 +9,7 @@ is needed to get under a limit.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from test_conversation_compaction import (
     _summary,
 )
 
+from alysis_code.agent import between_turns
 from alysis_code.agent.llm_calls import (
     HOST_MESSAGE_KEYS,
     TOOL_CONTEXT_MESSAGE_KEY,
@@ -619,14 +621,16 @@ def test_a_later_request_and_its_notes_go_or_stay_together(tmp_path: Path) -> No
     assert "A third request, now in progress." in kept and REQUEST in kept
 
 
-def _small_window_session(tmp_path: Path, **compaction: Any) -> AgentSession:
-    """A run on a model with a 40,000-token window, trigger 90% and target 70%."""
+def _small_window_session(
+    tmp_path: Path, *, profile: str = "execution", window: int = 40_000, **compaction: Any
+) -> AgentSession:
+    """A session on a model with a small window, trigger 90% and target 70%."""
     cfg = _make_cfg()
     cfg.extra_fields["compaction"].update(
         {"trigger_ratio": 0.9, "target_ratio": 0.7, "max_chunk_messages": 400, **compaction}
     )
     cfg.extra_fields["model_metadata_overrides"] = {
-        "models": {"gpt-5-nano": {"context_window_tokens": 40_000, "max_output_tokens": 2_000}}
+        "models": {"gpt-5-nano": {"context_window_tokens": window, "max_output_tokens": 2_000}}
     }
     session = create_session(
         cfg=cfg,
@@ -638,7 +642,7 @@ def _small_window_session(tmp_path: Path, **compaction: Any) -> AgentSession:
         api_key_override="x",
         session_log_dir_override=tmp_path / "logs",
         session_id_override="compaction-distance",
-        compaction_profile="execution",
+        compaction_profile=profile,
     )
     assert session.conversation_compactor is not None
     session.conversation_compactor.compactor_client = _FakeCompactorClient(  # type: ignore[assignment]
@@ -775,6 +779,177 @@ def test_a_cut_into_the_recent_tail_takes_only_what_is_needed(tmp_path: Path) ->
     assert {ask for share, ask in asked if share < 1.0} == {7_000}
 
 
+def _size(session: AgentSession) -> int:
+    return estimate_request_tokens(session.messages, session.tool_list)
+
+
+def _say(session: AgentSession, text: str, *, until: int | None = None) -> None:
+    """Short exchanges, one or until the request has this size."""
+    index = 0
+    while index == 0 or (until is not None and _size(session) < until):
+        session.messages.append({"role": "user", "content": f"{index}: {text}"})
+        session.messages.append({"role": "assistant", "content": f"{index}. {text}"})
+        index += 1
+
+
+def _ask_about_a_picture(session: AgentSession, text: str) -> dict[str, Any]:
+    """A request whose picture has no known size: compaction starts at the target."""
+    request = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ],
+    }
+    session.messages.append(request)
+    return request
+
+
+@pytest.mark.parametrize("owl", [True, False])
+@pytest.mark.parametrize(
+    ("said", "asked"),
+    [
+        ("Ο προϋπολογισμός κλείνει την Παρασκευή, είπε η Μαρία. ", "Δείξε μας τη σελίδα."),
+        ("预算星期五截止，玛丽亚说还需要新的数字。", "请把页面给我们看。"),
+        ("The budget closes on Friday, and Maria needs new figures. ", "Show us the page."),
+    ],
+)
+def test_a_chat_of_short_messages_is_shortened_once_and_far_enough(
+    tmp_path: Path, said, asked, owl
+) -> None:
+    """Sixty short messages are little to read and little to free. A chat full of
+    them was shortened by that much, to just under the point where compaction
+    starts, and again a few steps later while people waited."""
+    window = 100_000
+    session = _small_window_session(
+        tmp_path,
+        profile="chat",
+        window=window,
+        max_chunk_messages=60,
+        recent_user_turns_to_keep=8,
+    )
+    try:
+        compactor = session.conversation_compactor
+        assert compactor is not None
+        compactor.owned_owl = owl
+        _say(session, said * 4, until=int(window * 0.7))
+        request = _ask_about_a_picture(session, asked)
+        latest = session.messages[-9:]
+        session.messages, changed = _compact(session, "auto")
+        assert changed
+        assert compactor.compactor_client.calls == 1  # type: ignore[attr-defined]
+        assert session.messages[-9:] == latest and session.messages[-1] is request
+
+        check = _events(session, "compaction_check")[-1]
+        assert check["effective_trigger_tokens"] == check["target_tokens"] == int(window * 0.7)
+        assert check["comparison_tokens"] <= int(window * 0.6)
+        # The turn goes on for as long as the room lasts, with no second one.
+        index = 0
+        while _size(session) < int(window * 0.68):
+            session.messages.extend(_step(index, size=3000))
+            index += 1
+            session.messages, changed = _compact(session, "auto")
+            assert not changed, f"compacted again after {index} steps"
+        assert index >= 5
+    finally:
+        session.close()
+
+
+def test_a_compaction_goes_on_when_the_older_turns_leave_too_little_room(tmp_path: Path) -> None:
+    """The older turns are few and small, and the running turn's own steps are
+    what fills the window. Under the target is where compaction starts here, so
+    one that ended there would be followed by the next at the next step."""
+    window = 100_000
+    session = _small_window_session(
+        tmp_path, profile="chat", window=window, recent_user_turns_to_keep=2
+    )
+    try:
+        compactor = session.conversation_compactor
+        assert compactor is not None
+        for _ in range(6):
+            _say(session, "Η επόμενη συνάντηση είναι τη Δευτέρα στις δέκα. " * 12)
+        before_request = len(session.messages)
+        request = _ask_about_a_picture(session, "Σύγκρινε τις προσφορές.")
+        index = 0
+        while _size(session) <= int(window * 0.7):
+            session.messages.extend(_step(index, size=3000))
+            index += 1
+        assert _size(session) - int(window * 0.7) < estimate_request_tokens(
+            session.messages[before_request - 12 : before_request], None
+        )
+        newest = session.messages[-6:]
+        session.messages, changed = _compact(session, "auto")
+        checks = _events(session, "compaction_check")
+    finally:
+        session.close()
+    assert changed and compactor.compactions_applied == 1
+    assert checks[-1]["comparison_tokens"] <= int(window * 0.6)
+    assert request in session.messages and session.messages[-6:] == newest
+    _assert_valid_tool_transcript(session.messages)
+
+
+def test_no_second_summary_is_asked_for_when_it_would_free_little(tmp_path: Path) -> None:
+    """Nearly all of the request is the recent tail, which more room alone is
+    not worth. The older turns go, and that is all."""
+    window = 100_000
+    session = _small_window_session(
+        tmp_path, profile="chat", window=window, recent_user_turns_to_keep=1
+    )
+    try:
+        compactor = session.conversation_compactor
+        assert compactor is not None
+        _say(session, "Το δωμάτιο είναι κλεισμένο. " * 40)
+        _say(session, "Οι προσκλήσεις στάλθηκαν. " * 40)
+        _ask_about_a_picture(session, "Διάβασε το έγγραφο.")
+        # One exchange, larger than the tail's share: the newest piece always stays.
+        size = 3000
+        while _size(session) + estimate_request_tokens(_step(0, size=size), None) <= int(
+            window * 0.7
+        ):
+            size += 500
+        document = _step(0, size=size)
+        session.messages.extend(document)
+        session.messages, changed = _compact(session, "auto")
+    finally:
+        session.close()
+    assert changed
+    assert compactor.compactor_client.calls == 1  # type: ignore[attr-defined]
+    assert session.messages[-2:] == document
+
+
+def test_the_size_on_the_wire_gets_the_same_room(tmp_path: Path) -> None:
+    """Some gateways bound a request by its size in bytes, long before the
+    model's window is full. Compaction starts and ends on that measure too."""
+    session = _small_window_session(
+        tmp_path, profile="chat", window=1_000_000, max_chunk_messages=60
+    )
+    try:
+        compactor = session.conversation_compactor
+        assert compactor is not None
+        compactor._request_capacity_ratio = (  # type: ignore[method-assign]
+            lambda messages, tools: estimate_request_tokens(messages, tools) / 80_000
+        )
+        # A provider without a prompt cache lowers the trigger towards the target.
+        compactor._usage_summary.recent_calibration_snapshot = lambda **_: {  # type: ignore[method-assign]
+            "records": 5,
+            "prompt_estimate_error_ratio_p90": 1.3,
+            "cache_hit_ratio": 0.0,
+        }
+        _say(session, "Η παραγγελία στέλνεται την Τρίτη. " * 4, until=64_000)
+        session.messages.append({"role": "user", "content": "Συνέχισε."})
+        session.messages, changed = _compact(session, "auto")
+        checks = _events(session, "compaction_check")
+    finally:
+        session.close()
+    assert changed
+    assert compactor.compactor_client.calls == 1  # type: ignore[attr-defined]
+    first, last = checks[0], checks[-1]
+    assert first["comparison_tokens"] < first["target_tokens"]
+    trigger = first["adjusted_trigger_ratio"]
+    assert trigger < first["request_capacity_ratio"]
+    assert last["request_capacity_ratio"] <= trigger - 0.1
+
+
 def test_a_compaction_that_was_asked_for_is_not_sized_by_the_cut_level(tmp_path: Path) -> None:
     """Asked for by the person, or made after an overflow, with the request
     already under the target: it removes what it can, as before, and not the
@@ -820,3 +995,38 @@ def compactor_budget(session: AgentSession) -> int:
         session.model_registry.get(session.client.model),
         safety_margin=compactor._settings.safety_margin_tokens,
     )
+
+
+@pytest.mark.parametrize("owned_owl", [True, False])
+def test_a_chat_too_large_to_send_isnt_cut_when_the_next_line_ends_its_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owned_owl: bool
+) -> None:
+    session = _small_window_session(tmp_path, profile="chat", window=200_000)
+    begun, may_end = threading.Event(), threading.Event()
+
+    class Model:
+        model = session.client.model
+
+        def chat(self, **_: Any) -> Any:
+            begun.set()
+            assert may_end.wait(20)
+            raise RuntimeError("Nobody reads this any more.")
+
+    try:
+        compactor = session.conversation_compactor
+        compactor.compactor_client, compactor.owned_owl = Model(), owned_owl
+        # Over the hosted service's limit for the bytes of a request.
+        monkeypatch.setattr(compactor, "_request_capacity_ratio", lambda _messages, _tools: 1.02)
+        _say(session, "Η συνάντηση μεταφέρθηκε. " * 20, until=60_000)
+        before = json.dumps(session.messages)
+        monkeypatch.setattr(between_turns, "QUIET_SECONDS", 0)
+        shorten = between_turns.ShortenBetweenTurns()
+        shorten.start(session)
+        assert begun.wait(15)
+        shorten.stop()
+        assert json.dumps(session.messages) == before
+        assert not _events(session, "conversation_summary_updated")
+        assert compactor.compactions_applied == 0
+    finally:
+        may_end.set()
+        session.close()

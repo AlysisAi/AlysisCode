@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import sys
 
 import pytest
 
@@ -16,6 +17,7 @@ from alysis_code.run_outcome import (
     outcome_note_payload,
     task_outcome_notice,
 )
+from alysis_code.surface import ApprovalDecision
 from tests.test_ide_interrupted_chats import CHAT, _Model, engines  # noqa: F401
 
 REPLY = "Έτοιμο, 完成了."
@@ -51,6 +53,8 @@ def _open_records():
         yield record
         yield {**record, "not_shown": ["C:/Αρχεία/πίνακας.docx", "報告.pdf"]}
         yield {**record, "change_untested": True}
+        failures = record.get("verification_failures") or {}
+        yield {**record, "verification_failures": {**failures, "nothing_to_verify": True}}
 
 
 def test_a_note_that_names_what_is_open_replaces_the_general_one() -> None:
@@ -185,6 +189,65 @@ def test_the_reply_carries_the_line_unless_the_host_shows_it(
         else:
             assert payload["content"] == REPLY + task_outcome_notice(record)
             assert "outcome_notes" not in payload
+
+
+def _checks_run(engines, *steps: ToolCall, request: str):  # noqa: F811
+    model = _Model(REPLY)
+
+    def work_first(**_kwargs):
+        step = len(model.requests) - 1
+        return (
+            LLMResponse(content="", tool_calls=[steps[step]], raw={}) if step < len(steps) else None
+        )
+
+    model.during = work_first
+    engine = engines(model)
+    folder = engine.workspace / "checks"
+    folder.mkdir()
+    (folder / "άθροισμα.py").write_text("print('σωστό')\n", encoding="utf-8")
+    (folder / "τιμή.py").write_text(
+        "open('checks/τιμή.log', 'a').write('x')\nprint('λάθος')\nraise SystemExit(3)\n",
+        encoding="utf-8",
+    )
+    engine.create(yes=True, outcome_notes=list(OUTCOME_NOTES))
+    surface = engine.bridge._sessions[CHAT].agent_session.surface
+    surface.request_approval = lambda _request: ApprovalDecision(True)
+    engine.settled(engine.send(request))
+    log = next(engine.logs.rglob("*.jsonl")).read_text(encoding="utf-8")
+    saved = [json.loads(line) for line in log.splitlines()]
+    return [line["payload"] for line in saved if line["type"] == "final"][-1]
+
+
+def _check(number: int, name: str) -> ToolCall:
+    return ToolCall(f"c{number}", "shell_run", {"cmd": f"python3 checks/{name}.py"})
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the checks run with python3")
+def test_a_request_only_to_run_checks_leaves_nothing_unverified(engines) -> None:  # noqa: F811
+    """One check is meant to fail and writes a log. The reply is about that, and changed nothing."""
+    final = _checks_run(
+        engines,
+        _check(1, "άθροισμα"),
+        _check(2, "τιμή"),
+        request="Τρέξε τους δύο ελέγχους και πες μου τι βγάζουν",
+    )
+    assert final["outcome_notes"] == [{"note": "checks_run_failed", "count": 1}]
+    assert final["task_outcome"]["verified_success"] is False
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the checks run with python3")
+def test_a_check_that_fails_after_a_change_stays_open(engines) -> None:  # noqa: F811
+    change = {"op": "replace_exact", "target": "σωστό", "replacement": "εντάξει"}
+    edit = {"path": "checks/άθροισμα.py", "edits": [change]}
+    final = _checks_run(
+        engines,
+        ToolCall("r", "fs_read", {"path": "checks/άθροισμα.py"}),
+        ToolCall("e", "fs_edit", edit),
+        _check(2, "τιμή"),
+        request="Άλλαξε το μήνυμα και τρέξε τον έλεγχο της τιμής",
+    )
+    assert "checks_run_failed" not in str(final["outcome_notes"])
+    assert {"note": "observed_checks_failed", "count": 1} in final["outcome_notes"]
 
 
 @pytest.mark.parametrize("value", ["checks_failed", [1], [""], {"checks_failed": True}])

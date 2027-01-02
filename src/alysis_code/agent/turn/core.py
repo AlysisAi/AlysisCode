@@ -49,12 +49,14 @@ from ...failure_category import (
     is_context_window_exceeded_error,
 )
 from ...file_classification import is_generated_or_vendor_path, is_repository_metadata_path
+from ...hidden_words import forget_in_conversation as forget_hidden_words
+from ...hidden_words import hide as hide_persons_words
 from ...hooks import HookDispatchResult
 from ...ide.activity_events import document_action_reads
 from ...llm.base import effective_tools_for_client
 from ...llm.image_input import reads_text_only
 from ...llm.metadata import assistant_message_from_response, provider_search_results
-from ...llm.output_limit import response_cut_off_by_output_limit
+from ...llm.output_limit import measured_request_input, response_cut_off_by_output_limit
 from ...llm.tool_call_markup import ToolCallMarkupFilter, contains_tool_call_markup
 from ...llm.types import (
     AssistantResponsePhase,
@@ -72,7 +74,9 @@ from ...person_request import (
     OWN_COMPUTER_COMMAND,
     OwnComputerGrant,
     agents_step_receipt,
+    answered_outside,
     engine_step_receipt,
+    hides_persons_words,
     host_attach_tool,
     host_schedule_tool,
     owl_host_receipt_kind,
@@ -80,6 +84,7 @@ from ...person_request import (
     shows_own_screen,
 )
 from ...person_request import turn_tools as person_request_turn_tools
+from ...process_reaping import CommandCancelledError
 from ...project_folders import scoped_turn
 from ...project_folders import turn_tools as project_turn_tools
 from ...request_estimation import estimate_request_tokens
@@ -149,17 +154,21 @@ from ..artifact_output_observation import ArtifactOutputObserver
 from ..blast_radius import (
     BLAST_RADIUS_TURN_DIRECTIVE,
     EMPTY_REPO_TEST_INDEX,
+    INDEX_WAIT_SECONDS,
     RepoTestIndex,
+    RepoTestIndexReader,
     _blast_radius_gate_enabled,
     absent_agent_created_tests,
     apply_scope_shrink_rounds,
     blast_radius_findings,
     build_blast_radius_scope_advisory,
-    build_repo_test_index,
     resolve_blast_radius_policy,
     select_blast_radius_scope,
     shrink_scope_for_runtime,
+    source_paths,
+    with_tests,
 )
+from ..check_claims import CheckClaimUnavailable, claim_of_an_unmade_check
 from ..completion_gate import (
     NON_FINAL_PROGRESS_PROBLEM,
     NON_FINAL_PROGRESS_STAGE,
@@ -210,6 +219,7 @@ from ..llm_calls import (
     _registered_tool_schema_list,
     _request_messages_with_volatile_suffix,
     _safe_forced_tool_choice_for_recovery,
+    _tool_schema_function_name,
 )
 from ..model_results import result_for_model
 from ..office_originals import shown_in
@@ -239,6 +249,7 @@ from ..plan_wiring import (
     plan_request_suffix,
     plan_turn_started,
 )
+from ..printed_secrets import KeyFiles, key_files_named, printed_secrets, printed_text
 from ..prompt_context import (
     _IMAGE_ATTACHMENT_TURN_SYSTEM_HINT,
     DESKTOP_CONTEXT_PREFIXES,
@@ -251,6 +262,7 @@ from ..prompt_context import (
     extract_user_visible_instruction,
     request_model_identity,
 )
+from ..prompt_reuse import join_late_tools, joins_tools
 from ..regression_baseline import _regression_baseline_enabled
 from ..reply_check import (
     OWL_SOCIAL_INSTRUCTION,
@@ -262,6 +274,7 @@ from ..reply_check import (
     owl_social_reply,
     repair_feedback,
     review_chat,
+    turn_receipts,
     turn_reply_check,
     unconfirmed_claim_note,
 )
@@ -273,6 +286,7 @@ from ..reproduction_first import (
 )
 from ..sensitive_output import (
     TOOL_CONTRACT_ERROR_CODES,
+    SensitiveToolBoundary,
     canonicalize_ephemeral_response_for_dispatch,
     capture_ephemeral_provider_replay_state,
     collect_provider_linkage_identifiers,
@@ -289,8 +303,10 @@ from ..sensitive_output import (
     redact_sensitive_tool_result,
     requested_result_summary_text,
     scrub_consumed_ephemeral_provider_state,
+    sensitive_output_boundary,
     sensitive_tool_boundary,
     strip_ephemeral_provider_state_for_persistence,
+    with_called_arguments,
 )
 from ..steering import (
     USER_QUESTION_RESPONSE_PREFIX,
@@ -300,6 +316,7 @@ from ..steering import (
     steer_inbox_for,
     wait_signal_digest,
 )
+from ..stricter_permissions import NOT_STARTED, take_stricter_permissions
 from ..subagent_execution import (
     _SUBAGENT_PREASSIGNED_RUN_ID_ARG,
     project_subagent_parent_result,
@@ -333,6 +350,7 @@ from ..turn_path import (
     zero_activity_gate_downgrade_enabled,
     zero_coverage_advisory_enabled,
 )
+from ..values_in_calls import NOT_PASSED_ON, ValuesInCalls
 from ..verification import (
     ADVERSARIAL_FINALIZE_REVIEW_ADVISORY,
     EVIDENCE_REPAIR_ROUND_BOUND,
@@ -348,13 +366,12 @@ from ..verification import (
     _completion_gate_repair_stage,
     _execution_evidence_required_for_turn,
     _extract_touched_repo_paths,
-    _fresh_executed_evidence_for_claim,
+    _fresh_test_runs,
     _live_background_process_finalization_advisory_line,
     _record_tool_effect,
     _refresh_execute_turn_verification_selection,
     _runtime_message,
     _sorted_missing_verification_commands,
-    _successful_verification_claim_kind,
     _verification_expected_for_turn,
     build_zero_coverage_marker,
     maybe_bootstrap_agent_verification_contract,
@@ -389,10 +406,12 @@ from .exploration import (
     _is_successful_subagent_run,
     _one_shot_progress_fingerprint,
     _owl_after_action,
+    _owl_job,
     _owl_step_in_context,
     _owl_step_key,
     _owl_step_place,
     _owl_step_reads,
+    _owl_step_waits,
     _owl_submission_key,
     _stagnation_detection_event_should_emit,
     _subagent_orchestration_observations,
@@ -408,6 +427,7 @@ from .read_cache import (
     _same_batch_read_cache_should_invalidate,
     _SameBatchReadReuseCache,
 )
+from .repeated_outcomes import RepeatedOutcomes
 from .subagent_progress import (
     RootSubagentLaunchGuard,
     RootSubagentProgressGuard,
@@ -638,12 +658,11 @@ _EMPTY_DIFF_FINALIZATION_CORRECTIVE = (
 )
 MAX_BLOCKING_FINALIZATION_CORRECTIVES = 3
 _EXECUTION_EVIDENCE_FINALIZATION_CORRECTIVE = (
-    "Execution-evidence finalization blocked: the response claims successful verification, "
-    "but this session has no matching successful command execution with observed output and "
-    "an exit code after the last source edit. Run the claimed tests or verification command "
-    "now and inspect its output before finalizing. If an environment or collection error "
-    "prevents execution, state that verification was impossible, do not claim success or "
-    "infer that the source is already fixed, and re-derive the fix from the issue and repository."
+    "The answer says that the finished work was checked, but no step after the last change "
+    "checked it: {claim}\n"
+    "Make that check now: run the tests or the command, or open the finished file, and read the "
+    "result. If it can't be made, say so and don't claim success or infer that the work is "
+    "already right. Then give the whole answer."
 )
 _SPEC_FAITHFULNESS_ADVISORY = (
     "Final check before you finish: if the task specifies an exact output format, "
@@ -1652,6 +1671,11 @@ def run_turn(
     chat_only: bool = False,
     task_relation: str | None = None,
 ) -> int:
+    # Words hidden in a turn that ended without finishing leave the conversation before this one.
+    forget_hidden_words(self)
+    if await_owl_apps := getattr(self, "await_owl_apps", None):
+        # Connected apps that came too late for the chat's start join before the tools are chosen.
+        await_owl_apps(cancellation_token)
     investigation = getattr(self, "owl_investigation", False) is True
     # The instructions of a session that only writes text: no tools, no history.
     text_only_system = getattr(self, "text_only_system", None)
@@ -1754,6 +1778,11 @@ def run_turn(
             # Some clients raise for a finished reply that holds nothing and others return it.
             # The turn recovers from it the same way for every model (see response_contentless).
             return LLMResponse(content="", tool_calls=[], raw={})
+
+    def _measured_step_request() -> int | None:
+        return self.measured_request_tokens(
+            request_messages, effective_tools_for_client(self.client, turn_tool_list)
+        )
 
     turn_retained_isolated_material_run_ids: set[str] = set()
 
@@ -1974,6 +2003,8 @@ def run_turn(
     ephemeral_sensitive_visual_deliveries: list[tuple[dict[str, Any], dict[str, Any]]] = []
     sensitive_result_stubs: dict[str, str] = {}
     sensitive_response_taints: set[str] = set()
+    values_in_calls = ValuesInCalls()
+    written_by_the_person = [instruction]
     summary_protected_taints: set[str] = set()
     requested_summary_observed = False
     # Provider-owned linkage of declared ephemeral tool calls, kept out of durable copies.
@@ -2332,6 +2363,7 @@ def run_turn(
                 )
             )
         self._active_turn_message_start_index = None
+        forget_hidden_words(self)
         return code
 
     def _finish_with_host_message(
@@ -2407,6 +2439,7 @@ def run_turn(
     last_visible_assistant_text = ""
     main_model_request_started = False
     last_gate_clear_assistant_text = ""
+    person_wrote_since_gate_clear = False
     # The reply written beside a display-only call in the step before (see _display_only_reply).
     display_only_reply = ""
     # The reply the person gets if the model has nothing to add after the host's facts.
@@ -2796,10 +2829,66 @@ def run_turn(
             "it does not authorize sending private content to another tool or service."
         )
 
+    def key_files_of(arguments: Any, folder: Any = None) -> KeyFiles:
+        """The files with keys that a call's commands name, and what stands in them now."""
+        if not isinstance(arguments, dict):
+            return KeyFiles()
+        commands = arguments.get("commands")
+        commands = [arguments.get("cmd"), *(commands if isinstance(commands, list) else ())]
+        root = Path(self.root)
+        places = [Path(folder)] if isinstance(folder, str) and folder else []
+        for start in (root / (self.active_workdir_relpath or "."), root):
+            cwd = arguments.get("cwd")
+            places += [start / cwd, start] if isinstance(cwd, str) else [start]
+        return key_files_named([text for text in commands if isinstance(text, str)], places)
+
+    key_files_before: dict[str, KeyFiles] = {}
+
+    def result_boundary(
+        call_id: str, name: str, arguments: Any, result: Any, tool: Any
+    ) -> SensitiveToolBoundary:
+        """What of a finished call may not stay in the chat."""
+        boundary = sensitive_tool_boundary(
+            name, arguments, result=result, tool_metadata=getattr(tool, "metadata", None)
+        )
+        if boundary.sensitive or not isinstance(arguments, dict) or not isinstance(result, dict):
+            return boundary
+        files = KeyFiles()
+        files.add(key_files_before.get(call_id) or files)
+        files.add(key_files_of(arguments, result.get("cwd")))
+        process_id = str(arguments.get("process_id") or result.get("process_id") or "")
+        if (
+            process_id
+            and self.terminal_manager is not None
+            and (started := self.terminal_manager.started_with(process_id))
+        ):
+            # It goes on printing in later calls, and in later turns.
+            files.add(self.key_files_of_processes.get(process_id) or files)
+            files.add(key_files_named([started[0]], [started[1], Path(self.root)]))
+            self.key_files_of_processes[process_id] = files
+        return sensitive_output_boundary(printed_secrets(result, files))
+
+    def working_folder() -> Path:
+        return Path(self.root) / (self.active_workdir_relpath or ".")
+
     def note_response_taints(name: str, arguments: Any, result: Any, boundary: Any) -> None:
         nonlocal requested_summary_observed
-        taints = collect_sensitive_response_taints(name, arguments, result, boundary=boundary)
-        sensitive_response_taints.update(taints)
+        read = collect_sensitive_response_taints(name, None, result, boundary=boundary)
+        given = collect_sensitive_response_taints(name, arguments, None, boundary=boundary)
+        if boundary.values:  # What a command printed. All of it was read.
+            given = ()
+        taints = {*given, *read}
+        for values, is_given in ((given, True), (read, False)):
+            sensitive_response_taints.update(
+                values_in_calls.learn(
+                    values,
+                    boundary,
+                    folders=(working_folder(), Path(self.root)),
+                    written="\n".join(written_by_the_person),
+                    printed=printed_text(result) if boundary.values else "",
+                    given=is_given,
+                )
+            )
         if name in summary_tool_names:
             summary_protected_taints.update(collect_requested_summary_protections(arguments))
             summary_protected_taints.update(collect_requested_summary_protections(result))
@@ -2830,7 +2919,7 @@ def run_turn(
     ephemeral_tools_exposed = any(model_visible(turn_tools[name]) for name in ephemeral_tool_names)
     discovery_tool = turn_tools.get("tool_search")
     # A search that names a tool this turn offers says it is already there.
-    offer_turn_tools(discovery_tool, turn_tools)
+    offer_turn_tools(discovery_tool, turn_tools, joining=joins_tools(self.client))
     discovery_state = (getattr(discovery_tool, "metadata", {}) or {}).get("discovery_state", {})
     discovery_generation = discovery_state.get("generation", 0)
     turn_tool_availability = copy_tool_availability_snapshot(
@@ -3035,6 +3124,7 @@ def run_turn(
             user_message["_owl_source"] = log_payload["_owl_source"] = source
             self.owl_request_source = None
         user_turn_id = self.store.append("user_message", log_payload)
+    turn_log_start = log_position(self.store)
     # The answer is checked against this turn's own log, from just after the request, when the
     # session's host asks for it (reply_check.py). The context it reads is the turn's added
     # context, never part of the request.
@@ -3050,7 +3140,7 @@ def run_turn(
                 ),
                 *((context_after,) if context_after else ()),
             ],
-            log_start=log_position(self.store),
+            log_start=turn_log_start,
             earlier_turns=any(
                 message.get("role") == "assistant"
                 for message in self.messages[: self._active_turn_message_start_index]
@@ -3356,6 +3446,7 @@ def run_turn(
 
     failed_tool_call_counts: dict[str, int] = {}
     timed_out_commands = TimedOutCommands()
+    repeated_outcomes = RepeatedOutcomes()
     owl_progress = None
     # How often each step was proposed in its context (_owl_step_in_context), and in all.
     owl_step_counts: dict[str, int] = {}
@@ -3446,6 +3537,24 @@ def run_turn(
             detail="owl_truthful_outcomes",
             step=0,
         )
+        setup = getattr(self, "owl_setup_request", None)
+        if isinstance(setup, dict):
+            from ...bots.owl_setup import owl_setup_note
+
+            # The person asked the owl to set itself up, or this is their reply after asking: the
+            # steps for this turn only.
+            _append_controller_ephemeral_system_message(
+                ephemeral_turn_system_messages,
+                owl_setup_note(
+                    folder=str(setup.get("folder", "")),
+                    apps=str(setup.get("apps")),
+                    chief=setup.get("chief") is True,
+                    answering=setup.get("answering") is True,
+                ),
+                intervention_class="context_setup",
+                detail="owl_setup",
+                step=0,
+            )
         owl_call = getattr(self, "owl_call", None)
         if isinstance(owl_call, dict):
             from ...bots.reply_style import owl_call_note
@@ -3456,6 +3565,16 @@ def run_turn(
                 owl_call_note(room=owl_call.get("room") is True),
                 intervention_class="context_setup",
                 detail="owl_live_call",
+                step=0,
+            )
+        if getattr(self, "owl_full_access", False) is True:
+            from ...bots.reply_style import OWL_FULL_ACCESS_NOTE
+
+            _append_controller_ephemeral_system_message(
+                ephemeral_turn_system_messages,
+                OWL_FULL_ACCESS_NOTE,
+                intervention_class="context_setup",
+                detail="owl_full_access",
                 step=0,
             )
         owl_progress = TurnUpdates(
@@ -4009,8 +4128,88 @@ def run_turn(
     )
     execution_state.blast_radius_policy = resolve_blast_radius_policy(self.cfg)
     blast_radius_index: RepoTestIndex | None = None
+    blast_radius_index_reader: RepoTestIndexReader | None = None
+    blast_radius_index_pending = False
     blast_radius_scope_inputs: tuple[str, ...] = ()
     blast_radius_retired_created_tests: tuple[str, ...] = ()
+
+    def _refresh_blast_radius_scope(*, code_changed: bool, wait_seconds: float | None) -> None:
+        """Keep the scope in step with what has been changed.
+
+        While the index is still being read the scope stays as it is, and the next step or the
+        end of the turn asks again.
+        """
+        nonlocal blast_radius_index, blast_radius_index_reader, blast_radius_index_pending
+        nonlocal blast_radius_scope_inputs, blast_radius_retired_created_tests
+        # Only changes to code that already existed have a blast radius:
+        # a file the agent created this turn has no dependants yet.
+        scope_inputs = tuple(
+            sorted(execution_state.turn_touched_repo_paths - execution_state.agent_created_paths)
+        )
+        if not scope_inputs or (scope_inputs == blast_radius_scope_inputs and not code_changed):
+            return
+        # Texts, data and logs have no tests to find: no reason to walk the repo.
+        if blast_radius_index is None and source_paths(scope_inputs):
+            if blast_radius_index_reader is None:
+                # One bounded walk per turn, taken the first time a change
+                # to existing code actually lands.
+                blast_radius_index_reader = RepoTestIndexReader(self.root)
+            late = blast_radius_index_pending
+            blast_radius_index = blast_radius_index_reader.index(
+                # Whoever has waited once does not wait again before the end.
+                wait_seconds=0 if late and wait_seconds else wait_seconds,
+                cancellation_token=cancellation_token,
+            )
+            blast_radius_index_pending = blast_radius_index is None
+            if blast_radius_index is None:
+                return
+            if late:
+                # The turn went on during the walk: a test it has removed since may be missing.
+                blast_radius_index = with_tests(blast_radius_index, scope_inputs)
+        original_index = blast_radius_index or EMPTY_REPO_TEST_INDEX
+        retired_created_tests = absent_agent_created_tests(
+            root=self.root,
+            index=original_index,
+            agent_created_paths=execution_state.agent_created_paths,
+        )
+        if (
+            scope_inputs == blast_radius_scope_inputs
+            and retired_created_tests == blast_radius_retired_created_tests
+        ):
+            return
+        blast_radius_scope_inputs = scope_inputs
+        blast_radius_retired_created_tests = retired_created_tests
+        # Preserve the original snapshot, including existing
+        # deletions. Filter only tests created and removed in this
+        # turn, before ranking/capping, and restore them if recreated.
+        active_index = replace(
+            original_index,
+            test_files=tuple(
+                path for path in original_index.test_files if path not in retired_created_tests
+            ),
+        )
+        # Re-selection must not undo a shrink the runtime cap already
+        # forced, or a later edit would silently hand back a scope
+        # known to be too slow to run.
+        execution_state.blast_radius_scope = apply_scope_shrink_rounds(
+            select_blast_radius_scope(
+                touched_paths=scope_inputs,
+                index=active_index,
+                policy=execution_state.blast_radius_policy,
+            ),
+            execution_state.blast_radius_shrink_rounds,
+        )
+        self.store.append(
+            "blast_radius_scope_selected",
+            {
+                "step": step,
+                "runtime_kind": self.runtime_kind.value,
+                "index": active_index.as_payload(),
+                "retired_agent_created_tests": list(retired_created_tests),
+                **execution_state.blast_radius_scope.as_payload(),
+            },
+        )
+
     # The directive costs prompt on every execute turn, so it is spent only where a
     # test surface is already known to exist (the same signal step 3's pre-edit
     # baseline advisory gates on). The gate itself stays active either way: it
@@ -4436,6 +4635,17 @@ def run_turn(
     empty_diff_forced_logged = False
     execution_evidence_violation_count = 0
     execution_evidence_forced_logged = False
+    read_answer: tuple[str, int] | None = None
+
+    def _answer_check_chat(messages: list[dict[str, Any]]) -> Any:
+        """One call that reads a finished answer. It fits the run's time limit, or isn't made."""
+        if not _deadline_allows(
+            DeadlineOperation.ANSWER_CHECK_LLM,
+            minimum_remaining_seconds=MINIMUM_LLM_START_SECONDS,
+        ):
+            raise DeadlineExhausted("no time left in this run to read the answer")
+        with temporarily_clamp_client_timeout(self.client, deadline, operation="answer_check_llm"):
+            return review_chat(self, cancellation_token, operation="check_claim")(messages)
 
     def _observed_repo_tool_intent() -> str:
         if not repo_tool_activity_observed:
@@ -4606,6 +4816,15 @@ def run_turn(
         plan = empty_response_stall_tracker.plan_recovery()
         if plan.allowed and not allow_recovery:
             plan = replace(plan, allowed=False, reason="step_budget_exhausted", backoff_seconds=0.0)
+        waiting = steer_inbox_for(self)
+        person_wrote = person_wrote_since_gate_clear or (
+            waiting is not None and waiting.pending_count() > 0
+        )
+        if plan.allowed and last_gate_clear_assistant_text and not person_wrote:
+            # The person's answer is already accepted, and only an optional look at it stays
+            # unanswered after the repeats above. Waiting longer would only hold that answer back.
+            # What the person wrote since then isn't optional and keeps the whole repeat.
+            plan = replace(plan, allowed=False, reason="accepted_answer_ready", backoff_seconds=0.0)
         if plan.allowed and not _deadline_allows(
             DeadlineOperation.MAIN_LLM,
             minimum_remaining_seconds=MINIMUM_LLM_START_SECONDS,
@@ -4631,6 +4850,7 @@ def run_turn(
         if compaction.applied:
             if self.read_ledger is not None:
                 self.read_ledger.reset()
+            repeated_outcomes.clear()
             self.invalidate_request_context(reason="empty_response_stall_compaction")
         if deadline is not None and deadline.phase() == DeadlinePhase.FINALIZATION_WINDOW:
             # The finalization window allows one model call; this recovery is it,
@@ -5269,9 +5489,40 @@ def run_turn(
             }
         return active if len(active) > 2 else {}
 
+    def _take_stricter_permissions() -> None:
+        """Go on with the tools of the stricter Permissions the person chose meanwhile."""
+        nonlocal discovery_generation, discovery_state, turn_tool_list
+        from_session = set(self.tools)
+        if not take_stricter_permissions(self):
+            return
+        available, _ = project_turn_tools(self, dict(self.tools))
+        available = person_request_turn_tools(self, available)
+        for name in from_session.intersection(turn_tools):
+            # The turn's own tools stay. A tool the new mode doesn't have is gone.
+            if name in available:
+                turn_tools[name] = available[name]
+            else:
+                turn_tools.pop(name)
+        search = turn_tools.get("tool_search")
+        offer_turn_tools(search, turn_tools)
+        discovery_state = (getattr(search, "metadata", {}) or {}).get("discovery_state", {})
+        discovery_generation = discovery_state.get("generation", 0)
+        turn_tool_list = _registered_tool_schema_list(
+            {
+                name: tool
+                for name, tool in turn_tools.items()
+                if name.casefold() not in web_tools_unavailable_for_turn
+            },
+            self.tool_list,
+        )
+        self.invalidate_request_context(reason="permissions_changed")
+        self.store.append("permissions_changed_during_turn", {"mode": self.mode, "step": step})
+
     owl_apps_generation = getattr(self, "owl_apps_generation", 0)
     step_iterator = count(1) if turn_max_steps is None else range(1, turn_max_steps + 1)
     for step in step_iterator:
+        if not owl_mode:
+            _take_stricter_permissions()
         if (
             owl_mode
             and not chat_only
@@ -5299,7 +5550,9 @@ def run_turn(
             discovery_generation = 0
             if "tool_search" in available:
                 turn_tools["tool_search"] = available["tool_search"]
-                offer_turn_tools(turn_tools["tool_search"], turn_tools)
+                offer_turn_tools(
+                    turn_tools["tool_search"], turn_tools, joining=joins_tools(self.client)
+                )
                 discovery_state = turn_tools["tool_search"].metadata.get("discovery_state", {})
                 discovery_generation = discovery_state.get("generation", 0)
             turn_tool_list = _registered_tool_schema_list(
@@ -5577,6 +5830,7 @@ def run_turn(
                 trailing_user_contexts=(context_after,) if context_after else (),
                 step_system_prompts=suffix_prompts,
                 turn_request=user_message if peer_message is None else None,
+                kept_user_context=kept_context.content if keep_context_in_history else "",
             )
             if supplied:
                 request = [
@@ -5590,6 +5844,10 @@ def run_turn(
                     for m in request
                 ]
             return plan_request_suffix(self, request)
+
+        def _note_joined_tools(offered: list[dict[str, Any]] = turn_tool_list) -> None:
+            """Say in the history where tools joined since the chat began (prompt_reuse.py)."""
+            join_late_tools(self, [_tool_schema_function_name(schema) for schema in offered])
 
         def _provider_request_messages_builder(
             persistent_messages: list[dict[str, Any]],
@@ -5808,7 +6066,7 @@ def run_turn(
             fit_builder: Callable[[list[dict[str, Any]]], list[dict[str, Any]]] | None = None,
             step_tools: list[dict[str, Any]] = turn_tool_list,
         ) -> bool:
-            nonlocal defer_steering_until_turn_end
+            nonlocal defer_steering_until_turn_end, person_wrote_since_gate_clear
             if inbox is None or defer_steering_until_turn_end:
                 return False
             try:
@@ -5846,7 +6104,10 @@ def run_turn(
             else:
                 if steered_messages:
                     timed_out_commands.clear()
+                    repeated_outcomes.clear()
+                    person_wrote_since_gate_clear = True
                     self.messages.extend(steered_messages)
+                    written_by_the_person.extend(steered_texts)
                     if delivery is not None and len(steered_messages) == len(steered_texts):
                         delivery.read = True
                     user_questions = question_broker(self.surface)
@@ -5885,6 +6146,7 @@ def run_turn(
         output_limit_reached = False
         # A cut-off reply that arrived as an ordinary response (not as LLMOutputLimitError).
         output_limit_seen_in_reply = False
+        _note_joined_tools()
         request_messages = _request_messages_for_step(self.messages)
         local_oversize = False
         refused_request: LLMError | None = None
@@ -5925,6 +6187,7 @@ def run_turn(
                     return _deadline_exhausted_result("compaction_llm", step=step)
                 if compacted:
                     plan_after_compaction(self)
+                    repeated_outcomes.clear()
                     self.invalidate_request_context(reason="conversation_compacted")
                     if self.read_ledger is not None:
                         self.read_ledger.reset()
@@ -5994,6 +6257,7 @@ def run_turn(
                 _deliver_pending_user_steering(
                     steer_inbox, step, private_step or late_request_builder
                 )
+            _note_joined_tools()
             request_messages = late_request_builder(self.messages)
             # Private tool output must be projected out of the response text after the
             # complete response arrives, so requests that carry it do not stream.
@@ -6050,10 +6314,13 @@ def run_turn(
                 )
             )
             try:
-                with temporarily_clamp_client_timeout(
-                    self.client,
-                    deadline,
-                    operation="main_llm",
+                with (
+                    temporarily_clamp_client_timeout(
+                        self.client,
+                        deadline,
+                        operation="main_llm",
+                    ),
+                    measured_request_input(self.client, _measured_step_request),
                 ):
                     local_oversize = (
                         owl_mode
@@ -6206,6 +6473,7 @@ def run_turn(
                             plan_after_compaction(self)
                             if self.read_ledger is not None:
                                 self.read_ledger.reset()
+                            repeated_outcomes.clear()
                             self.invalidate_request_context(reason="provider_overflow_compaction")
                             # Include late steering in the retry budget check as
                             # well as the request that follows it.
@@ -6266,6 +6534,7 @@ def run_turn(
                     )
 
                 if compacted:
+                    _note_joined_tools()
                     request_messages = _provider_request_messages_builder(self.messages)
                     try:
                         if not _deadline_allows(
@@ -6295,10 +6564,13 @@ def run_turn(
                         )
                         try:
                             response_was_streamed = provider_stream
-                            with temporarily_clamp_client_timeout(
-                                self.client,
-                                deadline,
-                                operation="context_overflow_retry",
+                            with (
+                                temporarily_clamp_client_timeout(
+                                    self.client,
+                                    deadline,
+                                    operation="context_overflow_retry",
+                                ),
+                                measured_request_input(self.client, _measured_step_request),
                             ):
                                 _note_parent_request_for_keepalive(
                                     messages=request_messages,
@@ -6451,10 +6723,13 @@ def run_turn(
                     )
                     try:
                         response_was_streamed = False
-                        with temporarily_clamp_client_timeout(
-                            self.client,
-                            deadline,
-                            operation="main_llm_retry",
+                        with (
+                            temporarily_clamp_client_timeout(
+                                self.client,
+                                deadline,
+                                operation="main_llm_retry",
+                            ),
+                            measured_request_input(self.client, _measured_step_request),
                         ):
                             _note_parent_request_for_keepalive(
                                 messages=request_messages,
@@ -6710,7 +6985,32 @@ def run_turn(
             if ephemeral_tools_exposed
             else persistence_safe_response_with_replay
         )
+        response_as_written = resp
         resp = redact_sensitive_response_taints(resp, durable_response_taints)
+        calls_as_written: set[str] = set()
+        calls_with_keys: set[str] = set()
+        if resp is not response_as_written:
+            for tool_call, hidden in zip(
+                getattr(response_as_written, "tool_calls", None) or [],
+                getattr(resp, "tool_calls", None) or [],
+                strict=True,
+            ):
+                if hidden.arguments == tool_call.arguments:
+                    continue
+                called = turn_tools.get(tool_call.name)
+                runs = values_in_calls.runs_as_written(
+                    tool_call.name,
+                    tool_call.arguments,
+                    root=Path(self.root),
+                    folder=working_folder(),
+                    written="\n".join(written_by_the_person),
+                    metadata=called.metadata if called is not None else None,
+                )
+                if runs:
+                    calls_as_written.add(tool_call.id)
+                elif runs is False:
+                    calls_with_keys.add(tool_call.id)
+            resp = with_called_arguments(resp, response_as_written, calls_as_written)
         # Only declared private tools retain raw dispatch arguments. Public
         # tools in the same batch still cross the existing exfiltration guard.
         if private_dispatch_arguments:
@@ -7308,6 +7608,31 @@ def run_turn(
             durable_assistant_message = redact_assistant_tool_call_message(
                 assistant_message, tool_metadata_by_name=tool_retention_metadata
             )
+            # Calls that ran as they were written hold no value of a file with keys in the saved log
+            # and in what is shown. The running chat keeps them: a message that changes after it was
+            # sent makes the provider read everything again and refuse the thinking it signed.
+            saved_assistant_message = durable_assistant_message
+            if calls_as_written and not ephemeral_tools_exposed:
+                as_kept = [
+                    replace(
+                        call,
+                        arguments=values_in_calls.as_kept(
+                            call.name, call.arguments, durable_response_taints
+                        ),
+                    )
+                    for call in tool_calls
+                    if call.id in calls_as_written
+                ]
+                saved_assistant_message = redact_assistant_tool_call_message(
+                    assistant_message_from_response(
+                        with_called_arguments(
+                            redact_sensitive_response_taints(resp, durable_response_taints),
+                            replace(resp, tool_calls=as_kept),
+                            calls_as_written,
+                        )
+                    ),
+                    tool_metadata_by_name=tool_retention_metadata,
+                )
             _phase_update_key(
                 "phase_running_tool_steps",
                 count=len(tool_calls),
@@ -7318,7 +7643,7 @@ def run_turn(
                 prior_visible_text=last_visible_assistant_text,
                 extra_payload={
                     "tool_calls": [tc.name for tc in tool_calls],
-                    "message": durable_assistant_message,
+                    "message": saved_assistant_message,
                 },
                 streamed_text_emitted=streamed_text_emitted,
             )
@@ -7640,7 +7965,11 @@ def run_turn(
             parallel_nonwriting_shared = bool(
                 self.cfg.subagent_orchestration.parallel_nonwriting_shared
             )
-            if self.subagent_depth != 0 or connector_verification_tools is not None:
+            if (
+                self.subagent_depth != 0
+                or connector_verification_tools is not None
+                or self.stricter_permissions is not None
+            ):
                 parallel_subagent_partition = _ParallelSubagentBatchPartition(
                     eligible=(),
                     deferred=tuple(tool_calls),
@@ -7702,6 +8031,15 @@ def run_turn(
                     [copy.deepcopy(tc.arguments) for tc in parallel_subagent_calls],
                     parent_cancellation_token=cancellation_token,
                 )
+                if not run_ids:
+                    # None was started, so each call gets its own answer below.
+                    parallel_subagent_partition = _ParallelSubagentBatchPartition(
+                        eligible=(),
+                        deferred=tuple(tool_calls),
+                    )
+                    parallel_subagent_calls = ()
+                    prelaunched_subagent_call_ids = set()
+                    deferred_subagent_call_ids = {tc.id for tc in tool_calls}
                 parallel_subagent_run_ids.update(
                     {
                         tc.id: run_id
@@ -7749,7 +8087,7 @@ def run_turn(
                 nested=self.subagent_depth != 0,
                 tool_availability=turn_tool_availability,
             )
-            if serialization_details is not None:
+            if serialization_details is not None and self.stricter_permissions is None:
                 serialization_reason, deferred_roles = serialization_details
                 subagent_call_count = sum(
                     1 for call in tool_calls if _is_subagent_run_tool_call(call)
@@ -7948,10 +8286,14 @@ def run_turn(
                     tc.arguments,
                     tool_metadata=getattr(tool, "metadata", None),
                 )
-                durable_tool_arguments = redact_sensitive_tool_arguments(
+                durable_tool_arguments = values_in_calls.as_kept(
                     effective_tool_name,
-                    tc.arguments,
-                    boundary=initial_sensitive_boundary,
+                    redact_sensitive_tool_arguments(
+                        effective_tool_name,
+                        tc.arguments,
+                        boundary=initial_sensitive_boundary,
+                    ),
+                    sensitive_response_taints,
                 )
                 tool_call_payload: dict[str, Any] = {
                     "name": tc.name,
@@ -8049,6 +8391,8 @@ def run_turn(
                         effective_tool_name, availability=turn_tool_availability
                     )
                 )
+                # "cat .env && rm .env" leaves nothing to compare its output with.
+                key_files_before[tc.id] = key_files_of(effective_tool_arguments)
                 invalid_tool_arguments_json = _tool_call_has_invalid_tool_arguments_json(tc)
                 if not invalid_tool_arguments_json:
                     unreadable_calls_in_a_row = 0
@@ -8185,6 +8529,15 @@ def run_turn(
                         "dispatched": False,
                         "dispatch_state": "not_dispatched",
                     }
+                elif tc.id in calls_with_keys and tc.id not in private_dispatch_arguments:
+                    result = dict(NOT_PASSED_ON)
+                elif (
+                    not owl_mode
+                    and self.stricter_permissions is not None
+                    # A helper that started before the choice has a result of its own.
+                    and tc.id not in prelaunched_subagent_call_ids
+                ):
+                    result = dict(NOT_STARTED)
                 elif (
                     not owl_mode
                     and (
@@ -8673,6 +9026,14 @@ def run_turn(
                                     result = {"error": str(e)}
                                 if isinstance(e, ToolError) and e.denial_code is not None:
                                     guardrail_denial = {"error_code": e.denial_code}
+                            except CommandCancelledError as e:
+                                # A stop is no failure of the tool. Its notes tell the model what
+                                # became of the files.
+                                said = [
+                                    "Stopped because the run was cancelled.",
+                                    *getattr(e, "__notes__", ()),
+                                ]
+                                result = {"error": " ".join(said), "cancelled": True}
                             except Exception as e:  # noqa: BLE001
                                 if effective_tool_name.casefold() in WEB_TOOL_NAMES:
                                     if is_recoverable_web_tool_error(e):
@@ -8715,6 +9076,14 @@ def run_turn(
                                             result["error_code"] = "mcp_timeout"
                                         elif isinstance(e, McpTransportError):
                                             result["error_code"] = "mcp_transport_error"
+                                        # A result names the server and the tool it came from.
+                                        # A step whose result never came is still that step.
+                                        called = getattr(tool, "metadata", None) or {}
+                                        if server := called.get("mcp_server_id"):
+                                            result.update(
+                                                server_id=server,
+                                                tool_name=called.get("mcp_tool_id"),
+                                            )
                             if (
                                 effective_tool_name.casefold() in WEB_TOOL_NAMES
                                 and isinstance(result, dict)
@@ -8739,11 +9108,8 @@ def run_turn(
                             and result.get("error_code") == "unexpected_workspace_mutation"
                         ):
                             result = copy.deepcopy(parallel_subagent_batch_failure)
-                        sensitive_boundary = sensitive_tool_boundary(
-                            effective_tool_name,
-                            effective_tool_arguments,
-                            result=result,
-                            tool_metadata=getattr(tool, "metadata", None),
+                        sensitive_boundary = result_boundary(
+                            tc.id, effective_tool_name, effective_tool_arguments, result, tool
                         )
                         hook_tool_arguments = redact_sensitive_tool_arguments(
                             effective_tool_name,
@@ -8798,12 +9164,10 @@ def run_turn(
                                     )
                                 )
                             )
-                sensitive_boundary = sensitive_tool_boundary(
-                    effective_tool_name,
-                    effective_tool_arguments,
-                    result=result,
-                    tool_metadata=getattr(tool, "metadata", None),
+                sensitive_boundary = result_boundary(
+                    tc.id, effective_tool_name, effective_tool_arguments, result, tool
                 )
+                complete_result = result
                 tool_visual_delivery = None
                 if isinstance(result, dict) and "error" not in result:
                     visual_delivery = getattr(
@@ -8835,6 +9199,7 @@ def run_turn(
                                 )
                                 if key in result
                             }
+                            visual_receipt["tool_call_id"] = tc.id
                             if ephemeral_visual:
                                 visual_receipt["retention"] = "one_authorized_request"
                                 for part in visual_message.get("content", []):
@@ -8842,6 +9207,7 @@ def run_turn(
                                     if isinstance(url, str):
                                         sensitive_response_taints.add(url)
                                         sensitive_response_taints.add(url.partition(",")[2])
+                                        values_in_calls.private.add(url.partition(",")[2])
                                         summary_protected_taints.update(
                                             (url, url.partition(",")[2])
                                         )
@@ -8860,6 +9226,9 @@ def run_turn(
                         raw_sensitive_result,
                         boundary=sensitive_boundary,
                     )
+                    if raw_sensitive_result == NOT_PASSED_ON:
+                        # Nothing of a file stands in it, and the model has to know why.
+                        result = {**result, **NOT_PASSED_ON}
                     result_stub_content = json.dumps(
                         result,
                         ensure_ascii=False,
@@ -8876,13 +9245,14 @@ def run_turn(
                             separators=(",", ":"),
                         )
                     )
-                    ephemeral_sensitive_result_content[tc.id] = raw_sensitive_result_content
-                    ephemeral_sensitive_arguments_content[tc.id] = json.dumps(
-                        effective_tool_arguments,
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                    sensitive_result_stubs[tc.id] = result_stub_content
+                    if not sensitive_boundary.values:
+                        ephemeral_sensitive_result_content[tc.id] = raw_sensitive_result_content
+                        ephemeral_sensitive_arguments_content[tc.id] = json.dumps(
+                            effective_tool_arguments,
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                        sensitive_result_stubs[tc.id] = result_stub_content
                 elapsed_ms = int((perf_counter() - t0) * 1000)
                 # Report the tool's ACTIVE runtime; time blocked on a human
                 # approval prompt is carried separately (approval_wait_ms).
@@ -9179,6 +9549,13 @@ def run_turn(
                     else:
                         repo_unknown_tool_activity_observed = True
                 timed_out_commands.note(effective_tool_name, effective_tool_arguments, result_dict)
+                repeated_step_notice = repeated_outcomes.note(
+                    effective_tool_name,
+                    effective_tool_arguments,
+                    complete_result,
+                    seconds=elapsed_ms / 1000,
+                    reads=_owl_step_reads(getattr(tool, "metadata", None)),
+                )
                 if status == "failed":
                     meta["error"] = str(
                         result.get("error")
@@ -9190,7 +9567,16 @@ def run_turn(
                         meta["blocked_by_remote_site"] = True
                     if result_dict.get("remote_site_reason"):
                         meta["remote_site_reason"] = str(result_dict["remote_site_reason"])
-                    if terminal_approval_declined_error is not None:
+                    if terminal_approval_declined_error is not None or (
+                        # Waiting on for an answer is no failure to learn from.
+                        owl_mode
+                        and _owl_step_waits(
+                            getattr(tool, "metadata", None),
+                            effective_tool_arguments,
+                            result_dict,
+                            getattr(self, "own_computer_grant", None),
+                        )
+                    ):
                         failed_tool_call_counts[retry_key] = prior_failures
                     elif prior_failures >= (3 if owl_mode else MAX_IDENTICAL_TOOL_CALL_FAILURES):
                         failed_tool_call_counts[retry_key] = prior_failures
@@ -9404,69 +9790,11 @@ def run_turn(
                 blast_radius_note = ""
                 blast_radius_payload: dict[str, Any] | None = None
                 if blast_radius_active:
-                    # Only changes to code that already existed have a blast radius:
-                    # a file the agent created this turn has no dependants yet.
-                    scope_inputs = tuple(
-                        sorted(
-                            execution_state.turn_touched_repo_paths
-                            - execution_state.agent_created_paths
-                        )
+                    _refresh_blast_radius_scope(
+                        code_changed=execution_state.verification_relevant_edit_generation
+                        != verification_relevant_generation_before_tool,
+                        wait_seconds=INDEX_WAIT_SECONDS,
                     )
-                    if scope_inputs and (
-                        scope_inputs != blast_radius_scope_inputs
-                        or execution_state.verification_relevant_edit_generation
-                        != verification_relevant_generation_before_tool
-                    ):
-                        if blast_radius_index is None:
-                            # One bounded walk per turn, taken the first time a change
-                            # to existing code actually lands.
-                            blast_radius_index = build_repo_test_index(self.root)
-                        retired_created_tests = absent_agent_created_tests(
-                            root=self.root,
-                            index=blast_radius_index,
-                            agent_created_paths=execution_state.agent_created_paths,
-                        )
-                    else:
-                        retired_created_tests = blast_radius_retired_created_tests
-                    if scope_inputs and (
-                        scope_inputs != blast_radius_scope_inputs
-                        or retired_created_tests != blast_radius_retired_created_tests
-                    ):
-                        blast_radius_scope_inputs = scope_inputs
-                        blast_radius_retired_created_tests = retired_created_tests
-                        # Preserve the original snapshot, including existing
-                        # deletions. Filter only tests created and removed in this
-                        # turn, before ranking/capping, and restore them if recreated.
-                        original_index = blast_radius_index or EMPTY_REPO_TEST_INDEX
-                        active_index = replace(
-                            original_index,
-                            test_files=tuple(
-                                path
-                                for path in original_index.test_files
-                                if path not in retired_created_tests
-                            ),
-                        )
-                        # Re-selection must not undo a shrink the runtime cap already
-                        # forced, or a later edit would silently hand back a scope
-                        # known to be too slow to run.
-                        execution_state.blast_radius_scope = apply_scope_shrink_rounds(
-                            select_blast_radius_scope(
-                                touched_paths=scope_inputs,
-                                index=active_index,
-                                policy=execution_state.blast_radius_policy,
-                            ),
-                            execution_state.blast_radius_shrink_rounds,
-                        )
-                        self.store.append(
-                            "blast_radius_scope_selected",
-                            {
-                                "step": step,
-                                "runtime_kind": self.runtime_kind.value,
-                                "index": active_index.as_payload(),
-                                "retired_agent_created_tests": list(retired_created_tests),
-                                **execution_state.blast_radius_scope.as_payload(),
-                            },
-                        )
                     # A scope that costs more than its runtime budget is narrowed to
                     # its nearest tests, never abandoned: an unmeasured blast radius
                     # is the failure this step exists to prevent.
@@ -9897,7 +10225,14 @@ def run_turn(
                     if (
                         result_dict.get("dispatched") is False
                         or result_dict.get("dispatch_state") == "not_dispatched"
+                        or _owl_step_waits(
+                            tool_metadata,
+                            effective_tool_arguments,
+                            result_dict,
+                            getattr(self, "own_computer_grant", None),
+                        )
                     ):
+                        # Nor does waiting on for something that isn't over yet.
                         for counts, counted_key in (
                             (owl_step_counts, step_key),
                             (owl_base_counts, retry_key),
@@ -10047,6 +10382,21 @@ def run_turn(
                             )
                         elif callable(emit_file) and failure == ErrorCause.FILE_FAILED:
                             emit_file("", {"failure": file_failure or {}})
+                    hidden_server = result_dict.get("server_id")
+                    hidden_tool = result_dict.get("tool_name")
+                    if (
+                        failure is None
+                        and not result_dict.get("is_error")
+                        and _called_tool_is(
+                            effective_tool_name, tool_metadata, hidden_server, hidden_tool
+                        )
+                        and hides_persons_words(
+                            hidden_server,
+                            str(hidden_tool),
+                            host=tool_metadata.get("host_mcp_tool") == hidden_tool,
+                        )
+                    ):
+                        hide_persons_words(self, effective_tool_arguments.get("text"))
                     emit_receipt = getattr(self.surface, "emit_owl_tool_receipt", None)
                     if callable(emit_receipt):
                         # A corrected column or row offset can resolve a failed CSV
@@ -10107,7 +10457,21 @@ def run_turn(
                                 stays_inside=inside
                                 and tool_metadata.get("owl_no_website_input") is True,
                             )
-                            if effective_tool_name in owl_team_actions:
+                            if job := _owl_job(
+                                "waiting_for_job", tool_metadata, result_dict, grant
+                            ):
+                                # Work on the person's computer that isn't over: nothing the
+                                # step did is confirmed until its end is seen (owl_turn.py).
+                                host_receipt = {"kind": "running", "job": job, "look": read_only}
+                            elif job := _owl_job("ended_job", tool_metadata, result_dict, grant):
+                                host_receipt = {
+                                    "kind": "completed"
+                                    if result_dict.get("completed") is True
+                                    else "ended",
+                                    "job": job,
+                                    "look": read_only,
+                                }
+                            elif effective_tool_name in owl_team_actions:
                                 host_receipt = team_receipt(
                                     effective_tool_name, effective_tool_arguments, result_dict
                                 )
@@ -10131,10 +10495,10 @@ def run_turn(
                             elif isinstance(result_dict, ApprovedHubRead) and result_dict.matches(
                                 tool_metadata.get("plugin_id"), effective_tool_name
                             ):
+                                # An allowed read of the person's app is what the owl saw, whole
+                                # or cut short (tools_assembly.py _run_hub).
                                 host_receipt = {
-                                    "kind": "partialRead"
-                                    if "completeness" in result_dict
-                                    else "read",
+                                    "kind": "read",
                                     "readScope": result_dict.scope,
                                     "round": step,
                                 }
@@ -10258,6 +10622,18 @@ def run_turn(
                                 # exited 0). What it printed is something the owl saw; it
                                 # confirms no outcome beyond that (owl_turn.py).
                                 host_receipt = {"kind": "completed"}
+                            elif answered_outside(tool_metadata, result_dict, grant):
+                                host_receipt = {"kind": "answered"}
+                        elif read_only and (
+                            job := _owl_job(
+                                "ended_job",
+                                tool_metadata,
+                                result_dict,
+                                getattr(self, "own_computer_grant", None),
+                            )
+                        ):
+                            # A look that shows how work ended that didn't succeed.
+                            host_receipt = {"kind": "ended", "job": job, "look": True}
                         elif uncertain and own_command:
                             # Its answer says what went wrong, and the owl read it.
                             host_receipt = {"kind": OWN_COMPUTER_COMMAND}
@@ -10329,7 +10705,15 @@ def run_turn(
                 _emit_tool_call_completed_event(
                     self.surface,
                     call_id=tc.id,
-                    success=status == "done",
+                    # A step whose question the person hasn't answered yet is not shown as failed.
+                    success=status == "done"
+                    or _owl_job(
+                        "waiting_for_job",
+                        getattr(tool, "metadata", None),
+                        result_dict,
+                        getattr(self, "own_computer_grant", None),
+                    )
+                    is not None,
                     result=result,
                     activity_metadata=command_metadata,
                 )
@@ -10374,6 +10758,8 @@ def run_turn(
                     > verification_attempts_before_tool
                     and not _pending_background_run_ids()
                     and not _live_background_processes_at_finalization()
+                    # Nothing counts as verified before the tests near it are known.
+                    and not blast_radius_index_pending
                 ):
                     # Checkpoint publication needs material work. A passing
                     # baseline remains evidence, not a verified implementation.
@@ -10419,6 +10805,15 @@ def run_turn(
                 model_result = result_for_model(
                     effective_tool_name, parent_result, effective_tool_arguments
                 )
+                model_reads_whole_result = model_result is parent_result
+                # For the model only, and first, so that the preview of a long result shows it.
+                told = (
+                    {"repeated_step": repeated_step_notice}
+                    if repeated_step_notice is not None and not owl_mode
+                    else {}
+                )
+                if told and isinstance(model_result, dict):
+                    model_result = {**told, **model_result}
                 content_for_message = json.dumps(
                     model_result,
                     ensure_ascii=False,
@@ -10493,7 +10888,7 @@ def run_turn(
                             }
                         # Verification's full evidence remains durable even
                         # when its concise model message is further offloaded.
-                        if effective_tool_name != "verify_run" or model_result is parent_result:
+                        if effective_tool_name != "verify_run" or model_reads_whole_result:
                             persisted_tool_result = offloaded_tool_result
                         raw_observation_payload = {
                             "name": tc.name,
@@ -10741,6 +11136,31 @@ def run_turn(
                             evidence_metadata.get("owl_own_computer") is True,
                         ),
                     )
+                if (
+                    sensitive_boundary.values
+                    and raw_observation_payload is None
+                    and isinstance(parent_result, dict)
+                ):
+                    # The next request holds what the command printed, and no later one. An output
+                    # that is kept as a preview stays without the secrets.
+                    printed = {
+                        key: value
+                        for key, value in raw_sensitive_result.items()
+                        if result_dict.get(key) != value
+                    }
+                    ephemeral_sensitive_result_content[tc.id] = json.dumps(
+                        {
+                            **told,
+                            **result_for_model(
+                                effective_tool_name,
+                                {**parent_result, **printed},
+                                effective_tool_arguments,
+                            ),
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    sensitive_result_stubs[tc.id] = content_for_message
                 self.messages.append(
                     {
                         "role": "tool",
@@ -11135,11 +11555,11 @@ def run_turn(
             blocked_steps_in_a_row = (
                 blocked_steps_in_a_row + 1 if step_blocked_calls >= len(tool_calls) else 0
             )
+            went_round_for_too_long = repeated_outcomes.end_round() and not owl_mode
             # A turn with a step limit already ends there, and reports that limit.
             if (
-                blocked_steps_in_a_row >= MAX_BLOCKED_STEPS_IN_A_ROW
-                and _current_turn_step_limit() is None
-            ):
+                blocked_steps_in_a_row >= MAX_BLOCKED_STEPS_IN_A_ROW or went_round_for_too_long
+            ) and _current_turn_step_limit() is None:
                 blocked_payload = {
                     "step": step,
                     "blocked_steps": blocked_steps_in_a_row,
@@ -11155,9 +11575,7 @@ def run_turn(
                 )
                 final_text = self._emit_forced_final_summary_before_termination(
                     reason="repeated_blocked_call_backstop",
-                    termination_cause=(
-                        "the same failing step was repeated without trying anything else"
-                    ),
+                    termination_cause=("the same step was repeated without getting any further"),
                     termination_kind="execution_guard_stagnation",
                     max_steps=_current_turn_step_limit(),
                     language=turn_language,
@@ -12196,20 +12614,31 @@ def run_turn(
 
         if completion_gate_enabled:
             if self.one_shot_execution:
-                verification_claim_kind = _successful_verification_claim_kind(final_text)
-                matching_execution_evidence = (
-                    _fresh_executed_evidence_for_claim(
-                        execution_state,
-                        claim_kind=verification_claim_kind,
-                    )
-                    if verification_claim_kind is not None
-                    else []
-                )
+                unmade_check = None
                 if (
-                    execution_state.material_edit_count > 0
-                    and verification_claim_kind is not None
-                    and not matching_execution_evidence
+                    final_text
+                    and execution_state.material_edit_count > 0
+                    and not execution_evidence_forced_logged
+                    and not _fresh_test_runs(execution_state)
                 ):
+                    steps_taken = turn_receipts(self.store.events_since(turn_log_start)[0])
+                    # An answer that only comes back after a note, without a step in between,
+                    # has been read already.
+                    if read_answer != (final_text, len(steps_taken)):
+                        try:
+                            unmade_check = claim_of_an_unmade_check(
+                                _answer_check_chat,
+                                final_text,
+                                steps_taken,
+                            )
+                        except CheckClaimUnavailable:
+                            self.store.append("check_claim_unavailable", {"step": step})
+                        if unmade_check is None:
+                            read_answer = (final_text, len(steps_taken))
+                if unmade_check is not None:
+                    evidence_corrective = _EXECUTION_EVIDENCE_FINALIZATION_CORRECTIVE.format(
+                        claim=unmade_check
+                    )
                     execution_evidence_violation_count += 1
                     violation_payload = {
                         "step": step,
@@ -12219,7 +12648,7 @@ def run_turn(
                         ),
                         "runtime_kind": self.runtime_kind.value,
                         "content": final_text,
-                        "claim_kind": verification_claim_kind,
+                        "claim": unmade_check,
                         "required_generation": (
                             execution_state.verification_relevant_edit_generation
                         ),
@@ -12247,25 +12676,25 @@ def run_turn(
                             )
                         blocking_finalization_correctives_sent += 1
                         _append_controller_system_message(
-                            _EXECUTION_EVIDENCE_FINALIZATION_CORRECTIVE,
+                            evidence_corrective,
                             intervention_class="finalization_checklist",
                             detail="execution_evidence_finalization_guard",
                             step=step,
                             metadata={
                                 "stage": "execution_evidence",
                                 "problems": ["missing_execution_evidence"],
-                                "claim_kind": verification_claim_kind,
+                                "claim": unmade_check,
                                 "violation_count": execution_evidence_violation_count,
                                 "correctives_sent": blocking_finalization_correctives_sent,
                                 "corrective_cap": MAX_BLOCKING_FINALIZATION_CORRECTIVES,
                             },
                         )
-                        last_nudge_text_sent = _EXECUTION_EVIDENCE_FINALIZATION_CORRECTIVE
+                        last_nudge_text_sent = evidence_corrective
                         self.store.append(
                             "execution_evidence_finalization_blocked",
                             {
                                 **violation_payload,
-                                "message": _EXECUTION_EVIDENCE_FINALIZATION_CORRECTIVE,
+                                "message": evidence_corrective,
                                 "correctives_sent": blocking_finalization_correctives_sent,
                             },
                         )
@@ -12422,6 +12851,9 @@ def run_turn(
                     self.root,
                     execution_state.repro_artifact_paths,
                 )
+            if blast_radius_index_pending:
+                # The turn never ends unmeasured because the computer was slow.
+                _refresh_blast_radius_scope(code_changed=False, wait_seconds=None)
             gate_problems = _completion_gate_problems(
                 state=execution_state,
                 final_text=final_text,
@@ -12678,6 +13110,7 @@ def run_turn(
                 # any particular tool, model, prompt, or endpoint failure.
                 if final_text:
                     last_gate_clear_assistant_text = final_text
+                    person_wrote_since_gate_clear = False
                 gate_stage = "spec_faithfulness_advisory"
                 decision = _build_completion_gate_decision(
                     stage="complete",
@@ -12773,6 +13206,7 @@ def run_turn(
                 adversarial_review_advisory_sent = True
                 if final_text:
                     last_gate_clear_assistant_text = final_text
+                    person_wrote_since_gate_clear = False
                     assistant_message = assistant_message_from_response(resp, content=final_text)
                     self.messages.append(assistant_message)
                     last_visible_assistant_text = self._keep_assistant_draft(

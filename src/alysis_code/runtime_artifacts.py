@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 ROOT_RUNTIME_ARTIFACT_DIR_NAMES = frozenset(
     {
@@ -56,16 +56,16 @@ def _is_rust_target_runtime_artifact(
 ) -> bool:
     if not parts:
         return False
-    if root is None:
+    # Asked for each file of a workspace: only a path with such a folder is worth a look at the disk.
+    if root is None or RUST_RUNTIME_ARTIFACT_DIR_NAME not in parts:
         return False
 
-    root_resolved = root.resolve()
     if parts[0] == RUST_RUNTIME_ARTIFACT_DIR_NAME:
-        return (root_resolved / RUST_MANIFEST_FILENAME).is_file()
+        return (root / RUST_MANIFEST_FILENAME).is_file()
     for index, segment in enumerate(parts[:-1]):
         if segment != RUST_RUNTIME_ARTIFACT_DIR_NAME:
             continue
-        target_parent = root_resolved.joinpath(*parts[:index])
+        target_parent = root.joinpath(*parts[:index])
         if (target_parent / RUST_MANIFEST_FILENAME).is_file():
             return True
     return False
@@ -105,7 +105,10 @@ def is_runtime_artifact_path(path: str, *, root: Path | None = None) -> bool:
     if not cleaned:
         return False
 
-    parts = tuple(segment for segment in PurePosixPath(cleaned).parts if segment not in {"", "."})
+    # Asked for each file of a workspace, so without a path object.
+    parts = tuple(segment for segment in cleaned.split("/") if segment not in {"", "."})
+    if cleaned.startswith("/"):
+        parts = ("/", *parts)
     if not parts:
         return False
     if parts[0] in ROOT_RUNTIME_ARTIFACT_DIR_NAMES:

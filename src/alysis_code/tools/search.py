@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import unicodedata
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable
 from itertools import islice
 from pathlib import Path
@@ -19,15 +19,17 @@ from typing import Any, TextIO
 
 from ..command_text import command_text
 from ..file_worker_confinement import worker_is_confined
+from ..git_safe import git_spelling
 from ..host_programs import host_program
 from ..linked_folders import has_second_name, walk_without_links
 from ..patient_wait import PatientLimit, ProgressWatch, WorkDone, process_tree_work
 from ..process_reaping import run_patiently
 from ..project_folders import containing_root
-from ..sensitive_paths import in_key_folder
+from ..sensitive_paths import in_key_folder, secret_files_note, sensitive_path_category
 from ..unicode_text import ALIKE_CHARACTERS
 from .errors import SearchError
-from .path_globs import clean_globs, glob_matches, matches_globs
+from .ignore_rules import IgnoreRules
+from .path_globs import clean_globs, last_match, matches_globs
 
 # Whether a ripgrep file runs with these options. Asking starts it, which takes longer than
 # most searches.
@@ -37,6 +39,10 @@ _SEARCH_RG_MAX_MATCH_TEXT_CHARS = 240
 _SEARCH_RG_MAX_OUTPUT_CHARS = 12_000
 _SEARCH_RG_MAX_CONTEXT_LINES = 5
 _SEARCH_RG_MAX_RESULTS = 500
+# How far ``_ignored_folder_globs`` goes: about 0.05 seconds, and a part of the 32,767 characters
+# that Windows allows for a command.
+_RG_ENTRIES_LOOKED_AT = 20_000
+_RG_IGNORED_FOLDERS_CHARS = 8_000
 _RG_PROBE_LIMIT = PatientLimit(quiet_s=5, longest_s=60)
 # The time one search gets to work. On a busy computer that takes longer on the clock.
 _SEARCH_RG_TIMEOUT_S = 15.0
@@ -144,6 +150,69 @@ def _shown_path(rel_path: str) -> str:
     return rel_path.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
 
 
+def _says_a_name(glob: str) -> bool:
+    """Whether a pattern says something about a file's name: "*.yml" does, "src/**" doesn't."""
+    return bool(glob.rpartition("/")[2].strip("*?"))
+
+
+def _is_hidden(parts: tuple[str, ...], globs: list[str]) -> bool:
+    """Whether a search leaves out the file at ``parts`` for a name with a leading dot.
+
+    A pattern asks for such a file when it says something about its name: "*.yml" and ".env*" do,
+    "*" and "src/**" don't.
+    """
+    if any(part.startswith(".") for part in parts[:-1]):
+        return True
+    if not parts[-1].startswith("."):
+        return False
+    about_names = [glob for glob in globs if not glob.startswith("!") and _says_a_name(glob)]
+    return last_match(about_names, "/".join(parts)) is None
+
+
+def _ignored_folder_globs(
+    base: Path, rules: IgnoreRules, globs: list[str], *, include_hidden: bool
+) -> list[str]:
+    """Patterns that keep ripgrep out of the ignored folders that ``globs`` take.
+
+    "**/*" takes folders too, and ripgrep then reads what an ignore file leaves out. Such a match
+    is dropped later, but installed packages can hold more of them than there is time for. Only
+    the folders nearest the top are looked for, so that a search in a huge project starts at once.
+    """
+    found: list[str] = []
+    room = _RG_IGNORED_FOLDERS_CHARS
+    left = _RG_ENTRIES_LOOKED_AT
+    waiting: deque[tuple[str, ...]] = deque([()])
+    while waiting and left > 0:
+        above = waiting.popleft()
+        try:
+            with os.scandir(base.joinpath(*above)) as listed:
+                entries = list(listed)
+        except OSError:
+            continue  # It is ripgrep that says so.
+        left -= len(entries)
+        for entry in entries:
+            if entry.name == ".git" or (entry.name.startswith(".") and not include_hidden):
+                continue
+            if not entry.is_dir(follow_symlinks=False) or entry.is_junction():
+                continue
+            parts = (*above, entry.name)
+            if not rules.leave_out(parts, is_dir=True):
+                waiting.append(parts)
+                continue
+            rel = "/".join(parts)
+            glob = "!/" + re.sub(r"([\\*?\[\]{}])", r"\\\1", rel) + "/"
+            # ripgrep takes no pattern that isn't valid Unicode, and by itself it stays out of a
+            # folder that no pattern takes.
+            if (
+                len(glob) <= room
+                and rel == _shown_path(rel)
+                and last_match(globs, rel, is_dir=True)
+            ):
+                room -= len(glob)
+                found.append(glob)
+    return found
+
+
 def _iter_candidate_files(
     *,
     root: Path,
@@ -156,68 +225,32 @@ def _iter_candidate_files(
         yield base
         return
 
-    # As in a shell, "*" leaves a name with a leading dot out and ".eslintrc*" asks for it.
-    names_hidden = [
-        glob for glob in globs if not glob.startswith("!") and glob.rpartition("/")[2][:1] == "."
-    ]
-    # Each folder's ignore rules with its ancestors', from the outermost in: (folder, patterns).
-    rules_by_folder: dict[str, list[tuple[str, list[str]]]] = {}
+    # A confined worker opens nothing above the folder it searches.
+    rules = IgnoreRules(base, root=None if worker_is_confined() else containing_root(root, base))
     for current_root, dirnames, filenames in walk_without_links(base):
-        folder = "" if Path(current_root) == base else _rel_path(base, Path(current_root)) + "/"
-        rules = rules_by_folder.pop(current_root, [])
-        if patterns := _ignore_patterns(Path(current_root)):
-            rules = [*rules, (folder, patterns)]
+        above = Path(current_root).relative_to(base).parts
         kept = []
         for dirname in sorted(dirnames):
             if dirname == ".git" or (not include_hidden and dirname.startswith(".")):
                 continue
-            if _is_ignored(f"{folder}{dirname}", rules, is_dir=True):
+            if rules.leave_out((*above, dirname), is_dir=True):
                 continue
             kept.append(dirname)
-            rules_by_folder[os.path.join(current_root, dirname)] = rules
         dirnames[:] = kept
         for filename in sorted(filenames):
             path = Path(current_root) / filename
             if path.is_symlink() or not path.is_file():
                 continue
-            base_rel = f"{folder}{filename}"
-            # Hidden folders are out already, except the searched one, which was asked for.
-            if (
-                not include_hidden
-                and filename.startswith(".")
-                and not any(glob_matches(glob, base_rel) for glob in names_hidden)
-            ):
+            parts = (*above, filename)
+            base_rel = "/".join(parts)
+            if not include_hidden and _is_hidden(parts, globs):
                 continue
             if not matches_globs(base_rel, globs):
                 continue
             # As in ripgrep, a pattern that asks for a file wins over one that ignores it.
-            if all(glob.startswith("!") for glob in globs) and _is_ignored(base_rel, rules):
+            if all(glob.startswith("!") for glob in globs) and rules.leave_out(parts):
                 continue
             yield path
-
-
-def _ignore_patterns(folder: Path) -> list[str]:
-    patterns: list[str] = []
-    for name in (".gitignore", ".ignore", ".rgignore"):
-        try:
-            text = (folder / name).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            continue
-        for line in text.splitlines():
-            pattern = line.strip()
-            if pattern and not pattern.startswith("#"):
-                patterns.append(pattern)
-    return patterns
-
-
-def _is_ignored(rel_path: str, rules: list[tuple[str, list[str]]], *, is_dir: bool = False) -> bool:
-    """Whether ignore files leave a path out: the innermost folder's last match decides."""
-    for folder, patterns in reversed(rules):
-        inner = rel_path[len(folder) :]
-        for pattern in reversed(patterns):
-            if glob_matches(pattern.removeprefix("!"), inner, is_dir=is_dir):
-                return not pattern.startswith("!")
-    return False
 
 
 def _context_entries_from_lines(
@@ -486,6 +519,30 @@ def _in_another_encoding(command: list[str], *, base: Path) -> list[Path] | None
     return [Path(os.fsdecode(name)) for name in done.stdout.split(b"\0") if name]
 
 
+def _secret_files(command: list[str], *, root: Path, base: Path) -> list[Path] | None:
+    """The files in the scope of ``command`` that may hold secrets, whatever is in them.
+
+    None when it did not get to an answer.
+    """
+    above = _rel_path(root, base)
+    if not base.is_dir():
+        return [base] if sensitive_path_category(above) else []
+    try:
+        done = run_patiently(
+            [*command, "--files", "--null", os.fspath(base)],
+            limit=_ENCODING_CHECK_LIMIT,
+            cwd=os.fspath(base),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    # As text: a path object for each file of a big project takes far longer than the listing.
+    start = len(os.fspath(base))
+    names = os.fsdecode(done.stdout).split("\0")
+    return [
+        Path(name) for name in names if name and sensitive_path_category(f"{above}/{name[start:]}")
+    ]
+
+
 def _other_encodings_note(paths: list[str] | None) -> dict[str, Any]:
     if paths is None:
         return {
@@ -527,7 +584,7 @@ def search_rg(
     root_abs = root.resolve()
     base = (root_abs / root_path).resolve()
     try:
-        containing_root(root_abs, base)
+        project = containing_root(root_abs, base)
     except ValueError as e:
         raise SearchError(f"root_path escapes root: {root_path}") from e
     if not base.exists():
@@ -574,10 +631,49 @@ def search_rg(
                 elsewhere[path] = True
         return elsewhere[path]
 
-    def _left_out(path: Path) -> bool:
+    asks_for_files = any(not glob.startswith("!") for glob in cleaned_globs)
+    rules = IgnoreRules(base, root=project) if base.is_dir() else None
+    out_of_scope: dict[Path, bool] = {}
+
+    def _stays_out(path: Path) -> bool:
+        """Whether ripgrep showed a file that isn't in the scope of the search.
+
+        A pattern such as "src/**" matches folders too, and ripgrep then enters them although an
+        ignore file or a leading dot leaves them out. Its rules don't know the spelling in which
+        a Mac's disk can store a name, nor the ignore files above the searched folder.
+        """
+        rel = _rel_path(base, path)
+        parts = tuple(rel.split("/"))
+        if asks_for_files and not include_hidden and _is_hidden(parts, cleaned_globs):
+            return True
+        if rules is None or worker_is_confined():
+            return False  # It reads no ignore files.
+        if asks_for_files:
+            return rules.leave_out_folder_of(parts)
+        return (base != project or git_spelling(rel) != rel) and rules.leave_out(parts)
+
+    def _said_elsewhere(path: Path) -> bool:
+        """Whether a file isn't in the scope, or the caller itself says that it is left out."""
+        if base.is_dir():
+            if path not in out_of_scope:
+                out_of_scope[path] = _stays_out(path)
+            if out_of_scope[path]:
+                return True
         if without_links and _belongs_elsewhere(path):
             return True
         return without_keys and in_key_folder(_rel_path(root_abs, path))
+
+    def _may_hold_secrets(path: Path) -> bool:
+        return sensitive_path_category(_rel_path(root_abs, path)) is not None
+
+    def _left_out(path: Path) -> bool:
+        return _may_hold_secrets(path) or _said_elsewhere(path)
+
+    def _secrets_note(paths: list[Path] | None) -> dict[str, Any]:
+        return secret_files_note(
+            None if paths is None else [_shown_path(_rel_path(root_abs, path)) for path in paths],
+            instead="Open one with fs_read if the task needs it.",
+        )
 
     started = time.monotonic()
     limit = PatientLimit(quiet_s=_SEARCH_RG_TIMEOUT_S, longest_s=_SEARCH_RG_LONGEST_S)
@@ -656,9 +752,18 @@ def search_rg(
             scope.append("--hidden")
         for g in cleaned_globs:
             scope.extend(["--glob", g])
-        if include_hidden:
+        if include_hidden or asks_for_files:
             # Last, so that no pattern of the call brings Git's own files back.
             scope.extend(["--glob", "!.git", "--glob", "!.git/**"])
+        if any(not glob.startswith("!") and not _says_a_name(glob) for glob in cleaned_globs):
+            # These patterns take folders as well, also those that ``_stays_out`` leaves out.
+            if base.is_dir() and not include_hidden:
+                scope.extend(["--glob", "!.*/"])
+            if rules is not None and not worker_is_confined():
+                for g in _ignored_folder_globs(
+                    base, rules, cleaned_globs, include_hidden=bool(include_hidden)
+                ):
+                    scope.extend(["--glob", g])
         cmd = [
             *scope,
             "--json",
@@ -776,6 +881,9 @@ def search_rg(
             raise SearchError(stderr_text or f"rg failed with exit code {returncode}")
 
         not_utf8 = [] if pattern.isascii() else _in_another_encoding(scope, base=base)
+        secret_files = _secret_files(scope, root=root_abs, base=base)
+        if secret_files is not None:
+            secret_files = [path for path in secret_files if not _said_elsewhere(path)]
 
         return {
             "pattern": pattern,
@@ -792,6 +900,7 @@ def search_rg(
             "include_hidden": bool(include_hidden),
             "before_context": safe_before_context,
             "after_context": safe_after_context,
+            **_secrets_note(secret_files),
             **_other_encodings_note(
                 None
                 if not_utf8 is None
@@ -810,6 +919,7 @@ def search_rg(
     )
 
     files_searched = 0
+    secret_files: list[Path] = []
     cpu_before = time.thread_time()
     watch = ProgressWatch(
         limit,
@@ -875,6 +985,9 @@ def search_rg(
                 continue
             if without_keys and in_key_folder(_rel_path(root_abs, p)):
                 continue
+            if _may_hold_secrets(p):
+                secret_files.append(p)
+                continue
             if p != base and _looks_binary(p):
                 continue
             if not _search_file(p):
@@ -897,5 +1010,6 @@ def search_rg(
         "include_hidden": bool(include_hidden),
         "before_context": safe_before_context,
         "after_context": safe_after_context,
+        **_secrets_note(secret_files),
         **_other_encodings_note(list(not_utf8_shown)),
     }

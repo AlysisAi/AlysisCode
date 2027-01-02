@@ -849,10 +849,9 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
         name="report_blocker",
         description=(
             "Report a concrete obstacle that prevents this top-level execute turn from "
-            "completing safely. Supply the user-facing explanation in message and use this "
-            "as the final tool call when no available tool can resolve the obstacle. The host "
-            "uses the successful tool result as a structured blocker signal; words in message "
-            "never control routing or completion."
+            "completing safely. Use it as the final tool call when no available tool can "
+            "resolve the obstacle. Once accepted, message is the whole final answer and "
+            "nothing follows it."
         ),
         parameters={
             "type": "object",
@@ -860,9 +859,9 @@ _BUILTIN_TOOL_METADATA: tuple[BuiltinToolMetadata, ...] = (
                 "message": {
                     "type": "string",
                     "description": (
-                        "User-facing explanation of what prevents completion. Any language, "
-                        "script, or punctuation is allowed; maxLength is transport protection "
-                        "only."
+                        "The complete final answer, in the user's language: what was done and "
+                        "its result, what was checked, what prevents the rest, and what the "
+                        "user can do."
                     ),
                     "maxLength": REPORT_BLOCKER_MAX_MESSAGE_CHARS,
                 },

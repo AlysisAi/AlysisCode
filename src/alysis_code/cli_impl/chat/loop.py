@@ -42,6 +42,9 @@ from ..run import (
     _apply_raw_benchmark_profile as _apply_raw_benchmark_profile,
 )
 from ..run import (
+    _given_by_the_person as _given_by_the_person,
+)
+from ..run import (
     _infrastructure_failure_label as _infrastructure_failure_label,
 )
 from ..run import (
@@ -924,6 +927,7 @@ _RELOAD_CLIENT_FIELDS = (
     "prompt_cache_request_field_values",
     "prompt_cache_policy_metadata",
     "request_wide_system_notes_in_prefix",
+    "supports_prompt_parts",
     "prompt_cache_control_enabled",
     "prompt_cache_control_ttl",
     "explicit_cached_content_enabled",
@@ -1082,13 +1086,20 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
     from ...profile_presets import find_preset_for_profile
     from ...profiles import get_active_profile, resolve_effective_base_url
     from ...provider_auth import create_provider_auth
-    from ...sandbox_settings import cfg_for_permission_mode, permission_mode_of
+    from ...sandbox_settings import (
+        cfg_for_permission_mode,
+        permission_mode_of,
+        sandbox_mode_over_environment,
+    )
 
     permission_mode = permission_mode_of(getattr(session, "cfg", None))
+    over_environment = sandbox_mode_over_environment(getattr(session, "cfg", None))
     session.cfg = clone_cfg(cfg)
     if permission_mode is not None:
         # Reloaded settings say nothing about the mode this chat is in.
-        session.cfg = cfg_for_permission_mode(session.cfg, permission_mode)
+        session.cfg = cfg_for_permission_mode(
+            session.cfg, permission_mode, over_environment=over_environment
+        )
     if session.cfg.image_generation.key_from == "settings":
         # Saved settings don't name the account's image service: found as when the chat opened.
         session.cfg.image_generation = session_image_generation(session.cfg)
@@ -1281,6 +1292,8 @@ def _apply_config_menu_changes_to_session_mutating(*, session: Any, cfg: AppConf
             client.request_wide_system_notes_in_prefix = (
                 cache_policy.request_wide_system_notes_in_prefix
             )
+        if hasattr(client, "supports_prompt_parts"):
+            client.supports_prompt_parts = cache_policy.supports_prompt_parts
         if hasattr(client, "prompt_cache_control_enabled"):
             client.prompt_cache_control_enabled = cache_policy.anthropic_cache_control_enabled
         if hasattr(client, "prompt_cache_control_ttl"):
@@ -1720,12 +1733,8 @@ def chat(
     stream_provided = stream is not None
     max_steps_provided = max_steps is not None
     if current_ctx is not None:
-        stream_provided = stream_source is not None and stream_source is not ParameterSource.DEFAULT
-        max_steps_provided = (
-            max_steps is not None
-            and max_steps_source is not None
-            and max_steps_source is not ParameterSource.DEFAULT
-        )
+        stream_provided = _given_by_the_person(stream_source)
+        max_steps_provided = max_steps is not None and _given_by_the_person(max_steps_source)
     if stream_provided and stream is not None:
         effective.stream = stream
     else:
@@ -1852,6 +1861,7 @@ def chat(
             interactive=not non_interactive,
             create_if_missing=create_path,
             allow_broad_workspace=allow_broad_workspace,
+            chosen_folder=binding_source == "explicit_path",
             source=binding_source,
             action=WorkspaceAction.CHAT,
         )

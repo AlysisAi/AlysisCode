@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from .command_deletes import _above_links, _absolute
-from .sensitive_paths import wildcard_can_name_sensitive_path
+from .sensitive_paths import git_names_secret_file, wildcard_can_name_sensitive_path
 from .shell_command_lexer import (
     Redirect,
     ShellDialect,
@@ -477,9 +477,29 @@ def _redirect_is_harmless(redirect: Redirect) -> bool:
     return redirect.target.lower() in _NULL_SINKS
 
 
+# Git's commands that print what is in a file. Their other words name commits, folders and files.
+_GIT_SHOWS_FILES = frozenset(
+    {
+        "annotate",
+        "blame",
+        "cat-file",
+        "diff",
+        "diff-files",
+        "diff-index",
+        "diff-tree",
+        "difftool",
+        "log",
+        "show",
+        "whatchanged",
+    }
+)
+
+
 def credential_argument(item: SimpleCommand, dialect: ShellDialect) -> str | None:
     """The first argument of ``item`` that names a credential file."""
 
+    git_shows = git_searches = False
+    is_git = bool(item.words) and _bare_command_name(item.words[0], dialect) == "git"
     for index, word in enumerate(item.words):
         by_shell = index in item.bare_wildcards
         # A POSIX shell leaves a quoted wildcard as it is, and most often it is a search pattern.
@@ -487,7 +507,30 @@ def credential_argument(item: SimpleCommand, dialect: ShellDialect) -> str | Non
         wildcards = by_shell or dialect != "posix"
         if index and names_credential_file(word, wildcards=wildcards, by_shell=by_shell):
             return word
+        # A word of ``git grep`` can be the text to look for, unless it is in a commit or after "--".
+        if (git_shows or git_searches and ":" in word) and git_names_secret_file(word):
+            return word
+        git_shows |= is_git and word in _GIT_SHOWS_FILES or git_searches and word == "--"
+        git_searches |= is_git and word == "grep"
     return None
+
+
+def git_shows_named_secret(command: str, *, dialect: ShellDialect | None = None) -> bool:
+    """Whether ``command`` has Git show a credential file that it names, so that it asked first."""
+
+    dialect = dialect or host_dialect()
+    for _ in range(_MAX_DEPTH + 1):
+        items = split_simple_commands(command, dialect=dialect) or []
+        for item in items:
+            if _bare_command_name(item.words[0] if item.words else "", dialect) == "git" and (
+                credential_argument(item, dialect) is not None
+            ):
+                return True
+        payload = unwrap_shell_payload(items[0].words) if len(items) == 1 else None
+        if not payload:
+            return False
+        command, dialect = payload
+    return False
 
 
 def names_credential_file(word: str, *, wildcards: bool = True, by_shell: bool = True) -> bool:

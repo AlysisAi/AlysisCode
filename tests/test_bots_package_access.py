@@ -715,6 +715,9 @@ def test_the_jail_binds_only_a_confirmed_guard_read_only(short_dir, monkeypatch)
     monkeypatch.setattr(desktop_linux.OfflineLinuxDesktop, "_request", lambda *a, **k: {})
     workspace = short_dir / "workspace"
     workspace.mkdir()
+    certificates = short_dir / "ca-certificates.crt"
+    certificates.write_text("made-up certificate list\n")
+    monkeypatch.setattr(desktop_linux, "SYSTEM_CA_FILE", certificates)
     guard = PackageGuard(short_dir / "packages", package_indexes()).start()
     try:
         desktop_linux.OfflineLinuxDesktop("owner", workspace, packages=guard.directory).close()
@@ -722,9 +725,15 @@ def test_the_jail_binds_only_a_confirmed_guard_read_only(short_dir, monkeypatch)
         at = argv.index(PACKAGES_IN_COMPUTER)
         assert argv[at - 2 : at] == ["--ro-bind", str(guard.directory)]
         assert argv.count(PACKAGES_IN_COMPUTER) == 1 and "--unshare-all" in argv
-        # Standalone desktops get no guard, as before.
+        # With the guard comes the certificate list pip checks the index against, read-only,
+        # at the path the image's pip reads (Debian's pip stops at once without it).
+        ca = str(certificates)
+        assert argv[argv.index(ca) - 1 : argv.index(ca) + 2] == ["--ro-bind", ca, ca]
+        assert argv.count(ca) == 2
+        # Standalone desktops get no guard, as before, and no certificate list.
         desktop_linux.OfflineLinuxDesktop("owner", workspace).close()
-        assert PACKAGES_IN_COMPUTER not in launched.pop()
+        plain = launched.pop()
+        assert PACKAGES_IN_COMPUTER not in plain and ca not in plain
         # Anything the bridge did not make itself is refused before the jail starts.
         link = short_dir / "link"
         link.symlink_to(guard.directory)

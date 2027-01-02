@@ -147,6 +147,12 @@ def review_reasons(command: str, *, dialect: ShellDialect | None = None) -> list
     return reasons
 
 
+def says_only_what_is_unknown(reason: str) -> bool:
+    """Whether a reason of ``github_write_reason`` names no change at a remote."""
+
+    return not isinstance(reason, _NamesAChange)
+
+
 def _reasons(command: str, dialect: ShellDialect, *, depth: int) -> list[str]:
     if depth > _MAX_DEPTH:
         return []
@@ -641,7 +647,11 @@ def _active_posix_expansion_or_escape(text: str) -> bool:
     return False
 
 
-class _HeldWithoutRoute(str):
+class _NamesAChange(str):
+    """A reason that tells the person what the command may change at a remote."""
+
+
+class _HeldWithoutRoute(_NamesAChange):
     """A reason that losing every route to a remote does not answer.
 
     The command states a remote write. A person decides that even when this
@@ -814,7 +824,7 @@ def github_write_reason(
             elif name == "gh":
                 if args and args[0].startswith("-"):
                     return (
-                        "This may change something on GitHub",
+                        _NamesAChange("This may change something on GitHub"),
                         False,
                     )
                 args = _command_arguments(args, {"-R", "--repo", "--hostname"})
@@ -830,7 +840,7 @@ def github_write_reason(
                 else:
                     if len(args) > 1 and args[1].startswith("-"):
                         return (
-                            "This may change something on GitHub",
+                            _NamesAChange("This may change something on GitHub"),
                             False,
                         )
                     subcommand = _command_arguments(args[1:], {"-R", "--repo", "--hostname"})

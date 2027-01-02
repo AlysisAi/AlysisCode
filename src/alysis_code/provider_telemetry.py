@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .failure_category import is_provider_throttling_error, is_provider_unavailable_error
+from .github_tokens import GITHUB_TOKEN
 from .llm.types import LLMResponse, LLMStreamNoProgressError, LLMUsage
 from .logging_redaction import redact_log_text
 from .run_provenance import (
@@ -103,6 +104,7 @@ _ATTEMPT_USAGE_SOURCES = frozenset({"provider", "estimated", "none"})
 _ATTEMPT_REASON_FAILURE_CATEGORIES = {"cancelled": "cancelled", "budget_abort": "deadline"}
 _SECRET_VALUE_RE = re.compile(
     r"(?i)\b(?:sk|tvly|ghp|github_pat|xoxb|xapp|ya29|AIza|key|token)[-_A-Za-z0-9]{10,}\b"
+    rf"|(?<![A-Za-z0-9_]){GITHUB_TOKEN}"
 )
 
 

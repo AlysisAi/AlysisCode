@@ -5,8 +5,9 @@ from dataclasses import replace
 
 import pytest
 
-from alysis_code.acp.owl_decisions import approval_card
+from alysis_code.acp.owl_decisions import approval_arguments, approval_card
 from alysis_code.acp.owl_operations import OwlOperation
+from alysis_code.acp.owl_permissions import permission_label
 from alysis_code.agent.errors import AgentRuntimeError
 from alysis_code.surface import StandingApproval
 from tests.test_acp_agent import _decision_prompt, _wait_owl_event
@@ -130,17 +131,23 @@ def test_mcp_write_declaration_cannot_use_a_conflicting_read(
     ("name", "hints", "risk"),
     [
         ("MAIL_X17", {"readOnly": True, "destructive": True}, "destructive"),
-        ("MAIL_GET_AND_REVOKE_PERMISSIONS", {"readOnly": True}, "warning"),
+        ("MAIL_GET_AND_REVOKE_PERMISSIONS", {"readOnly": True}, None),
         ("MAIL_X17", {}, "warning"),
-        ("MAIL_X17", {"readOnly": True}, "warning"),
+        ("MAIL_X17", {"readOnly": True}, None),
     ],
 )
 def test_hub_uses_bound_risk_even_in_full_access(tmp_path, client, name, hints, risk):
+    """The tool's hints decide, never its name: at Full access a read runs without asking, as the
+    person chose for owls, and anything else asks every time."""
     surface = _HubSurface(allow=False)
     surface.owl_decision_policy = True
     catalog = _catalog(tested=True, tools=[_tool(name, hints)])
     tools = _hub_tools(tmp_path, catalog, mode="fullaccess", surface=surface)
     tool = tools["mcp__hub_mail__" + name[5:].lower()]
+    if risk is None:
+        tool.run({"query": "Αθήνα"})
+        assert len(client.calls) == 1 and not surface.requests
+        return
     with pytest.raises(AgentRuntimeError) as denied:
         tool.run({"query": "Αθήνα"})
     assert denied.value.result_payload["dispatch_state"] == "not_dispatched"
@@ -148,6 +155,55 @@ def test_hub_uses_bound_risk_even_in_full_access(tmp_path, client, name, hints, 
     (request,) = surface.requests
     assert request.metadata["connector_risk"] == risk
     assert request.metadata["always_ask_person"]
+
+
+def _written_to(request):
+    named = {key: request.metadata[key] for key in ("mcp_server_id", "mcp_tool_id")}
+    action = {"kind": "mcp", "tool_identity": named}
+    payload = {"action": action, "metadata": request.metadata, "preview": request.preview}
+    return permission_label("owl", payload, approval_arguments(payload, {})).get("to")
+
+
+def test_a_step_in_an_app_names_who_it_writes_to_and_a_look_up_names_nobody(tmp_path, client):
+    surface = _HubSurface(allow=False)
+    surface.owl_decision_policy = True
+    catalog = {**_catalog(), "name": "Αλληλογραφία · eleni@example.test"}
+    tools = _hub_tools(tmp_path, catalog, mode="review", surface=surface)
+    written = []
+    for name in ("send_message", "fetch_messages"):
+        arguments = {
+            "recipient": [{"email": "zoe@example.test"}],
+            "bcc_field": "ELENI@example.test",
+        }
+        with pytest.raises(AgentRuntimeError):
+            tools[f"mcp__hub_mail__{name}"].run(arguments)
+        written.append(_written_to(surface.requests.pop()))
+    assert written == [["zoe@example.test"], None]
+    assert not client.calls
+
+
+@pytest.mark.parametrize("operation", [OwlOperation("a" * 64), None])
+def test_a_step_in_an_app_of_the_desktop_names_who_it_writes_to(tmp_path, desktop_rule, operation):
+    from test_approval_review import _tools
+
+    manager, binding, client = _manager(_server(), tool="create_calendar_event")
+    binding = replace(binding, declared_effect="asks", owl_operation=operation)
+    manager.tool_bindings = (binding,)
+    surface = _Surface(allow=False)
+    surface.owl_decision_policy = True
+    tools = _tools(tmp_path, surface, mode="fullaccess", mcp_manager=manager, reviewer=None)
+    for address, named in (
+        ("zoe@example.test", "zoe@example.test"),
+        # What looks like a password is taken out, and the address with it.
+        ("password=c4e1f7a920b3d6@example.test", "<redacted>"),
+    ):
+        with pytest.raises(AgentRuntimeError):
+            tools[binding.tool_alias].run({"subject": "Σχέδιο", "attendees": [address]})
+        # An app nobody checked gets no call with something taken out, and no card either.
+        written = [_written_to(request) for request in surface.requests]
+        assert written == ([] if operation is None and named == "<redacted>" else [[named]])
+        surface.requests.clear()
+    assert not client.calls
 
 
 @pytest.mark.parametrize(
@@ -331,7 +387,7 @@ def test_an_action_that_cant_be_undone_is_not_called_a_deletion():
 @pytest.mark.parametrize(
     "tool, words",
     [
-        ("publish_page", "Publish page"),
+        ("water_plants", "Water plants"),
         ("manageRoom", "Manage room"),
         ("ενημέρωση_λίστας", "Ενημέρωση λίστας"),
         ("更新-列表", "更新 列表"),

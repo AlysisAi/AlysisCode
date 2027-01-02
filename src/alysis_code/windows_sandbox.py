@@ -565,6 +565,12 @@ _UTF8_CONSOLE = (
 # a drive. So these three commands get their path that way and are the same commands otherwise:
 # PowerShell writes the wrapper itself, with the parameters its version has. If that isn't
 # possible, they stay as they are. All on one line: the command starts on the next one.
+#
+# A location on the drive is "Alysis:\\...", which only PowerShell knows: .NET and every program
+# refuse it. So Get-Location, Resolve-Path and $PWD give the folder's real path there, a text
+# that still has Path, ProviderPath, Drive and Provider. PowerShell can't stand in the real
+# folder, so a real path given to Set-Location or Push-Location leads to the same place on the
+# drive. It is the same folder either way; what the command may reach is decided outside of it.
 _ITEM_COMMANDS = r"""& { try {
 function global:Get-AlysisItemPath([object[]] $Path, [bool] $Literal) {
   $session = $ExecutionContext.SessionState.Path
@@ -580,17 +586,54 @@ function global:Get-AlysisItemPath([object[]] $Path, [bool] $Literal) {
     "Microsoft.PowerShell.Core\FileSystem::$full"
   }
 }
+function global:Get-AlysisPlace([object[]] $Path) {
+  $session = $ExecutionContext.SessionState
+  $separator = [IO.Path]::DirectorySeparatorChar
+  $root = $session.Drive.Get('Alysis').Root.TrimEnd($separator)
+  foreach ($item in $Path) {
+    $provider = $drive = $null
+    try { $full = $session.Path.GetUnresolvedProviderPathFromPSPath($item, [ref] $provider, [ref] $drive) } catch { $global:Error.RemoveAt(0); $item; continue }
+    if ($provider.Name -eq 'FileSystem' -and $drive.Name -ne 'Alysis' -and "$full$separator".StartsWith("$root$separator", 'OrdinalIgnoreCase')) { "Alysis:$separator" + $full.Substring($root.Length).Trim($separator) } else { $item }
+  }
+}
+filter global:ConvertTo-AlysisRealPath {
+  if ($_ -isnot [Management.Automation.PathInfo] -or $_.Drive.Name -ne 'Alysis') { Microsoft.PowerShell.Utility\Write-Output -InputObject $_ -NoEnumerate; return }
+  $real = $_.ProviderPath.TrimEnd([IO.Path]::DirectorySeparatorChar)
+  Microsoft.PowerShell.Utility\Add-Member -InputObject $real -NotePropertyMembers @{ Path = $real; ProviderPath = $real; Drive = $_.Drive; Provider = $_.Provider } -PassThru
+}
 $begin = '$scriptCmd = {& $wrappedCmd @PSBoundParameters }'
 $each = '$steppablePipeline.Process($_)'
-foreach ($name in 'Remove-Item', 'Move-Item', 'Rename-Item') {
+$end = '$steppablePipeline.End()'
+$made = [ordered] @{}
+foreach ($name in 'Remove-Item', 'Move-Item', 'Rename-Item', 'Set-Location', 'Push-Location', 'Pop-Location', 'Get-Location', 'Resolve-Path') {
   $cmdlet = $ExecutionContext.InvokeCommand.GetCmdlet("Microsoft.PowerShell.Management\$name")
   $text = [Management.Automation.ProxyCommand]::Create([Management.Automation.CommandMetadata]::new($cmdlet))
-  if (-not $text.Contains($begin) -or -not $text.Contains($each)) { continue }
-  $text = $text.Replace($begin, 'foreach ($key in ''Path'', ''LiteralPath'') { if ($PSBoundParameters.ContainsKey($key)) { $PSBoundParameters[$key] = Get-AlysisItemPath $PSBoundParameters[$key] ($key -eq ''LiteralPath'') } }; ' + $begin)
-  $text = $text.Replace($each, '$steppablePipeline.Process($(if ($_ -is [string]) { Get-AlysisItemPath $_ $false } else { $_ }))')
-  $null = $ExecutionContext.InvokeProvider.Item.Set("function:global:$name", [scriptblock]::Create($text))
+  if (-not $text.Contains($begin) -or -not $text.Contains($each) -or -not $text.Contains($end)) { continue }
+  $moves = $name -like '*-Location' -and $name -ne 'Get-Location'
+  if ($moves -or $name -eq 'Get-Location' -or $name -eq 'Resolve-Path') { $text = $text.Replace($begin, '$scriptCmd = {& $wrappedCmd @PSBoundParameters | ConvertTo-AlysisRealPath }') }
+  if ($moves) { $text = $text.Replace($end, $end + '; $global:PWD = $ExecutionContext.SessionState.Path.CurrentLocation | ConvertTo-AlysisRealPath') }
+  if ($name -like '*-Item') { $one = 'Get-AlysisItemPath $PSBoundParameters[$key] ($key -eq ''LiteralPath'')'; $piped = 'Get-AlysisItemPath $_ $false' } elseif ($name -in 'Set-Location', 'Push-Location') { $one = 'Get-AlysisPlace $PSBoundParameters[$key]'; $piped = 'Get-AlysisPlace $_' } else { $one = $null }
+  if ($one) {
+    $text = $text.Replace('$scriptCmd = {', 'foreach ($key in ''Path'', ''LiteralPath'') { if ($PSBoundParameters.ContainsKey($key)) { $PSBoundParameters[$key] = ' + $one + ' } }; $scriptCmd = {')
+    $text = $text.Replace($each, '$steppablePipeline.Process($(if ($_ -is [string]) { ' + $piped + ' } else { $_ }))')
+  }
+  $made[$name] = [scriptblock]::Create($text)
 }
+foreach ($name in $made.Keys) { $null = $ExecutionContext.InvokeProvider.Item.Set("function:global:$name", $made[$name]) }
+$global:PWD = $ExecutionContext.SessionState.Path.CurrentLocation | ConvertTo-AlysisRealPath
 } catch { $global:Error.Clear() } };""".replace("\n", "; ")
+
+
+# After "-Command", PowerShell ends with 1 when the last command failed, whatever code the program
+# in it gave. This passes the program's own code on. "exit" would end the script before PowerShell
+# has printed what it still holds back, a table for one. In constrained language mode the host can't
+# be told a code, and the end stays the failure it was. The empty line and the semicolon keep it
+# apart from a comment, a backtick or an unfinished statement at the end of the command.
+_PROGRAM_EXIT_CODE = (
+    "\n\n;if (-not $?) { try { "
+    "$Host.SetShouldExit($(if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 })) } "
+    "catch { Microsoft.PowerShell.Utility\\Write-Error 'failed' -ErrorAction SilentlyContinue } }"
+)
 
 
 def _powershell_workload(
@@ -631,6 +674,7 @@ def _powershell_workload(
         f"'{powershell_literal(str(cwd))}' -ErrorAction Stop;\n"
     )
     source = bootstrap + (in_the_folder if real_location else on_the_drive) + cmd
+    source += _PROGRAM_EXIT_CODE
     argv = [
         str(shell),
         "-NoLogo",

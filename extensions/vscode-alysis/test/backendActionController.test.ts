@@ -669,7 +669,12 @@ test("native history and generic review workflows produce bounded redacted summa
       job_id: jobId,
       status: "completed",
       scope: "working_tree",
-      summary: { verdict: "request_changes", overview: "One issue", truncated: false },
+      summary: {
+        verdict: "request_changes",
+        overview: "One issue",
+        truncated: false,
+        warnings: ["findings_not_checked"]
+      },
       findings: [{
         severity: "high",
         title: "Unsafe logging",
@@ -707,12 +712,39 @@ test("native history and generic review workflows produce bounded redacted summa
   const output = outputLines.join("\n");
   assert.match(output, /Structured code review started/);
   assert.match(output, /\[HIGH\] Unsafe logging/);
+  assert.match(output, /Warning: findings_not_checked/);
   assert.match(output, /src\/app\.ts:12/);
   assert.doesNotMatch(output, /sk-review-secret|abcdefghijklmnop/);
   const checkpointCard = cards.list().at(-1);
   assert.equal(checkpointCard?.actionId, "checkpoint.diff");
   assert.doesNotMatch(JSON.stringify(checkpointCard?.payload), /x{100}/);
   assert.match(JSON.stringify(checkpointCard?.payload), /available in Alysis Code Output/);
+});
+
+test("code review results name the model that reviewed and why, or that the picked one failed", async () => {
+  const bridge = bridgeMock(["code.review.start", "code.review.result"]);
+  const cases: Array<[Record<string, unknown> | undefined, string[], RegExp | undefined]> = [
+    [undefined, [], undefined],
+    [{ name: "strong", reason: "Εδώ κινούνται χρήματα." }, [], /^Reviewer: strong · Εδώ κινούνται χρήματα\.$/m],
+    [{ name: "cheap", reason: "" }, [], /^Reviewer: cheap$/m],
+    [{ name: "cheap", reason: "" }, ["chosen_reviewer_failed"], /^Reviewer: cheap · the chosen one failed$/m]
+  ];
+  for (const [reviewer, warnings, line] of cases) {
+    reset();
+    bridge.codeReviewResult = async (jobId: string) => ({
+      session_id: "session-1",
+      job_id: jobId,
+      status: "completed",
+      scope: "working_tree",
+      findings: [],
+      summary: { verdict: "comment", overview: "Read.", truncated: false, warnings },
+      ...(reviewer ? { reviewer } : {})
+    });
+    await controllerFor(bridge, { sessionId: "session-1" }).executeAction("code.review.result", "review-1");
+    const output = outputLines.join("\n");
+    if (line) assert.match(output, line);
+    else assert.doesNotMatch(output, /Reviewer:/);
+  }
 });
 
 test("cold past-task search creates a live session and attaches only the selected typed context block", async () => {

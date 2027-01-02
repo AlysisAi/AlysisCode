@@ -13,6 +13,8 @@ const JSON_SECRET = /(["'](?:api[-_]?key|access[-_]?key|access[-_]?token|auth[-_
 const ASSIGNMENT_SECRET = /(\b(?:api[-_]?key|access[-_]?key|access[-_]?token|auth[-_]?token|(?:proxy-)?authorization|client[-_]?secret|private[-_]?key|password|passwd|pwd|refresh[-_]?token|secret|session[-_]?token|token)\b\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;\]}]+)/gi;
 const ENV_SECRET = /(^|\n)(\s*(?:export\s+)?[A-Z0-9_]*(?:API_KEY|ACCESS_KEY|ACCESS_TOKEN|AUTH_TOKEN|CLIENT_SECRET|PASSWORD|PASSWD|PRIVATE_KEY|REFRESH_TOKEN|SECRET|SESSION_TOKEN|TOKEN)[A-Z0-9_]*\s*=\s*)([^\r\n]*)/gi;
 const KNOWN_TOKEN = /\b(?:sk-(?:proj-)?[A-Za-z0-9_-]{16,}|github_pat_[A-Za-z0-9_]{20,}|gh[opusr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{24,}|npm_[A-Za-z0-9]{20,})\b/g;
+// GitHub's newer app keys: "ghs_<app>_<JWT>". The "_" before the JWT keeps the rule below from seeing it.
+const GITHUB_APP_TOKEN = /\bgh[pousr]_[A-Za-z0-9]{1,40}_eyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9_-]+){0,2}/g;
 const JWT = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
 const HIGH_ENTROPY_TOKEN = /\b[A-Za-z0-9_-]{32,}\b/g;
 
@@ -35,6 +37,7 @@ export function redactContextSecrets(input: string): string {
   output = output.replace(ASSIGNMENT_SECRET, `$1${REDACTED}`);
   output = output.replace(ENV_SECRET, `$1$2${REDACTED}`);
   output = output.replace(KNOWN_TOKEN, REDACTED);
+  output = output.replace(GITHUB_APP_TOKEN, REDACTED);
   output = output.replace(JWT, REDACTED);
   output = output.replace(HIGH_ENTROPY_TOKEN, (token) => isLikelySecretToken(token) ? REDACTED : token);
   return output;

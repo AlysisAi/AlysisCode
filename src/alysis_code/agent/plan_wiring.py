@@ -21,6 +21,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from typing import Any
 
+from ..llm.metadata import REQUEST_ONLY_MESSAGE_KEY
 from .plan_context import (
     HOST_CONTEXT_KEY,
     PlanReminderPolicy,
@@ -79,7 +80,10 @@ class PlanWiring:
         extra = [text for text in (self._turn_line, self._reminder) if text]
         if not extra:
             return request
-        return [*request, *({"role": "user", "content": text} for text in extra)]
+        return [
+            *request,
+            *({"role": "user", "content": text, REQUEST_ONLY_MESSAGE_KEY: True} for text in extra),
+        ]
 
     def after_tool_round(self, messages: list[dict[str, Any]], tool_names: Iterable[str]) -> None:
         from ..request_estimation import estimate_message_tokens

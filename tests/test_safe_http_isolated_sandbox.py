@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import ipaddress
+import json
 import select
 import socket
 import ssl
@@ -23,6 +24,9 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 import alysis_code.tools.web as web_mod
+from alysis_code.mcp.client import MCP_HTTP_PREFERRED_PROTOCOL_VERSION, McpHttpClient
+from alysis_code.mcp.config import load_resolved_mcp_config, user_mcp_config_path
+from alysis_code.mcp.transport_http import McpHttpTransportError
 from alysis_code.safety import SafeHttpError, safe_http_request
 from alysis_code.safety import safe_http as safe_http_mod
 from alysis_code.tools.web_search_ddgs import _default_text_search
@@ -344,6 +348,34 @@ def inspected_site(tmp_path: Path, request: pytest.FixtureRequest) -> Iterator[t
             self.end_headers()
             self.wfile.write(body)
 
+        def do_POST(self) -> None:  # noqa: N802
+            """The same site as a tool server (MCP): one tool, which answers with its input."""
+            asked = json.loads(self.rfile.read(int(self.headers["content-length"])))
+            results: dict[str, object] = {
+                "initialize": {
+                    "protocolVersion": MCP_HTTP_PREFERRED_PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "Αποθήκη", "version": "1"},
+                },
+                "tools/list": {
+                    "tools": [{"name": "stock", "inputSchema": {"type": "object"}}],
+                },
+                "tools/call": {
+                    "content": [
+                        {"type": "text", "text": str(asked.get("params", {}).get("arguments"))}
+                    ],
+                },
+            }
+            result = results.get(asked["method"])
+            body = b""
+            if result is not None:
+                body = json.dumps({"jsonrpc": "2.0", "id": asked["id"], "result": result}).encode()
+            self.send_response(200 if body else 202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def log_message(self, *_args: object) -> None:
             return
 
@@ -429,6 +461,49 @@ def test_a_root_in_the_systems_bundle_file_alone_still_reads_the_page(
     assert out["title"] == "Ακρόπολη Αθηνών"
     with pytest.raises(httpx.ConnectError, match="CERTIFICATE_VERIFY_FAILED|match"):
         _get("https://other.example.test/")  # the site's name is still checked
+
+
+def _tool_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, url: str) -> McpHttpClient:
+    monkeypatch.setenv("ALYSIS_CONFIG_DIR", str(tmp_path / "config"))
+    path = user_mcp_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"servers": {"warehouse": {"transport": "http", "url": url}}}), encoding="utf-8"
+    )
+    (server,) = load_resolved_mcp_config(workspace_root=tmp_path).servers
+    return McpHttpClient(server=server, workspace_root=tmp_path)
+
+
+def test_a_tool_server_the_person_added_answers_through_the_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    isolated: list[str],
+    gate: tuple[str, type[_Gate]],
+    inspected_site: tuple[int, Path],
+) -> None:
+    proxy, handler = gate
+    port, root_file = inspected_site
+    handler.tunnel_to = port
+    _behind(monkeypatch, proxy)
+    _openssl_default_file_missing(monkeypatch, root_file)
+
+    client = _tool_server(tmp_path, monkeypatch, "https://www.example.test/mcp")
+    try:
+        assert [tool.name for tool in client.list_tools()] == ["stock"]
+        assert "βίδες 螺丝" in str(
+            client.call_tool(tool_name="stock", arguments={"item": "βίδες 螺丝"})
+        )
+    finally:
+        client.close()
+
+    # The certificate is still checked: another server's name on it is refused.
+    other = _tool_server(tmp_path, monkeypatch, "https://other.example.test/mcp")
+    try:
+        with pytest.raises(McpHttpTransportError, match="CERTIFICATE_VERIFY_FAILED"):
+            other.list_tools()
+    finally:
+        other.close()
+    assert isolated == []
 
 
 def test_the_systems_bundle_files_are_read_only_where_nothing_else_says_what_to_trust(

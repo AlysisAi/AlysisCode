@@ -25,6 +25,19 @@ from alysis_code.bots.workspace_objects import WorkspaceObjects
 from alysis_code.bots.workspaces import WorkspaceError
 
 
+class Passing:
+    """A wait's clock (compute.wait_for), on which the time waited for passes at once."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
 class MemoryProvider(Provider):
     supports_memory_sleep = True
 
@@ -39,10 +52,12 @@ class MemoryProvider(Provider):
         pytest.fail("Qualified image modules must not be overwritten by the controller")
 
     def start(self, ref):
-        self.resumes += 1
-        self.allocations[ref.resource_id] = (ref, "running")
-        if self.mode == "lost-resume":
-            raise ComputeUncertain("Lost resume receipt")
+        # As a provider's start: a stopped computer is woken, any other is answered as it is.
+        if self.status(ref).state == "stopped":
+            self.resumes += 1
+            self.allocations[ref.resource_id] = (ref, "running")
+            if self.mode == "lost-resume":
+                raise ComputeUncertain("Lost resume receipt")
         return self.status(ref)
 
     def delete(self, ref):
@@ -64,7 +79,8 @@ class MemoryProvider(Provider):
         request = json.loads(base64.b64decode(argv[-1]))
         result = {"ready": True, "uid": 1000, "memory_sleep": self.mode != "lost-memory"}
         if request["operation"] == "resume_memory":
-            result["surface"] = "browser" if self.mode == "browser-screen" else "desktop"
+            shown = {"browser-screen": "browser", "nothing-up": None}
+            result["surface"] = shown.get(self.mode, "desktop")
         return CommandReceipt(
             0,
             json.dumps({"id": request["id"], "session": request["session"], "result": result}),
@@ -110,6 +126,42 @@ def test_idle_memory_retains_owned_resource_and_reattaches_after_controller_rest
     assert provider.deleted == [original.resource_id]
 
 
+def test_a_computer_that_slept_before_its_desktop_was_up_opens_again(tmp_path):
+    provider = MemoryProvider()
+    first = factory(tmp_path, provider)("bot", tmp_path, cancel=lambda: False)
+    first.suspend(uuid4().hex)
+    provider.mode = "nothing-up"
+    second = factory(tmp_path, provider)("bot", tmp_path, cancel=lambda: False)
+    assert second.ref == first.ref and not provider.deleted
+    # Nothing on its screen to come back to: whoever opens it starts the desktop.
+    assert second._computer.memory_reopened is False
+    second.close()
+
+
+def test_a_browser_whose_start_was_stopped_is_not_started_again_after_sleep(tmp_path):
+    provider = MemoryProvider()
+    first = factory(tmp_path, provider)("bot", tmp_path, cancel=lambda: False)
+    first.suspend(uuid4().hex)
+    # The host never heard that the browser came up, and its record says so.
+    assert json.loads(first._record.read_text())["browser_started"] is False
+    provider.mode = "browser-screen"
+    computers = CloudDesktopFactory(
+        "owner",
+        provider,
+        ComputerSpec("image", suspend_mode="Memory"),
+        tmp_path / "leases",
+        browser_enabled=True,
+    )
+    second = computers("bot", tmp_path, cancel=lambda: False)
+    operations = [
+        json.loads(base64.b64decode(args[-1]))["operation"]
+        for args in provider.actions
+        if len(args) > 4 and args[-2] != "start_memory"
+    ]
+    assert "resume_memory" in operations and "browser_start" not in operations
+    second.close()
+
+
 @pytest.mark.parametrize("mode", ["lost-resume", "lost-memory"])
 def test_uncertain_resume_never_erases_or_replaces_the_sleeping_computer(tmp_path, mode):
     provider = MemoryProvider()
@@ -135,7 +187,9 @@ def test_uncertain_resume_never_erases_or_replaces_the_sleeping_computer(tmp_pat
         ("changing", "sleep_requested"),  # the provider cannot confirm any state yet
     ],
 )
-def test_a_wake_up_that_fails_never_leaves_the_computer_resuming(tmp_path, failure, settled):
+def test_a_wake_up_that_fails_never_leaves_the_computer_resuming(
+    tmp_path, monkeypatch, failure, settled
+):
     provider = MemoryProvider()
     computers = factory(tmp_path, provider)
     first = computers("bot", tmp_path, cancel=lambda: False)
@@ -145,6 +199,8 @@ def test_a_wake_up_that_fails_never_leaves_the_computer_resuming(tmp_path, failu
         provider.allocations[asleep.resource_id] = (asleep, "missing")
     elif failure == "changing":
         provider.allocations[asleep.resource_id] = (asleep, "transitioning")
+        # It is waited for as long as any computer that is waking.
+        monkeypatch.setattr("alysis_code.bots.compute.time", Passing())
     else:
         provider.mode = failure
     with pytest.raises((ComputeUncertain, DesktopError)):

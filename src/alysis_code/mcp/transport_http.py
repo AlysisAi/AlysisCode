@@ -18,6 +18,7 @@ from .. import __version__
 from ..cancellation import raise_if_cancelled
 from ..http_env import EnvProxyClient
 from ..llm.streaming import iter_response_lines
+from ..safety.safe_http import public_web_tls
 from .cancellation import current_mcp_cancellation_token
 from .errors import (
     McpAuthError,
@@ -335,7 +336,9 @@ class McpHttpTransport:
         self._server_request_handler = server_request_handler
         self._id_generator = JsonRpcIdGenerator()
         self._notifications: queue.Queue[JsonRpcNotification] = queue.Queue()
-        self._client = client or EnvProxyClient(follow_redirects=False)
+        # The person's own choice of server, with the server's own key: the same trust as their sign-in
+        # to it (oauth.py) and any page they open, so it also answers behind a network that inspects TLS.
+        self._client = client or EnvProxyClient(follow_redirects=False, verify=public_web_tls())
         self._owns_client = client is None
         self._closed = False
         # Where the server answers, once it has redirected the configured address.

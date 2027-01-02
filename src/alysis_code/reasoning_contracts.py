@@ -417,6 +417,20 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
                 notes="extended thinking only (budget_tokens >= 1024); no effort param",
             ),
         ),
+        # Must precede the Sonnet 5 prefix: 5.6 always thinks.
+        # https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide
+        (
+            "claude-sonnet-5-6",
+            _C(
+                mode=ALWAYS_ON,
+                wire=WIRE_THINKING_ADAPTIVE,
+                values=("low", "medium", "high", "xhigh", "max"),
+                default="medium",
+                off=OFF_IMPOSSIBLE,
+                accepts_tool_choice_while_reasoning=False,
+                notes="disabled and between_tools = 400; forced tools unsupported",
+            ),
+        ),
         # https://platform.claude.com/docs/en/models/sonnet-5-5/overview
         (
             "claude-sonnet-5-5",
@@ -1340,6 +1354,16 @@ _CONTRACTS: dict[str, tuple[tuple[str, ReasoningContract], ...]] = {
         ("command-", _C(mode=NONE, wire=WIRE_NONE, off=OFF_OMIT)),
     ),
     "openrouter": (
+        (
+            "anthropic/claude-sonnet-5.6",
+            _C(
+                mode=ALWAYS_ON,
+                wire=WIRE_REASONING_OBJECT,
+                off=OFF_IMPOSSIBLE,
+                accepts_tool_choice_while_reasoning=False,
+                notes="Sonnet 5.6 always thinks; OpenRouter uses its reasoning object",
+            ),
+        ),
         (
             "anthropic/claude-opus-5.5",
             _C(

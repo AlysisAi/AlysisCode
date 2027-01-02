@@ -22,7 +22,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from enum import Enum
@@ -367,7 +367,7 @@ class DurablePromptQueue:
                 (session_id, idempotency_key),
             ).fetchone()
             if existing is not None:
-                if existing["payload_sha256"] != payload_sha256:
+                if not _same_prompt(existing, payload_sha256, normalized_payload):
                     raise PromptIdempotencyConflict(
                         "Idempotency key was already used for a different prompt."
                     )
@@ -416,7 +416,7 @@ class DurablePromptQueue:
                 ).fetchone()
                 if existing is None:
                     raise PromptQueueStorageError("Could not persist queued prompt.") from None
-                if existing["payload_sha256"] != payload_sha256:
+                if not _same_prompt(existing, payload_sha256, normalized_payload):
                     raise PromptIdempotencyConflict(
                         "Idempotency key was already used for a different prompt."
                     ) from None
@@ -896,6 +896,68 @@ class DurablePromptQueue:
                 "active": max(0, active),
             }
 
+    def hide_words(self, *, session_ids: Iterable[str], forms: Sequence[str]) -> bool:
+        """Masks words the person's host hid for good (``hidden_words``: a password, code, key or
+        card number they wrote) in every prompt of these sessions, waiting, running or finished,
+        in the database file and its write-ahead log alike. True when none of their prompts holds
+        them any more. A prompt that still waits runs with the words masked. A retry of a prompt
+        with the words still in it is still that prompt (``enqueue``). The stored checksum becomes
+        the masked prompt's: one taken with the words in it could be matched by trying guesses."""
+        from ..hidden_words import masked
+
+        forms = tuple(form for form in forms if isinstance(form, str) and form)
+        ids = sorted(
+            {_validate_identifier(value, "session", max_length=256) for value in session_ids}
+        )
+        if not forms or not ids:
+            return True
+        marks = ",".join("?" for _ in ids)
+        try:
+            with self._lock, self._transaction() as connection:
+                rows = connection.execute(
+                    f"SELECT sequence, payload_json FROM prompt_queue_items "
+                    f"WHERE session_id IN ({marks})",
+                    ids,
+                ).fetchall()
+                for row in rows:
+                    text = row["payload_json"]
+                    if not any(form in text for form in forms):
+                        continue
+                    stored = json.loads(text)
+                    # A queued prompt is what the person wrote: the exact text goes wherever it is.
+                    payload = masked(stored, forms, persons_words=True)
+                    if payload is stored:
+                        continue
+                    serialized = json.dumps(
+                        payload,
+                        ensure_ascii=False,
+                        allow_nan=False,
+                        separators=(",", ":"),
+                        sort_keys=True,
+                    )
+                    connection.execute(
+                        """
+                        UPDATE prompt_queue_items SET payload_json = ?, payload_sha256 = ?
+                        WHERE sequence = ?
+                        """,
+                        (
+                            serialized,
+                            hashlib.sha256(serialized.encode("utf-8")).hexdigest(),
+                            row["sequence"],
+                        ),
+                    )
+            with self._lock, self._connection() as connection:
+                # Every connection zeroes what it frees, but an engine before this one did not, and
+                # its old copies of a prompt stay in the file's free space. Only writing the file
+                # anew surely leaves them out, whatever page they lie on or run across.
+                connection.execute("PRAGMA temp_store = MEMORY")
+                connection.execute("VACUUM")
+                # The write-ahead log still holds the pages as they were until it is emptied.
+                busy = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        except (PromptQueueError, sqlite3.Error, TypeError, ValueError):
+            return False
+        return int(busy) == 0
+
     def _finish(
         self,
         *,
@@ -1097,6 +1159,9 @@ class DurablePromptQueue:
             busy_timeout_ms = int(self.config.busy_timeout_seconds * 1000)
             connection.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
             connection.execute("PRAGMA foreign_keys = ON")
+            # A row that changes moves, and leaves its old text in the file's free space. Zeroed,
+            # a prompt whose words are hidden later (``hide_words``) has no other copy there.
+            connection.execute("PRAGMA secure_delete = ON")
         except sqlite3.Error:
             if connection is not None:
                 try:
@@ -1283,6 +1348,55 @@ def _restrict_permissions(path: Path, mode: int) -> None:
         # Directory ownership/ACLs may be managed by the host.  SQLite remains
         # usable; deployments can enforce their own ACL policy.
         pass
+
+
+def _same_prompt(row: sqlite3.Row, payload_sha256: str, payload: dict[str, JsonValue]) -> bool:
+    """Whether a prompt sent again with a stored prompt's idempotency key is that prompt: the
+    same checksum, or, for a stored prompt whose hidden words were masked, the same prompt
+    wherever it is not masked."""
+    if row["payload_sha256"] == payload_sha256:
+        return True
+    from ..hidden_words import MASK
+
+    stored_text = row["payload_json"]
+    if not isinstance(stored_text, str) or MASK not in stored_text:
+        return False
+    try:
+        stored = json.loads(stored_text)
+    except (TypeError, ValueError):
+        return False
+    return _matches_masked(stored, payload, MASK)
+
+
+# A stored prompt with more masked words than this is not matched part by part.
+_MAX_MASKS_IN_ONE_TEXT = 16
+
+
+def _matches_masked(stored: Any, sent: Any, mask: str) -> bool:
+    if isinstance(stored, str):
+        if not isinstance(sent, str):
+            return False
+        if mask not in stored:
+            return stored == sent
+        parts = stored.split(mask)
+        if len(parts) - 1 > _MAX_MASKS_IN_ONE_TEXT:
+            return False
+        # Each mask stood for some words the person wrote: at least one character.
+        pattern = "(?s:.+?)".join(re.escape(part) for part in parts)
+        return re.fullmatch(pattern, sent) is not None
+    if isinstance(stored, list):
+        return (
+            isinstance(sent, list)
+            and len(stored) == len(sent)
+            and all(_matches_masked(a, b, mask) for a, b in zip(stored, sent, strict=True))
+        )
+    if isinstance(stored, dict):
+        return (
+            isinstance(sent, dict)
+            and stored.keys() == sent.keys()
+            and all(_matches_masked(stored[key], sent[key], mask) for key in stored)
+        )
+    return type(stored) is type(sent) and stored == sent
 
 
 def _rollback_quietly(connection: sqlite3.Connection) -> None:

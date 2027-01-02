@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 
 from alysis_code.agent.acceptance_contract import AcceptanceCriterionKind, EvidenceOrigin
 from alysis_code.agent.task_evidence import (
@@ -20,6 +21,7 @@ from alysis_code.surface import ApprovalDecision
 from alysis_code.surface.noop_surface import NoopSurface
 
 
+@reads_answers()
 class _ScriptedClient:
     model = "test-model"
     temperature = 0.2

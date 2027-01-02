@@ -1,5 +1,123 @@
 # Changelog
 
+## 0.18.18 - 2027-01-02
+
+### Owls
+
+- Owls in Alysis Cloud get the changes in this part only with a new Cloud image.
+- Owls start their helpers on your computer more reliably.
+- An owl waits for a command on your computer for as long as you take to answer the question, or as long as the command runs, and then shows its result. When it stops waiting, it says so in its own words. Before, the chat said that the owl couldn't verify the result.
+- After you allow an owl to change something in a connected app, such as a new calendar entry, or to use a tool server you added yourself, you get its answer. Before, the chat said that the owl couldn't verify the result, although the app had answered. When the app reports an error, or the owl breaks off before it answers, the chat still says that it couldn't confirm whether anything changed.
+- When the model writes nothing more after an owl's finished answer, the answer is shown after two more tries. Before, it was held back at least six seconds longer, for two more model calls. Work and Code do the same.
+- An owl's routine can read the files in that owl's own chats without asking, on Windows, macOS and Linux, and knows which chat it was made in. Before, a daily task about a file you had given the owl found an empty folder, or stopped to ask on every run. Changing a file still asks, and so do your own rules about when to ask, opening a file that may hold a password, and runs started by a mail or another outside event. On Linux everything else in those folders stays closed. ACP: `owlRoutineFolders`.
+- When an owl asks before it makes a new file, its card says "Create this file?". Before, it asked about a file change.
+- An owl takes a password you write to it, in any language, and uses it for what you asked. Before, some messages with a password were refused. A key, such as one that begins with `sk-`, is still not taken in the chat.
+- An owl's steps on its Cloud computer follow the approval level you chose for it, as they do on your phone. At Ask, looking runs by itself and a change asks once or always; at Full access nothing asks. Before, every step there asked, also a look.
+- After a step on its Cloud computer or on your phone, you get the owl's answer. Before, the chat said that the owl couldn't verify the result, although the owl had seen it on the screen.
+- An owl gets a connected app that was slow to load before your next message. Before, it said in that whole chat that it had no access. Several apps named in one question are found too.
+- An owl with a computer of its own uses it when you say "on your computer". Before, a new owl took your computer for it.
+- An owl no longer asks you to allow a step that can't run because it left something out.
+- An owl waits for a command in its own computer for up to five minutes and tells you what came of it. Before, it lost the result after one minute.
+- When you drag something on an owl's computer, the drag starts where you pressed and ends where you let go, also when the computer is slow to answer. Before, it could take hold of what was beside it.
+- A long text you type or paste into an owl's computer arrives whole. Before, the end of a very long one was left out without a word.
+- An owl can install Python packages on its own computer in the desktop app, from the package index it is allowed to use. Before, every install there stopped at once. The computer gets this with its next image, in the app's update.
+- An owl can send a message with a link that lets its reader in, such as a file shared with a signature or a sign-in link. The card warns you that whoever has the link can open what it opens, and you decide. Before, such a message was refused and the owl had to tell you that it couldn't send it. Alysis still holds back the keys and passwords it finds in such a message, also inside a link.
+- When background work of an owl stops before it is finished, the owl knows what was written so far and why it stopped, and can finish the rest. Before, it didn't know what had been done.
+
+### PDFs, Office files and pictures
+
+- More kinds of GitHub and Amazon keys are recognised and hidden. Commit hashes and order numbers stay readable.
+- Keys and passwords are kept out of more of what Alysis saves on your computer.
+- Where no spreadsheet program is installed, a formula that uses a named cell or range with a short name such as Qty, VAT or FX is no longer saved with 0 or its old result. It is left for Excel to calculate, and Alysis says so.
+- An Excel file with a formula that shows a time, a date with a time or a length of time is no longer damaged where no spreadsheet program is installed. Working hours, lengths of time and their sums now get their results there, and a file that was damaged this way can be changed again.
+- When a command damages an Office file of yours and the file is then moved or deleted, its original stays beside the place it was in, and Alysis still says what was lost. Before, the original was removed at the end of the answer.
+- A photo you have changed is sent to the picture service without the notes in it: where and when it was taken, with what camera, and the short clip a phone keeps behind it. Before, that was left out only when the photo had to be turned or made smaller. Your own file stays as it is.
+
+### Long chats and stopping
+
+- Stopping a reply while it asks for your approval is not remembered as a no in the terminal, also when a helper asked. The same goes for a question that one of your hooks asked, in the app too.
+- What you add in words while a reply is running stays known to Alysis when you stop the reply and send your message again without one of its files.
+- A model that repeats a step and only gets the result it already had is told so, with that result, so that it can do something else or wait longer before it looks again. The step still runs each time, so watching a build or an upload works as before. Only after 200 rounds in a row without anything new, or up to 1,000 when each takes 5 seconds or more, does the reply end and say so. Before, a loop could go on without an end, and every round counted toward your usage.
+- On Windows, Alysis is told how to read a text file with Greek, Chinese or accented letters in a command. Windows PowerShell shows the letters of many such files garbled and reports no error.
+
+### Files, commands and model connections
+
+- A program that runs Alysis in a machine with a closed network, such as one that only lets package downloads in, can say so (`ALYSIS_SHELL_SANDBOX_NETWORK_ENDS_HERE`). On Linux, commands there can then install packages and run tests without a person's approval, as commands without a network can. See [Shell sandbox](shell_sandbox.md).
+- A code review works with Claude models, and with others that take no format for their answer. Before, the model wasn't told how to write its findings, so the review ended with an error.
+- The first command in a new chat of a big project no longer waits until every file has been read for Undo, which took a quarter of an hour for 11,000 files on a slow Windows PC. What Git already holds of unchanged files is copied over in one go, what an earlier chat of the project saved is used again, and the others are read several at a time, each only once.
+- On macOS and Linux, a restore point of a project with several thousand files is made also when Git takes its time to read the list of them. Before, it could wait in vain and give up, so changes couldn't be undone.
+- A host can choose the reasoning effort per chat (`session.create`'s `reasoning_effort`), so an engine that is already running serves a chat with any effort. In the app, the first message of such a chat no longer waits for a new engine to start.
+- An engine that a host starts ahead of time can load what the first chat needs while it waits (`session.prepare`). The first chat then opens much sooner, and on Windows its first command too, most of all on a slow computer.
+- After Alysis or the computer was restarted, a chat knows that the previews and background commands it had started are gone. Before, it could give you a dead address and say that it works.
+- When the agent looks for a tool that doesn't exist, it is told which ones have similar names, so it goes on sooner.
+- On Windows, a check that needs a server running on your computer says that Alysis' sandbox can be why it wasn't reached, and can be run again with access. Before, it looked as if the server didn't answer. This holds only when the server is really there.
+- A check or script you asked for counts as run also when it writes a log or makes the file you asked for. Before, the answer ended with a line that something was unconfirmed, or on the command line came twice.
+- When Alysis removes a file it didn't write, or changes by hand a file that a check or script made, it is told to say so in its answer.
+- The list of files behind @ shows every folder again when the project's `.gitignore` has Windows line ends and an empty line, and a folder of which only some files are ignored (`docs/*` with `!docs/plan.md`). Before, such folders were missing without a word. A file whose name starts with `:!` no longer keeps the list empty.
+- On a busy computer, the list of files behind @ in the terminal no longer stays empty because the first look ran out of time: it looks once more, for longer, before it shows nothing.
+- The list of files behind @ in the terminal is made much faster in projects with many folders, so it shows all files where it stopped after four seconds before. A folder that can't be read or was just removed no longer empties the whole list.
+- On Windows, a command in a Work task without a project gets the real path of its folder from `$PWD`, `Get-Location` and `Resolve-Path`. It was a path on a stand-in drive, which .NET and other programs refused.
+- On the command line, a folder with many files is accepted when it is named with `--path`. It was refused like a folder where the command only happened to start.
+- Ctrl+C at a question of the plain setup or settings menu goes back or ends it, instead of showing an internal error.
+- On the command line, a finished task no longer continues and answers twice because its answer says that it was checked: reading the finished file back counts as looking at it. An answer that names a check nobody made is still sent back, now in every language.
+- In the terminal, typing @ also lists a folder of your project called build, dist or coverage when Git tracks files in it, and a small build or dist folder of your own, as the app does.
+- In the terminal, typing @ in a large project on a busy computer finds the file: the search goes on where it stopped, and the list says when it is still looking or couldn't list every file.
+- When new words are written over a text with more than one look in Word, PowerPoint or Excel, the result of the edit now names the words that lost their bold, italics, colour, size, font or link, so a translated sentence no longer loses its bold part without a word. An Excel cell with several looks keeps those of the words that stay; before, the whole cell went plain.
+- Rows that Alysis adds directly below a list in Excel now belong to it: its filter, colour rules, drop-down lists, names, charts and print area grow along, as they mostly do when a person types the row. Where it isn't clear that a range covers the whole list, it stays and Alysis is told to say so. Before, such a row stayed outside without a word.
+- A code review looks beyond the changed lines: it reads the changed files and searches for the code, tests and documents that depend on the change. It then checks each problem against the code and leaves out those that turn out wrong. When a mistake is real but the review first said something wrong about it, it corrects that. When the code can't settle one, the review says what is still open. A review takes longer and uses more tokens than before. It leaves out files that Git ignores and files such as `.env` that may hold secrets.
+- A code review of a big change looks at all its files, up to 300. Before, it stopped at 120 files, and one long generated file could push out the files after it.
+- A long change is reviewed in parts, so less of it is overlooked. A review also works with models and plans that take shorter requests. Before, it ended with an error there.
+- A code review in VS Code stops at once when you cancel it.
+- A code review reads prices, limits, types and names about tokens as they stand in the code. Before, they were hidden like keys, and the review could report the marker in their place as a mistake.
+- A code review reads the code about sign-in, passwords and keys as it stands. Keys and passwords it recognises are still hidden. Before, it could hide a call, a type or a name there, and overlook a mistake in just that line.
+- A code review by a model that thinks for long no longer ends with an error because an answer was cut off. The answer is asked for again with less thinking, and then with more room.
+- A code review follows the model's answer while it is written, so a model that thinks for more than a minute isn't taken for lost. Before, its first try was cut off, and it had to start over.
+- A code review keeps what it has read when a model wants to go on reading for very long. Before, it could drop all of that and look at the changed lines alone, without checking its findings.
+- A code review lists the serious problems first. It rates each one again after checking it in the code, and small ones, such as unused code or an outdated comment, are marked low. Before, they could stand between the serious ones with a higher rating.
+- A code review knows what a change is for, from the messages of its commits, and reports where the code doesn't do that. It also follows your project's own rules in `REVIEW.md`, `AGENTS.md`, `CLAUDE.md` or `CONVENTIONS.md`, as they stood before the change.
+- A code review also names a serious fault that was already there, when the change moves or rewrites that code. It says that the fault is older, and never asks for changes because of it.
+- You can tell a code review what to look at and how thorough to be, in your own words. With several models in the `review_models` setting, the first one looks at the change and picks the one that fits: what you ask for decides, then your project's rules, then how hard the change is to judge. The result names the model that reviewed and says why.
+- In the terminal on Windows with WSL, links open more safely, also addresses with `&`.
+- On a Mac, files that your project's .gitignore leaves out stay out of file lists, searches and the terminal's @ list also when older programs or archives stored their names with the accents apart. Typing @Crème or @Αθήνα in the terminal finds such a folder.
+- In a folder without Git, such as a project unpacked from a ZIP file, Alysis' list of files leaves out what the project's .gitignore names, as its search and the terminal's @ list do, and says how many files that were.
+- On Windows, when Alysis tries to read a folder as if it were a file, it learns that it is one and how to list it. Before, it was told "Access is denied".
+- When Alysis searches with a pattern for a folder and all below it, such as `src/**`, folders that .gitignore leaves out and hidden ones stay out. Before, installed packages and build results inside it could fill the list. A search in a subfolder also follows the .gitignore at the project's top.
+- A request that names a file in another folder with "..", such as `../other folder/notes.txt`, no longer shows a failed step before the work, and the file is noted as the place it leads to.
+- When you only ask to run checks and one fails, the reply no longer says that its own result is unverified. It says that a check failed.
+- A project's own checks, such as `npm run check:prices`, are run as checks right away, also under a name in another language.
+- On Windows, a failed command shows the exit code its program gave, not always 1.
+- Files that may hold passwords or keys, such as `.env`, are handled with more care in searches, the project map and Git: Alysis names them and asks before it shows what is in them.
+- When Alysis may read a file outside the task's folder already, one question covers a change to it and shows the exact lines. Before, there were two: one for the folder and one for the change. A very long change still takes two. An owl's routine that changes a file from the owl's chat asks once too, and the question says that the file is from the chat instead of showing a long path.
+- On Windows, Alysis' look at a project's Git changes goes by the same line-end setting as the person's own Git, also when only the Git for Windows installer set it, and files stored with Windows line ends no longer all count as changed. Before, Alysis could name files as changed that nobody had touched.
+- On Windows, the everyday questions to Git that the agent types as a command (`git diff --stat`, `--name-status HEAD`, two commits, a file or a folder) are answered as Git answers them. Before, they ended with an error and cost another step. Options that Alysis' own reader does not know go to Git itself, in the sandbox.
+- On Windows, Alysis can look at what is in a stash (`git stash show -p`) and use `git fetch -p`. Both were refused as if they would ask something.
+- The question before a command names the file with passwords or keys that the command uses.
+- On Windows, sending changes to a remote Git repository from Alysis' sandbox asks you first, also in the background.
+- Safety checks for commands are more thorough.
+- On Windows, a check that Alysis makes of a finished library, program or service runs in PowerShell like its other commands. Before, it asked for a program called `python3`, which Windows doesn't have, so it always failed, also when the work was right.
+- On Windows, the checks that Alysis finds in a project by itself run also when the tests lie in a subfolder, or when Python lies in a folder with a space. Before, they were written as macOS and Linux take them.
+- When a project has a Python environment of its own (such as `.venv`) and `pytest` isn't found as a program, Alysis runs the project's tests with that environment. A check whose program or module is missing is reported as "could not run", not as failed tests.
+- When Alysis had to stop for a true reason, such as a Git without a name, it could be sent back up to three times to check its work again, although it was right. A check that was given nothing to run no longer counts as a failed one, and `python -B -c` counts as the check it is.
+- A check of a finished Python library also takes one whose name has letters outside English.
+- After Alysis reads a settings file such as `.env`, its answers black out fewer ordinary numbers and words.
+- When Alysis can't finish a task, its answer also says what it did, what it checked and what you can do, and no longer only what stood in the way.
+- With an own Claude key, the newest Claude models keep what they thought in earlier steps and messages, and a step no longer needs a second request. Since 0.18.15, Claude refused each step's request once, and the model went on without its earlier thinking.
+- The summary of failed tests names files with letters such as ä, ö or ü correctly.
+- Claude Sonnet 5.6 can be chosen with your own Anthropic or OpenRouter key. It always thinks, and at a medium level unless you choose another. New connections still start with Sonnet 5.5.
+- Working with settings files that hold passwords is more reliable.
+
+### Permissions
+
+- An app can make Permissions stricter while a reply runs (`session.setMode` with `during_turn`). The reply goes on with them from its next step: steps it hadn't started don't run, commands get their sandbox back after Full access, and helpers that may do more are stopped. Looser Permissions still count from the next message.
+
+### Slow and busy computers
+
+- A step with files that is stopped, by Stop or by closing the app, is shown as stopped instead of "Tool failed", and Alysis reads what became of the file.
+- In a project with many files, each command goes sooner, above all on Windows: Alysis no longer looks up the real path of every file several times before and after it, and its look at each file takes half the processor time. A command that changes a file whose name begins or ends with a bracket or a quote is noticed too.
+- A changed text, table or log no longer makes Alysis look through the whole project for tests. After a change to a program file, a slow computer goes on with the task while it looks, and Stop works at once.
+- On Windows, the check of the bundled Git reads its files several at a time.
+- A very large file in a project, such as a video, no longer holds up each step that names it or fills the memory. Undo leaves such a file alone, as before. Deleting many files in a large project is noted faster.
+
 ## 0.18.17 - 2026-12-30
 
 ### Work and Code

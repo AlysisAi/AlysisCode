@@ -67,6 +67,8 @@ def ca(monkeypatch, tmp_path):
         "https://cloud.alysisai.com/healthz",
         "https://cloud.alysisai.com/account/llm/v1/../other",
         "https://cloud.alysisai.com/account/llm/v1/%2e%2e/other",
+        "https://cloud.alysisai.com/account/llm/v1/messages/count_tokens",
+        "https://cloud.alysisai.com/account/llm/v1/embeddings",
     ],
 )
 def test_managed_ca_not_consulted_outside_exact_gateway(monkeypatch, ca, url):
@@ -134,6 +136,50 @@ def test_responses_selects_managed_tls_only_for_the_first_party_url(monkeypatch,
     )
     for base in (_MANAGED_URL, "https://not-managed.example/v1"):
         client = OpenAIResponsesClient(base_url=base, api_key="fixture", model="fixture")
+        client.chat(
+            messages=[{"role": "user", "content": "synthetic"}],
+            cancellation_token=InteractiveCancellationToken() if asynchronous else None,
+        )
+    assert len(passed) == 2
+    assert der in passed[0].get_ca_certs(binary_form=True)
+    assert passed[1] is None
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_a_cloud_owl_on_a_claude_model_calls_it_through_the_attested_root(
+    monkeypatch, ca, asynchronous
+):
+    # The account serves its Claude models on the Messages wire, at the gateway's own
+    # ``/messages``. Behind the platform's TLS-inspecting proxy that call needs the attested root
+    # as the other two wires do; without it an owl on a Claude model can't answer at all.
+    from alysis_code.llm.anthropic_messages import AnthropicMessagesClient
+
+    _, _, der = ca
+    parent = (
+        cancellable_http.EnvProxyAsyncClient if asynchronous else cancellable_http.EnvProxyClient
+    )
+    passed = []
+    answer = {
+        "id": "msg_fixture",
+        "type": "message",
+        "role": "assistant",
+        "model": "fixture",
+        "content": [{"type": "text", "text": "synthetic"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+
+    class Record(parent):
+        def __init__(self, *args, **kwargs):
+            passed.append(kwargs.get("verify"))
+            kwargs["transport"] = httpx.MockTransport(lambda _: httpx.Response(200, json=answer))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(
+        cancellable_http, "EnvProxyAsyncClient" if asynchronous else "EnvProxyClient", Record
+    )
+    for base in (_MANAGED_URL, "https://not-managed.example/v1"):
+        client = AnthropicMessagesClient(base_url=base, api_key="fixture", model="fixture")
         client.chat(
             messages=[{"role": "user", "content": "synthetic"}],
             cancellation_token=InteractiveCancellationToken() if asynchronous else None,
@@ -359,6 +405,83 @@ def test_a_cloud_owls_plan_list_reads_through_the_attested_root(monkeypatch, ca)
         (_ACCOUNT + "/account-status", True),
         (_ACCOUNT + "/images/v1/capabilities", True),
         (_ACCOUNT + "/llm/v1/models", True),
+    ]
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        _ACCOUNT + "/apps/",
+        _ACCOUNT + "/apps/catalog",
+        _ACCOUNT + "/app",
+        _ACCOUNT + "/account-status",
+        "http://cloud.alysisai.com/account/apps",
+        "https://cloud.alysisai.com:444/account/apps",
+        "https://cloud.alysisai.com.evil.example/account/apps",
+        "https://user@cloud.alysisai.com/account/apps",
+        "https://external.example.invalid/functions/v1/apps",
+        _COMPUTERS_SERVICE + "/v1/computers",
+    ],
+)
+def test_apps_trust_is_not_consulted_outside_the_exact_api(monkeypatch, ca, scope):
+    monkeypatch.setattr(
+        managed_gateway_tls, "_read_runtime_ca", lambda: pytest.fail("read the managed CA")
+    )
+    assert managed_gateway_tls.managed_apps_trust(scope) is None
+    _, _, der = ca
+    assert _trusted_handlers(managed_gateway_tls.apps_opener(scope), der) == []
+
+
+def test_the_connected_apps_do_not_widen_the_other_routes(monkeypatch, ca):
+    monkeypatch.setattr(
+        managed_gateway_tls, "_read_runtime_ca", lambda: pytest.fail("read the managed CA")
+    )
+    assert managed_gateway_tls.managed_gateway_trust(_ACCOUNT + "/apps") is None
+    assert managed_gateway_tls.managed_computers_trust(_ACCOUNT + "/apps") is None
+    assert managed_gateway_tls.managed_apps_trust(_ACCOUNT + "/llm/v1/responses") is None
+
+
+def test_a_cloud_owls_connected_apps_are_reached_through_the_attested_root(monkeypatch, ca):
+    # On a Cloud server the apps a person connected are reached at the first-party account's
+    # apps API, behind the platform's TLS-inspecting proxy. Without the attested root the owl
+    # sees none of them and every call to one fails as if the server were offline.
+    from alysis_code import alysis_cloud as cloud
+    from alysis_code import hub_apps
+
+    _, digest, der = ca
+    trusted = managed_gateway_tls.managed_apps_trust(_ACCOUNT + "/apps")
+    assert trusted is not None and trusted.digest == digest
+    assert trusted.context.check_hostname and trusted.context.verify_mode == ssl.CERT_REQUIRED
+
+    monkeypatch.setattr(cloud, "apps_url", lambda: _ACCOUNT + "/apps")
+    opened: list[tuple[str, bool]] = []
+    real = urllib.request.build_opener
+
+    def record(*handlers):
+        opener = real(*handlers)
+
+        class Recorder:
+            def open(self, request, timeout=None):
+                opened.append((request.full_url, bool(_trusted_handlers(opener, der))))
+                raise urllib.error.URLError("synthetic: nothing is sent")
+
+        return Recorder()
+
+    monkeypatch.setattr(urllib.request, "build_opener", record)
+    owl = "0123456789abcdef" * 2
+    elsewhere = "https://relay.example.invalid/account/apps"
+    for client in (
+        hub_apps.HubAppsClient("slk_fixture"),
+        hub_apps.HubAppsClient("slk_fixture", owl_id=owl),
+        hub_apps.HubAppsClient("slk_fixture", url=elsewhere),
+    ):
+        with pytest.raises(hub_apps.HubAppsError) as refused:
+            client.catalog()
+        assert refused.value.reason == "offline"
+    assert opened == [
+        (_ACCOUNT + "/apps/catalog", True),
+        (_ACCOUNT + f"/apps/owls/{owl}/catalog", True),
+        (elsewhere + "/catalog", False),
     ]
 
 

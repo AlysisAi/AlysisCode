@@ -1,0 +1,403 @@
+[
+  {
+    "server": "agents",
+    "tool": "app_settings",
+    "actions": [
+      "find",
+      "get",
+      "set",
+      "show_card",
+      "places",
+      "theme",
+      "set_theme",
+      "add_theme_asset",
+      "theme_history",
+      "undo_theme"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "attach_file",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "burst",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "cancel_wait",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "chat_folders",
+    "actions": [
+      "list",
+      "create",
+      "move"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "check_app_hosting",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "check_back",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "close_thread",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "coordinate_bots",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "create_bot",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "decide",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "delete_trigger",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "edit_image",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "end_call",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "extract",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "generate_image",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "generate_speech",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "generate_video",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "list_team_library",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "manage_room",
+    "actions": [
+      "create",
+      "add_members",
+      "remove_members",
+      "set_members",
+      "rename",
+      "set_bulletin",
+      "new_thread"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "mcp_server",
+    "actions": [
+      "list",
+      "add",
+      "update",
+      "enable",
+      "disable",
+      "restart",
+      "test",
+      "sign_in",
+      "sign_out",
+      "remove"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "memory_log",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "memory_update",
+    "actions": [
+      "append",
+      "replace",
+      "remove",
+      "supersede",
+      "forget",
+      "prefer"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "message_person",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "post_to_room",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "post_to_thread",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "propose_bot_deletion",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "propose_model",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "propose_profile",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "propose_team_memory",
+    "actions": [
+      "save",
+      "forget"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "propose_team_setup",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "publish_app",
+    "actions": [
+      "publish",
+      "delete"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "publish_page",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "rename_thread",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "request_credential",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "request_sign_in",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "research_call",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "research_endpoint",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "research_search",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "retry_thread",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "run_workflow",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "select_computer",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "send_voice_note",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "share",
+    "actions": [
+      "export",
+      "publish",
+      "publish_to_repo",
+      "add_to_team_library",
+      "import",
+      "list_team_library",
+      "import_from_team_library"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "shared_computer",
+    "actions": [
+      "list_files",
+      "read_file",
+      "write_file",
+      "edit_file",
+      "append_file",
+      "delete_file",
+      "run_command",
+      "computer_tools",
+      "computer_call"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "show_draft",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "show_html",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "show_screen",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "show_widget",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "skill_manage",
+    "actions": [
+      "create",
+      "update",
+      "patch",
+      "rename",
+      "import",
+      "enable",
+      "disable",
+      "delete"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "start_thread",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "trigger",
+    "actions": [
+      "create",
+      "review",
+      "update",
+      "pause",
+      "resume",
+      "run_now"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "unpublish_page",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "vm_exec",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "wait_until",
+    "actions": []
+  },
+  {
+    "server": "agents",
+    "tool": "workflow_edit",
+    "actions": [
+      "add_case",
+      "remove_case",
+      "set_when",
+      "undo"
+    ]
+  },
+  {
+    "server": "agents",
+    "tool": "x_search",
+    "actions": [
+      "search",
+      "user_posts",
+      "post",
+      "profile"
+    ]
+  },
+  {
+    "server": "data",
+    "tool": "data_describe",
+    "actions": []
+  },
+  {
+    "server": "data",
+    "tool": "data_export",
+    "actions": []
+  },
+  {
+    "server": "data",
+    "tool": "data_load",
+    "actions": []
+  },
+  {
+    "server": "data",
+    "tool": "data_show",
+    "actions": []
+  },
+  {
+    "server": "data",
+    "tool": "data_sql",
+    "actions": []
+  }
+]

@@ -7,12 +7,14 @@ them without a result when it changed cells that most of them have nothing to do
 from __future__ import annotations
 
 import io
+import re
 import warnings
 import zipfile
 from collections.abc import Iterator
 from typing import Any
 
 from alysis_code.office import calculation, sheets
+from alysis_code.office.formula_results import LAST_COLUMN, LAST_ROW, area_of, sheet_and_cells
 
 Area = tuple[int, int, int, int]  # left, top, right, bottom
 
@@ -25,7 +27,8 @@ _MOVES = {
 _RESIZE = {"SUMIF", "AVERAGEIF"}
 # Excel's own functions that programs store without the mark for newer ones, "_xlfn.".
 _UNMARKED = {"AGGREGATE", "IFNA"}
-_LAST = (16_384, 1_048_576)
+_LAST = (LAST_COLUMN, LAST_ROW)
+_NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*", re.ASCII)
 # How many pairs of areas are compared for one workbook.
 _MOST_COMPARED = 10_000_000
 
@@ -52,6 +55,8 @@ def kept_results(
         and cell.get("t") != "s"  # A place in a list of texts that an edit writes anew.
         and (result := cell.find(f"{{{calculation.NS}}}v")) is not None
         and (result.text or cell.get("t") == "str")
+        # Versions up to 0.18.15 could save a time in a form that is no number.
+        and (cell.get("t", "n") != "n" or _NUMBER.fullmatch(result.text))
     }
     if not saved:
         return {}
@@ -144,9 +149,6 @@ def _areas(text: str | None, sheet: str) -> list[tuple[str, Area]] | None:
     """The areas a formula uses, each with its case-folded sheet, or None when that is unsure."""
     from openpyxl.formula import Tokenizer
     from openpyxl.utils import FORMULAE
-    from openpyxl.utils.cell import range_boundaries
-
-    from alysis_code.office.formula_results import sheet_and_cells
 
     def used(functions: set[str]) -> Iterator[tuple[str, Area]]:
         for token in Tokenizer(text).items:
@@ -163,7 +165,7 @@ def _areas(text: str | None, sheet: str) -> list[tuple[str, Area]] | None:
             elif (token.type, token.subtype) == ("OPERAND", "RANGE"):
                 # A name or a table is refused here: where it leads isn't looked up.
                 other, reference = sheet_and_cells(token.value, sheet)
-                left, top, right, bottom = range_boundaries(reference)
+                left, top, right, bottom = area_of(reference)
                 yield other, (left or 1, top or 1, right or _LAST[0], bottom or _LAST[1])
 
     if text is None:

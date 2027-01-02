@@ -1454,6 +1454,36 @@ def _terminate_popen_tree(popen: subprocess.Popen[bytes], *, timeout_s: float) -
         popen.wait(timeout=_KILL_TIMEOUT_S)
 
 
+def _process_tree_order(
+    root: int, children_by_parent: dict[int, list[int]], started: Callable[[int], int | None]
+) -> list[int]:
+    """``root`` and every process it started, parents before their children.
+
+    Windows keeps a process's parent id after that parent has ended and gives the id to a
+    new process, so parent ids can point at a process that started later, or form a circle.
+    A process that started before ``root`` or before its listed parent was not started by
+    it, and each process is visited once."""
+    ordered: list[int] = []
+    seen = {root}
+    pending = [(root, started(root))]
+    while pending:
+        current, current_start = pending.pop()
+        ordered.append(current)
+        for child in children_by_parent.get(current, ()):
+            if child in seen:
+                continue
+            seen.add(child)
+            child_start = started(child)
+            if (
+                current_start is not None
+                and child_start is not None
+                and child_start < current_start
+            ):
+                continue
+            pending.append((child, child_start))
+    return ordered
+
+
 def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
     if pid <= 0:
         return
@@ -1463,6 +1493,7 @@ def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
 
     th32cs_snapprocess = 0x00000002
     process_terminate = 0x0001
+    process_query_limited_information = 0x1000
     invalid_handle_value = ctypes.c_void_p(-1).value
 
     class ProcessEntry32W(ctypes.Structure):
@@ -1498,6 +1529,21 @@ def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
     close_handle = kernel32.CloseHandle
     close_handle.argtypes = [wintypes.HANDLE]
     close_handle.restype = wintypes.BOOL
+    get_process_times = kernel32.GetProcessTimes
+    get_process_times.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    get_process_times.restype = wintypes.BOOL
+
+    def started(target_pid: int) -> int | None:
+        handle = open_process(process_query_limited_information, False, target_pid)
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not get_process_times(handle, *(ctypes.byref(t) for t in times)):
+                return None
+            return (int(times[0].dwHighDateTime) << 32) | int(times[0].dwLowDateTime)
+        finally:
+            close_handle(handle)
 
     children_by_parent: dict[int, list[int]] = {}
     snapshot = create_snapshot(th32cs_snapprocess, 0)
@@ -1515,14 +1561,7 @@ def _terminate_windows_process_tree(*, pid: int, timeout_s: float) -> None:
         finally:
             close_handle(snapshot)
 
-    ordered: list[int] = []
-    pending = [pid]
-    while pending:
-        current = pending.pop()
-        ordered.append(current)
-        pending.extend(children_by_parent.get(current, ()))
-
-    for target_pid in reversed(ordered):
+    for target_pid in reversed(_process_tree_order(pid, children_by_parent, started)):
         handle = open_process(process_terminate, False, target_pid)
         if not handle:
             continue

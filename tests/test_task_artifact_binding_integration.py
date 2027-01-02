@@ -1,14 +1,18 @@
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
+from _check_claims import reads_answers
 
 from alysis_code.agent.acceptance_contract import AcceptanceCriterionKind, AcceptanceCriterionStatus
 from alysis_code.agent.task_artifact_binding import TOOL_NAME, TOOL_RULES
 from alysis_code.agent_loop import ToolDef, create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
-from alysis_code.surface import NoopSurface
+from alysis_code.session_store import read_session_events
+from alysis_code.surface import ApprovalDecision, NoopSurface
 
 
 @pytest.mark.parametrize("save", [True, False])
@@ -488,3 +492,281 @@ def test_a_refused_declaration_says_that_the_work_goes_on_without_it(tmp_path):
     assert "the task does not wait for it" in refusal
     assert "Do not ask the user to confirm or repeat a path" in refusal
     assert (root / "αρχείο.txt").read_text(encoding="utf-8") == "νέο"
+
+
+def _run_scripted(tmp_path, monkeypatch, *, files, steps, ask, reply, one_shot):
+    """Run one turn whose model takes these steps and answers; the tool results each call got and the answers shown."""
+    root = tmp_path / "workspace"
+    root.mkdir()
+    for name, text in files.items():
+        (root / name).write_text(text, encoding="utf-8")
+    monkeypatch.setenv(
+        "PATH", os.pathsep.join([str(Path(sys.executable).parent), os.environ["PATH"]])
+    )
+
+    class Allows(NoopSurface):
+        def request_approval(self, request):
+            return ApprovalDecision(allow=True)
+
+    session = create_session(
+        cfg=AppConfig(
+            model="test-model",
+            stream=False,
+            routing_mode="code_only",
+            web_search_mode="off",
+            extra_fields={"shell_sandbox": {"mode": "off"}},
+        ),
+        root=root,
+        mode="fullaccess",
+        yes=True,
+        max_steps=16,
+        no_log=False,
+        api_key_override="fixture-key",
+        surface=Allows(),
+        one_shot_execution=one_shot,
+        enable_compaction=False,
+        session_log_dir_override=tmp_path / "sessions",
+    )
+    calls = [ToolCall(id=f"step{n}", name=name, arguments=a) for n, (name, a) in enumerate(steps)]
+    asked = []
+
+    @reads_answers()
+    class Client:
+        model = "test-model"
+        temperature = 0.2
+
+        def chat(self, **kwargs):
+            asked.append([m["content"] for m in kwargs["messages"] if m["role"] == "tool"])
+            if calls:
+                return LLMResponse(content="", tool_calls=[calls.pop(0)], raw={})
+            return LLMResponse(content=reply, tool_calls=[], raw={})
+
+    session.client = Client()
+    try:
+        session.run_turn(ask)
+        events = list(read_session_events(session.store.path))
+    finally:
+        session.close()
+    return root, asked, [e["payload"]["content"] for e in events if e["type"] == "final"]
+
+
+def _call(tool, command):
+    return (tool, {"cmd": command} if tool == "shell_run" else {"commands": [command]})
+
+
+_LOGGING_CHECK = (
+    "from χαιρετισμός import λόγια\n"
+    'with open("runs.txt", "a", encoding="utf-8") as log:\n'
+    '    log.write("run\\n")\n'
+    'print("ok", len(λόγια))\n'
+)
+
+
+@pytest.mark.parametrize("one_shot", [False, True])
+@pytest.mark.parametrize("tool", ["shell_run", "verify_run"])
+def test_an_asked_check_that_writes_a_file_leaves_nothing_open(
+    tmp_path, monkeypatch, one_shot, tool
+):
+    changed = {"name": "χαιρετισμός.py", "directory": "", "role": "required_output"}
+    edit = {"op": "replace_exact", "target": "Γεια", "replacement": "Καλησπέρα"}
+    steps = [
+        (TOOL_NAME, {"paths": [changed], "commands": ["python check.py"]}),
+        ("fs_read", {"path": "χαιρετισμός.py"}),
+        ("fs_edit", {"path": "χαιρετισμός.py", "edits": [edit]}),
+        _call(tool, "python check.py"),
+    ]
+    reply = "Ο χαιρετισμός άλλαξε και ο έλεγχος πέρασε."
+    root, asked, finals = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={"χαιρετισμός.py": 'λόγια = "Γεια"\n', "check.py": _LOGGING_CHECK},
+        steps=steps,
+        ask='Άλλαξε το "Γεια" στο χαιρετισμός.py σε "Καλησπέρα" και τρέξε `python check.py`.',
+        reply=reply,
+        one_shot=one_shot,
+    )
+    assert (root / "runs.txt").read_text(encoding="utf-8").splitlines() == ["run"]
+    # The answer comes once, with no line that says something is still open.
+    assert len(asked) == len(steps) + 1
+    assert finals == [reply]
+
+
+@pytest.mark.parametrize("one_shot", [False, True])
+@pytest.mark.parametrize(
+    ("result", "text"), [("αναφορά.csv", "είδη,σύνολο\n2,7\n"), ("bericht.md", "# Übersicht\n")]
+)
+def test_an_asked_command_that_makes_the_asked_file_leaves_nothing_open(
+    tmp_path, monkeypatch, one_shot, result, text
+):
+    steps = [
+        (
+            TOOL_NAME,
+            {
+                "paths": [{"name": result, "directory": "", "role": "required_output"}],
+                "commands": ["python make.py"],
+            },
+        ),
+        _call("shell_run", "python make.py"),
+        ("fs_read", {"path": result}),
+    ]
+    reply = f"Έτοιμο: {result}."
+    root, asked, finals = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={
+            "make.py": f"open({result!r}, 'w', encoding='utf-8').write({text!r})\nprint('ok')\n"
+        },
+        steps=steps,
+        ask=f"Τρέξε `python make.py` για να φτιάξεις το {result}.",
+        reply=reply,
+        one_shot=one_shot,
+    )
+    assert (root / result).read_text(encoding="utf-8") == text
+    assert len(asked) == len(steps) + 1
+    assert finals == [reply]
+
+
+def test_the_answer_is_asked_to_name_a_file_that_was_removed_or_changed_by_hand(
+    tmp_path, monkeypatch
+):
+    edit = {"op": "replace_exact", "target": "run", "replacement": "έλεγχος"}
+    steps = [
+        ("fs_write", {"path": "πρόχειρο.txt", "content": "δοκιμή"}),
+        _call("shell_run", "python check.py"),
+        ("fs_read", {"path": "runs.txt"}),
+        ("fs_edit", {"path": "runs.txt", "edits": [edit]}),
+        ("fs_delete", {"path": "σημειώσεις.txt"}),
+        # Its own helper file needs no word.
+        ("fs_delete", {"path": "πρόχειρο.txt"}),
+    ]
+    _, asked, _ = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={
+            "χαιρετισμός.py": 'λόγια = "Γεια"\n',
+            "check.py": _LOGGING_CHECK,
+            "σημειώσεις.txt": "παλιά",
+        },
+        steps=steps,
+        ask="Τρέξε το check.py και τακτοποίησε τον φάκελο.",
+        reply="Έτοιμο.",
+        one_shot=False,
+    )
+    notes = [json.loads(result).get("name_in_your_answer") for result in asked[-1]]
+    assert notes == [
+        None,
+        None,
+        None,
+        "Say this in your answer: you changed by hand what a command wrote: runs.txt.",
+        "Say this in your answer: you removed σημειώσεις.txt.",
+        None,
+    ]
+
+
+def test_only_what_a_command_made_by_itself_is_named_when_it_is_changed_by_hand(
+    tmp_path, monkeypatch
+):
+    def edit(path, old, new):
+        change = {"op": "replace_exact", "target": old, "replacement": new}
+        return ("fs_edit", {"path": path, "edits": [change]})
+
+    steps = [
+        # Sources that a formatter went over, or a command moved, are the project's as before.
+        _call("shell_run", "python fmt.py"),
+        ("fs_read", {"path": "κώδικας.py"}),
+        edit("κώδικας.py", "x = 1", "x = 2"),
+        _call("shell_run", "mv alt.txt neu.txt"),
+        ("fs_read", {"path": "neu.txt"}),
+        edit("neu.txt", "alt", "neu"),
+        # Alysis wrote this one itself, by a command that names it.
+        _call("shell_run", "printf 'y = 1\\n' > νέο.py"),
+        ("fs_read", {"path": "νέο.py"}),
+        edit("νέο.py", "y = 1", "y = 2"),
+        # What the check left stays its own under another name.
+        _call("shell_run", "python check.py"),
+        _call("shell_run", "mv runs.txt log.txt"),
+        ("fs_read", {"path": "log.txt"}),
+        edit("log.txt", "run", "ok"),
+    ]
+    root, asked, _ = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={
+            "κώδικας.py": "x=1\n",
+            "fmt.py": (
+                "from pathlib import Path\n"
+                "path = Path('κώδικας.py')\n"
+                "text = path.read_text(encoding='utf-8')\n"
+                "path.write_text(text.replace('x=1', 'x = 1'), encoding='utf-8')\n"
+            ),
+            "alt.txt": "alt",
+            "χαιρετισμός.py": 'λόγια = "Γεια"\n',
+            "check.py": _LOGGING_CHECK,
+        },
+        steps=steps,
+        ask="Setze x auf 2, lege νέο.py an und lass check.py laufen.",
+        reply="Fertig.",
+        one_shot=False,
+    )
+    assert (root / "κώδικας.py").read_text(encoding="utf-8") == "x = 2\n"
+    assert (root / "νέο.py").read_text(encoding="utf-8") == "y = 2\n"
+    notes = [json.loads(result).get("name_in_your_answer") for result in asked[-1]]
+    assert notes == [None] * 12 + [
+        "Say this in your answer: you changed by hand what a command wrote: log.txt."
+    ]
+
+
+def test_a_moved_file_and_own_helper_files_need_no_word_in_the_answer(tmp_path, monkeypatch):
+    steps = [
+        _call("shell_run", "mv παλιό.txt νέο.txt"),
+        _call("shell_run", "mkdir alt && mv brief.txt alt/brief.txt"),
+        ("fs_move", {"source_path": "d.txt", "destination_path": "e.txt"}),
+        # A helper file by a command that names it, moved, then removed.
+        _call("shell_run", "echo x > δοκιμή.txt"),
+        _call("shell_run", "mv δοκιμή.txt weg.txt"),
+        _call("shell_run", "rm weg.txt"),
+        # What the project's own check left was not made on purpose, and neither was a file from
+        # before.
+        _call("shell_run", "python check.py"),
+        _call("shell_run", "rm runs.txt"),
+        ("fs_delete", {"path": "alt/brief.txt"}),
+    ]
+    root, asked, _ = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={
+            "παλιό.txt": "α",
+            "brief.txt": "b",
+            "d.txt": "d",
+            "χαιρετισμός.py": 'λόγια = "Γεια"\n',
+            "check.py": _LOGGING_CHECK,
+        },
+        steps=steps,
+        ask="Benenne die Dateien um und räume auf.",
+        reply="Fertig.",
+        one_shot=False,
+    )
+    assert (root / "νέο.txt").exists() and (root / "e.txt").exists()
+    notes = [json.loads(result).get("name_in_your_answer") for result in asked[-1]]
+    assert notes == [None] * 7 + [
+        "Say this in your answer: you removed runs.txt.",
+        "Say this in your answer: you removed alt/brief.txt.",
+    ]
+
+
+@pytest.mark.parametrize("one_shot", [False, True])
+def test_new_code_an_asked_command_writes_still_needs_a_check(tmp_path, monkeypatch, one_shot):
+    steps = [
+        (TOOL_NAME, {"paths": [], "commands": ["python check.py"]}),
+        _call("shell_run", "python check.py"),
+    ]
+    _, _, finals = _run_scripted(
+        tmp_path,
+        monkeypatch,
+        files={"check.py": "open('neu.py', 'w').write('kaputt(')\nprint('ok')\n"},
+        steps=steps,
+        ask="Τρέξε `python check.py`.",
+        reply="Έτοιμο.",
+        one_shot=one_shot,
+    )
+    assert finals != ["Έτοιμο."]

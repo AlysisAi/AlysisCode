@@ -96,6 +96,8 @@ def test_advice_is_rooted_and_does_not_initialize_or_run_shell(tmp_path, native_
     assert "separate sandboxed shell call is available" in payload["error"]
     assert "Attempt the separate dispatch once" in recovery["instructions"]
     assert "without escalating" in recovery["instructions"]
+    if name == "git_diff":
+        args = {**args, "without_secrets": True}  # no person was asked about such a file
     assert native_scope == [(name, args)] and runner.resolved_runner is None
 
 

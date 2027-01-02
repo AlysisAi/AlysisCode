@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from alysis_code.agent.turn import core as turn_core
+from alysis_code.agent.turn import repeated_outcomes
 from alysis_code.agent_loop import ToolDef, create_session
 from alysis_code.config import AppConfig
 from alysis_code.llm.openai_compat import LLMResponse, ToolCall
@@ -164,6 +167,7 @@ def test_repeated_scope_refusal_preserves_structured_recovery_guidance(
 ) -> None:
     # Exercise the scoped-access route without changing the host platform.
     monkeypatch.setattr("alysis_code.agent.tools_assembly.sys", SimpleNamespace(platform="darwin"))
+    monkeypatch.setattr("alysis_code.agent.scoped_access.asks_for_folders", lambda: True)
     cfg = AppConfig(model="test-model", routing_mode="code_only")
     sessions_dir = tmp_path / "sessions"
     session = create_session(
@@ -722,3 +726,179 @@ def test_an_answer_from_the_person_lets_a_timed_out_command_run_again() -> None:
     assert commands.refusal(name, arguments) is not None
     commands.note("wait_user_input", {}, {"status": "answered", "answers": [{"text": "τώρα ναι"}]})
     assert commands.refusal(name, arguments) is None
+
+
+def _going_round(
+    tmp_path: Path,
+    steps: Any,
+    message: str,
+    *,
+    most: int = 80,
+    monkeypatch: Any = None,
+    seconds: float = 0.0,
+) -> tuple[int, Any]:
+    """A turn without a step limit whose model takes the steps that ``steps(n)`` gives.
+
+    With ``monkeypatch``, the turn gets a clock of its own, on which each call takes
+    ``seconds``, however slow the computer is."""
+    passed = [0.0]
+    if monkeypatch is not None:
+        monkeypatch.setattr(turn_core, "perf_counter", lambda: passed[0])
+    session = create_session(
+        cfg=AppConfig(model="test-model", routing_mode="code_only"),
+        root=tmp_path,
+        mode="auto",
+        yes=True,
+        max_steps=None,
+        no_log=False,
+        api_key_override="override-key",
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="going-round",
+    )
+    ran: list[tuple[str, dict[str, Any]]] = []
+    for name in ("fs_read", "shell_run", "fs_write"):
+        tool = session.tools[name]
+        run = tool.run
+
+        def _counted(arguments: dict[str, Any], name: str = name, run: Any = run) -> Any:
+            ran.append((name, dict(arguments)))
+            passed[0] += seconds
+            return run(arguments)
+
+        session.tools[name] = replace(tool, run=_counted)
+
+    class _Model:
+        model = "test-model"
+        calls = 0
+        told: list[dict[str, Any]] = []
+
+        def chat(self, *, messages, tools, stream=False, on_text_delta=None, **_):
+            type(self).told = messages
+            if not tools:
+                return LLMResponse(content="Δεν προχώρησα άλλο.", tool_calls=[], raw={})
+            type(self).calls += 1
+            assert self.calls <= most, "the turn never stopped"
+            step = steps(self.calls)
+            if step is None:
+                return LLMResponse(content="Έτοιμο.", tool_calls=[], raw={})
+            calls = [
+                ToolCall(id=f"tc{self.calls}-{index}", name=name, arguments=arguments)
+                for index, (name, arguments) in enumerate(step)
+            ]
+            return LLMResponse(content="", tool_calls=calls, raw={})
+
+    session.client = _Model()  # type: ignore[assignment]
+    try:
+        exit_code = session.run_turn(message)
+    finally:
+        session.close()
+    return exit_code, SimpleNamespace(ran=ran, calls=_Model.calls, told=_Model.told)
+
+
+_READ = ("fs_read", {"path": "σημειώσεις.txt"})
+_LIST = ("shell_run", {"cmd": "ls"})
+
+
+def _finals(tmp_path: Path) -> list[str]:
+    return [
+        event["payload"]["content"]
+        for event in read_session_events(tmp_path / "sessions" / "going-round.jsonl")
+        if event.get("type") == "final"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("message", "looks", "seconds", "look"),
+    [
+        # A build or an upload that something else finishes, asked for again and again.
+        ("Πες μου όταν ανέβει", 40, 0.1, ("shell_run", {"cmd": "cat κατάσταση.txt"})),
+        ("Tell me when it is uploaded", 40, 6.0, ("shell_run", {"cmd": "cat κατάσταση.txt"})),
+        ("上传完成后告诉我", 40, 0.1, ("fs_read", {"path": "κατάσταση.txt"})),
+    ],
+    ids=["quick", "slow", "file"],
+)
+def test_a_turn_that_watches_something_goes_on_until_it_is_done(
+    tmp_path: Path, monkeypatch: Any, message: str, looks: int, seconds: float, look: Any
+) -> None:
+    if seconds >= repeated_outcomes.SLOW_ROUND_SECONDS:
+        # Looks that take their time go on past the limit for quick ones.
+        monkeypatch.setattr(repeated_outcomes, "MAX_QUICK_ROUNDS_WITHOUT_NEWS", 20)
+    state = tmp_path / "κατάσταση.txt"
+    # Plain letters: how a shell reads others from a file differs, and isn't the point here.
+    state.write_text("uploading", encoding="utf-8")
+
+    def steps(n: int) -> Any:
+        if n == looks:
+            state.write_text("uploaded", encoding="utf-8")
+        return [look] if n <= looks else None
+
+    exit_code, turn = _going_round(
+        tmp_path, steps, message, most=looks + 1, monkeypatch=monkeypatch, seconds=seconds
+    )
+    assert exit_code == 0
+    assert turn.ran == [look] * looks
+    results = [str(message["content"]) for message in turn.told if message.get("role") == "tool"]
+    assert "uploaded" in results[-1] and "repeated_step" not in results[-1]
+    assert _finals(tmp_path) == ["Έτοιμο."]
+
+
+@pytest.mark.parametrize(
+    ("message", "loop"),
+    [
+        ("Διάβασε τις σημειώσεις", [[_READ]]),
+        ("Read the notes", [[_LIST]]),
+        ("读一下笔记", [[_READ], [_LIST]]),
+        ("Lies die Notizen", [[_READ, _LIST]]),
+        (
+            "Escribe las notas",
+            [
+                [("fs_write", {"path": "a.txt", "content": "uno"})],
+                [("shell_run", {"cmd": "cat a.txt"})],
+                [("fs_write", {"path": "a.txt", "content": "dos"})],
+                [("shell_run", {"cmd": "cat a.txt; echo"})],
+            ],
+        ),
+    ],
+)
+@pytest.mark.parametrize("seconds", [0.0, 7.0], ids=["quick", "slow-pc"])
+def test_a_turn_that_never_leaves_a_loop_ends(
+    tmp_path: Path, monkeypatch: Any, message: str, loop: Any, seconds: float
+) -> None:
+    # The real limits are far away; how far is checked in test_repeated_outcomes.py.
+    monkeypatch.setattr(repeated_outcomes, "MAX_QUICK_ROUNDS_WITHOUT_NEWS", 10)
+    monkeypatch.setattr(repeated_outcomes, "MAX_SLOW_ROUNDS_WITHOUT_NEWS", 15)
+    limit = 15 if seconds else 10
+    (tmp_path / "σημειώσεις.txt").write_text("καλημέρα", encoding="utf-8")
+    exit_code, turn = _going_round(
+        tmp_path,
+        lambda n: loop[(n - 1) % len(loop)],
+        message,
+        monkeypatch=monkeypatch,
+        seconds=seconds,
+    )
+    assert exit_code == 1
+    # The second round may still tell something new, such as that a file was there already.
+    assert limit < turn.calls <= limit + 2 * len(loop)
+    assert len(turn.ran) == sum(len(loop[n % len(loop)]) for n in range(turn.calls))
+    assert _finals(tmp_path) == ["Δεν προχώρησα άλλο."]
+
+
+def test_the_model_is_told_that_a_step_only_repeats(tmp_path: Path) -> None:
+    look = ("shell_run", {"cmd": "echo 'καλημέρα'"})
+
+    def steps(n: int) -> Any:
+        if n == 6:
+            return [("shell_run", {"cmd": "echo βήμα"})]
+        return [look] if n < 8 else None
+
+    exit_code, turn = _going_round(tmp_path, steps, "Διάβασε τις σημειώσεις")
+    assert exit_code == 0
+    results = [str(message["content"]) for message in turn.told if message.get("role") == "tool"]
+    told = ["take a different step" in result for result in results]
+    # Something new in between, and the next look is no repeat.
+    assert told in (
+        [False, False, True, True, True, False, False],
+        [False, False, False, True, True, False, False],
+    )
+    # The result itself is still there.
+    assert "καλημέρα" in results[4]

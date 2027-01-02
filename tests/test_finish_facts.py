@@ -12,6 +12,7 @@ mechanisms take the place of the English phrase patterns that used to:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,43 @@ PYTHON = '"' + sys.executable.replace("\\", "/") + '"'
     ],
 )
 def test_a_written_command_is_found_inside_what_ran(written, observed, expected) -> None:
+    assert command_was_run_as(written, observed) is expected
+
+
+@pytest.mark.parametrize("dialect", ["cmd", "posix"])
+@pytest.mark.parametrize(
+    "written,observed,expected",
+    [
+        ("python check.py", '"C:/Program Files/Python313/python.exe" check.py', True),
+        ("python check.py", '& "C:\\Χρήστες\\Μαρία\\venv\\Scripts\\python.exe" check.py', True),
+        ("npm test", "npm.cmd test", True),
+        ("npm.cmd test", "npm test", True),
+        ("gradlew build", "GRADLEW.BAT build", True),
+        ("python check.py", "pythonw.exe check.py", False),
+        ("npm test", "npm.cmd run build", False),
+        # An ending that starts no program stays part of the name.
+        ("deploy now", "deploy.py now", False),
+    ],
+)
+def test_a_program_is_the_same_with_its_windows_ending(
+    monkeypatch, dialect, written, observed, expected
+) -> None:
+    monkeypatch.setattr("alysis_code.agent.finish_facts.host_dialect", lambda: dialect)
+    assert command_was_run_as(written, observed) is expected
+
+
+@pytest.mark.parametrize(
+    "written,observed,expected",
+    [
+        ("pytest -q", "C:\\work\\.venv\\Scripts\\pytest.exe -q", True),
+        ("python tools\\έλεγχος.py", "cd app && py tools\\έλεγχος.py", True),
+        ("python tools\\check.py", "python toolscheck.py", False),
+    ],
+)
+def test_backslashes_in_a_windows_command_separate_folders(
+    monkeypatch, written, observed, expected
+) -> None:
+    monkeypatch.setattr("alysis_code.agent.finish_facts.host_dialect", lambda: "cmd")
     assert command_was_run_as(written, observed) is expected
 
 
@@ -771,3 +809,18 @@ def test_the_declaration_is_not_on_offer_without_a_written_command(project) -> N
     # request; the offer is the guidance, and that is not sent.
     assert TOOL_NAME in client.tool_names[0]
     assert client.offered == [False]
+
+
+@pytest.mark.parametrize("folder", ["other folder", "άλλος φάκελος"])
+def test_a_file_beside_the_project_is_declared_without_a_failed_step(project, folder) -> None:
+    beside = project.parent / folder
+    beside.mkdir()
+    (beside / "notes.txt").write_text("Friday\n", encoding="utf-8")
+    written = os.path.join("..", folder, "notes.txt")
+    entry = {"name": written, "directory": "", "role": "existing_input"}
+    client = _Client((TOOL_NAME, {"paths": [entry]}), "It says Friday.")
+    _run(project, f'What does "{written}" say?', client)
+    result = _declaration_results(project)[0]
+    assert "error" not in result
+    place = (beside / "notes.txt").resolve().as_posix()
+    assert [path["absolute_path"] for path in result["paths"]] == [place]

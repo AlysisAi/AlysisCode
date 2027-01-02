@@ -398,3 +398,20 @@ def test_the_result_check_reads_the_reply_beside_the_request(request_text, reply
     # Without a request, the reply alone.
     answer_claims_result(chat, reply)
     assert json.loads(seen[1][1]["content"]) == {"reply": reply}
+
+
+@pytest.mark.parametrize(
+    ("tool", "receipt"),
+    [("fs_read", None), ("fs_list", None), ("search_rg", None), ("fs_write", "failed")],
+)
+def test_an_allowed_look_at_a_missing_file_keeps_its_receipt(tool, receipt):
+    # The person allowed the look and it happened. Only a step that was to do something, and
+    # didn't, takes the word back.
+    frames = []
+    turn = OwlTurnStream(("turn", "owl"), frames.append, guarded=True, chat_messages=True)
+    turn.start_step({"call_id": "step", "name": tool, "arguments": {"path": "αποθήκη.txt"}})
+    turn.approved_calls["step"] = "card"
+    turn.pending_receipts["step"] = (tool, ErrorCause.TOOL_FAILED, False)
+    turn.finish_step({"call_id": "step", "success": False})
+    said = [f["event"]["decision"]["status"] for f in frames if "decision" in f["event"]]
+    assert said == ([receipt] if receipt else [])

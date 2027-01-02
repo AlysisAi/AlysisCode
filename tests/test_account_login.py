@@ -987,7 +987,7 @@ def test_browser_reports_failure_if_the_desktop_cannot_save_the_session(
     _browser_env(monkeypatch, stub.base_url)
     website = _FakeWebsite(stub)
 
-    def fail_save(*args: object) -> None:
+    def fail_save(*args: object, **kwargs: object) -> None:
         raise OSError("Local storage unavailable")
 
     target = "_connect_alysis_profile" if failure == "profile" else "save_persisted_profile_key"

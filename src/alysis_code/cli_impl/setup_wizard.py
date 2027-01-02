@@ -11,11 +11,11 @@ from urllib.parse import urlparse
 
 import httpx
 import typer
-from click import Abort
 from rich.console import Console, Group
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from typer import Abort
 
 from ..config import (
     AppConfig,

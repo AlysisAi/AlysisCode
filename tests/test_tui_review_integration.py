@@ -325,7 +325,7 @@ def test_provider_failure_and_constructor_cleanup(monkeypatch, repo):
     monkeypatch.setattr(
         review_client,
         "DedicatedReviewEngine",
-        lambda *a: (_ for _ in ()).throw(ValueError("constructor")),
+        lambda *a, **k: (_ for _ in ()).throw(ValueError("constructor")),
     )
     with pytest.raises(ValueError, match="constructor"):
         review_client.create_review_engine(
@@ -452,8 +452,9 @@ def test_subscription_profile_uses_auth_placeholder_and_configured_model(monkeyp
 
     monkeypatch.setattr(review_client, "make_llm_client", make)
     engine = review_client.create_review_engine(
-        repo, AppConfig(model="subscription-model"), ReviewCancellationToken()
+        repo, AppConfig(model="subscription-model", stream=False), ReviewCancellationToken()
     )
+    assert not engine.reviewer._streaming.on  # As the person set it for all replies.
     assert captured[0]["api_key"] == ""
     assert captured[0]["profile"] is profile
     assert captured[0]["model"] == "subscription-model"

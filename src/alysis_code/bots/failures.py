@@ -110,7 +110,10 @@ def classify(exc: BaseException, *, account: bool, transient: bool) -> dict:
     # Imported here: the store reads this module's kinds without loading model clients.
     import httpx
 
-    from ..llm.openai_compat import alysis_plan_limit_message
+    from ..llm.openai_compat import (
+        alysis_not_offered_here,
+        alysis_plan_limit_message,
+    )
     from ..llm.rate_limit_metadata import HARD_QUOTA_CODES
     from ..llm.types import LLMError
     from .compute import ComputeCreationRefused
@@ -133,6 +136,10 @@ def classify(exc: BaseException, *, account: bool, transient: bool) -> dict:
     status, code = _status(chain), _code(chain)
     if alysis_plan_limit_message(exc):
         return failure(PLAN_LIMIT, status=status, code=code)
+    if refused := next(filter(None, map(alysis_not_offered_here, chain)), None):
+        # The model's provider doesn't allow it where the person is. The gateway gives this the
+        # code of a model outside the plan, so the app gets its own code to say which it was.
+        return failure(MODEL, status=status, code=f"model_{refused}")
     if status == 401 or code in _CREDENTIAL_CODES:
         return failure(SIGN_IN if account else MODEL, status=status, code=code)
     if any(

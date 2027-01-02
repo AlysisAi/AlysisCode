@@ -2652,13 +2652,18 @@ def run_tui(
 
     # ---- approval (centered modal popup; only reached when approvals are set to ask) ----
     def _approval_ui(request: Any) -> Any:
+        # For a card that closes without an answer: nobody said no to the action.
+        unanswered = ApprovalDecision(allow=False, status="cancelled:cancelled_by_user")
         if not _app_running():
-            return ApprovalDecision(allow=False)
+            return unanswered
         event = threading.Event()
         approval_box["event"] = event
         approval_box["decision"] = None
         approval_box["request"] = request  # drives the approval Float
         approval_box["first_line"] = None
+        if getattr(cancel_box.get("token"), "is_cancelled", False):
+            # A helper asks when its turn is already stopped.
+            event.set()
         _safe_invalidate()
         # Bounded wait so the worker leaves event.wait() if the app is torn down
         # (EOF/exception) before the user (or the exit hook) resolves it.
@@ -2667,8 +2672,8 @@ def run_tui(
                 approval_box["event"] = None
                 approval_box["decision"] = None
                 approval_box["request"] = None
-                return ApprovalDecision(allow=False)
-        decision = approval_box.get("decision") or ApprovalDecision(allow=False)
+                return unanswered
+        decision = approval_box.get("decision") or unanswered
         approval_box["event"] = None
         approval_box["decision"] = None
         approval_box["request"] = None
@@ -3609,10 +3614,23 @@ def run_tui(
     async def tracked_async_completer(*args: Any, **kwargs: Any) -> None:
         task = asyncio.current_task()
         completion_jobs.add(task)
+        buff = input_area.buffer
+        document = buff.document
         try:
             await original_async_completer(*args, **kwargs)
         finally:
             completion_jobs.discard(task)
+        # PTK itself only starts again for text added at the end. A path that was corrected
+        # while its files were still being looked for would get no list.
+        if (
+            not completion_jobs
+            and buff.document != document
+            and buff.complete_state is None
+            and mention_at_cursor(buff.text, buff.cursor_position) is not None
+            and get_app().current_buffer is buff
+            and _complete_while_typing()
+        ):
+            buff.start_completion()
 
     input_area.buffer._async_completer = tracked_async_completer
 
@@ -3636,6 +3654,10 @@ def run_tui(
     def cancel_composer_completion() -> None:
         invalidate_completion_request()
         original_cancel_completion()
+        # A job that still runs would start again for what was typed since it began.
+        for job in tuple(completion_jobs):
+            if not job.cancelling():
+                job.cancel()
 
     input_area.buffer.cancel_completion = cancel_composer_completion
 
@@ -4151,7 +4173,7 @@ def run_tui(
             questions.reset()
         pending = approval_box.get("event")
         if pending is not None:
-            approval_box["decision"] = ApprovalDecision(allow=False)
+            approval_box["decision"] = None
             pending.set()
         rescued = _drain_undelivered_steers()
         pending_turns.extend(rescued)
@@ -6209,6 +6231,24 @@ def run_tui(
             extra_filter=_completion_allowed,
         ),
     )
+
+    def _composer_note() -> str:
+        return composer_completer.note(input_area.buffer.document)
+
+    completion_note_float = Float(
+        xcursor=True,
+        bottom=_COMPLETION_MENU_BOTTOM,
+        height=1,
+        content=ConditionalContainer(
+            Window(
+                FormattedTextControl(lambda: f" {_composer_note()} "),
+                height=1,
+                dont_extend_width=True,
+                style="class:completion-menu.meta.completion",
+            ),
+            filter=_completion_allowed & Condition(lambda: bool(_composer_note())),
+        ),
+    )
     # There used to be a full-screen scrim Float here painting spaces over
     # the transcript whenever a small modal was up. In a terminal that is a
     # blackout, not a dim — the transcript (and all context) became unreadable
@@ -6304,6 +6344,7 @@ def run_tui(
             # vertically pinned above the input/footer chrome so it never eats the
             # input frame border.
             completion_float,
+            completion_note_float,
             # Opaque backing for the smaller centered modals. /config already owns
             # its full-screen opaque float; these panels need the same masking.
             help_float,
@@ -6383,6 +6424,14 @@ def run_tui(
     # True while the slash-command dropdown is showing for the input buffer.
     _completing = Condition(
         lambda: input_area.buffer.complete_state is not None or completion_request["pending"]
+    )
+    # Its files are still being looked for, also in the moment after a keystroke.
+    _looking_for_files = Condition(
+        lambda: (
+            bool(completion_jobs)
+            and mention_at_cursor(input_area.buffer.text, input_area.buffer.cursor_position)
+            is not None
+        )
     )
     _has_children = Condition(lambda: bool(subagent_panel["run_order"]))
     _subagent_panel_open = Condition(lambda: bool(subagent_panel["selected_run_id"]))
@@ -6672,7 +6721,7 @@ def run_tui(
     def _complete_up(event: Any) -> None:
         input_area.buffer.complete_previous()
 
-    @kb.add("escape", filter=_input_focused & _completing, eager=True)
+    @kb.add("escape", filter=_input_focused & (_completing | _looking_for_files), eager=True)
     def _complete_cancel(event: Any) -> None:
         input_area.buffer.cancel_completion()
 
@@ -7078,7 +7127,7 @@ def run_tui(
             token.cancel_nonblocking()
         pending = approval_box.get("event")
         if pending is not None:
-            approval_box["decision"] = ApprovalDecision(allow=False)
+            approval_box["decision"] = None
             pending.set()
         worker = worker_box.get("thread")
         if worker is not None and worker.is_alive():
@@ -7108,7 +7157,7 @@ def run_tui(
         token.cancel_nonblocking()
     pending = approval_box.get("event")
     if pending is not None:
-        approval_box["decision"] = ApprovalDecision(allow=False)
+        approval_box["decision"] = None
         pending.set()
     worker = worker_box.get("thread")
     if worker is not None and worker.is_alive():

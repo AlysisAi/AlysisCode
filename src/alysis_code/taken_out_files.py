@@ -4,8 +4,9 @@ A message that was stopped or failed can be sent again without some of its files
 app then records in the chat's log which attachments it took out. Whatever the earlier tries
 at that message brought into the conversation (the file's text, pictures of its pages, the
 path of its copy, what tools read in it, a reply that quotes it) must not reach the model
-again, so their part of the log leaves the conversation as the model sees it. The log itself
-keeps everything, and the person still sees the chat as it was.
+again, so their part of the log leaves the conversation as the model sees it. What the person
+added in words while such a try was running stays. The log itself keeps everything, and the
+person still sees the chat as it was.
 """
 
 from __future__ import annotations
@@ -22,6 +23,13 @@ _ATTACHMENT_LINE = "Attachment snapshot: "
 _SESSION_EVENTS = frozenset({"session_start", "session_setting_changed"})
 
 
+def _lines_of(payload: Any) -> set[str]:
+    references = payload.get("attachments") if isinstance(payload, Mapping) else None
+    if not isinstance(references, list):
+        return set()
+    return {f"{_ATTACHMENT_LINE}{item}" for item in references if isinstance(item, str) and item}
+
+
 def first_try_with(events: Sequence[Any], payload: Any) -> int | None:
     """Where the first message with one of the files in ``payload`` stands in ``events``.
 
@@ -29,10 +37,7 @@ def first_try_with(events: Sequence[Any], payload: Any) -> int | None:
     to another message has one of its own. The message sent again is always the chat's last, so
     everything from there on belongs to the tries before it.
     """
-    references = payload.get("attachments") if isinstance(payload, Mapping) else None
-    if not isinstance(references, list):
-        return None
-    lines = {f"{_ATTACHMENT_LINE}{item}" for item in references if isinstance(item, str) and item}
+    lines = _lines_of(payload)
     for index, event in enumerate(events):
         if not isinstance(event, Mapping) or event.get("type") != "user_message":
             continue
@@ -41,6 +46,21 @@ def first_try_with(events: Sequence[Any], payload: Any) -> int | None:
         if isinstance(content, str) and not lines.isdisjoint(content.split("\n")):
             return index
     return None
+
+
+def _still_said(event: Any, lines: set[str]) -> Any | None:
+    """What stays of an event from a try whose files were taken out."""
+    kind = event.get("type") if isinstance(event, Mapping) else None
+    if kind in _SESSION_EVENTS:
+        return event
+    payload = event.get("payload") if kind == "steer_message_delivered" else None
+    messages = payload.get("messages") if isinstance(payload, Mapping) else None
+    if not isinstance(messages, list):
+        return None
+    words = [
+        text for text in messages if isinstance(text, str) and lines.isdisjoint(text.split("\n"))
+    ]
+    return {**event, "payload": {**payload, "messages": words}} if words else None
 
 
 def without_files_taken_out(events: Iterable[Any]) -> list[Any]:
@@ -52,11 +72,9 @@ def without_files_taken_out(events: Iterable[Any]) -> list[Any]:
             continue
         start = first_try_with(kept, event.get("payload"))
         if start is not None:
-            kept[start:] = [
-                item
-                for item in kept[start:]
-                if isinstance(item, Mapping) and item.get("type") in _SESSION_EVENTS
-            ]
+            lines = _lines_of(event.get("payload"))
+            stays = (_still_said(item, lines) for item in kept[start:])
+            kept[start:] = [item for item in stays if item is not None]
     return kept
 
 

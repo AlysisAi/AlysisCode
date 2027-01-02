@@ -19,6 +19,7 @@ from alysis_code.bots.browser import (
 )
 from alysis_code.bots.browser_linux import LinuxBrowserComputer
 from alysis_code.bots.computer import ComputerViews
+from alysis_code.bots.desktop_linux import DesktopNotStarted
 from alysis_code.cancellation import CooperativeCancellationError, EventCancellationToken
 from alysis_code.ide.managed_browser import (
     BrowserCancelledError,
@@ -986,6 +987,20 @@ def test_a_browser_that_cannot_start_says_so_and_can_be_tried_again(lab, tool):
             lab.call(tool, {"url": PREVIEW} if tool == "browser_navigate" else {})
         lab.factory_hook = lambda executor, cancel: None
         # The failed start holds neither the owl's slot nor its claim.
+        assert lab.call()["source_id"]
+    finally:
+        lab.adapter.close()
+
+
+def test_a_computer_that_did_not_come_up_leaves_the_browser_to_be_tried_again(lab):
+    def lost(executor, cancel):
+        raise DesktopNotStarted("The owl's computer did not come up. Nothing ran on it.")
+
+    lab.factory_hook = lost
+    try:
+        with pytest.raises(BrowserNotSent, match="(?s)could not start.*Nothing ran on it"):
+            lab.call()
+        lab.factory_hook = lambda executor, cancel: None
         assert lab.call()["source_id"]
     finally:
         lab.adapter.close()

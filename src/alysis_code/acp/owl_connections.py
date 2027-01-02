@@ -7,6 +7,7 @@ import threading
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -139,6 +140,36 @@ def _directory(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]
     return matches
 
 
+# The most words of one search looked up on their own: enough for a phrase that names a few apps.
+_SEARCH_WORDS = 5
+
+
+def _words(text: str) -> list[str]:
+    """The words of a phrase, whole in every script: a letter keeps the marks written on it."""
+    return "".join(
+        c if c.isalnum() or unicodedata.category(c).startswith("M") else " " for c in text
+    ).split()
+
+
+def _lookup(
+    client: hub_apps.HubAppsClient | None, terms: Sequence[str]
+) -> tuple[list[dict[str, Any]], bool]:
+    """The directory's apps for each term, merged, and whether some lookup failed."""
+    if client is None:
+        return [], True
+
+    def one(term: str) -> list[dict[str, Any]] | None:
+        try:
+            return _directory(client, term)
+        except hub_apps.HubAppsError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=len(terms)) as pool:
+        found = list(pool.map(one, terms))
+    rows = {row["catalog_id"]: row for part in found for row in part or ()}
+    return list(rows.values()), any(part is None for part in found)
+
+
 def _matches(client: hub_apps.HubAppsClient, app: str) -> list[dict[str, Any]]:
     query = _key(app)
     return [
@@ -169,6 +200,66 @@ class OwlConnections:
         self.mount: Callable[[ResolvedMcpServer], bool] = lambda _server: False
         self._mount: ResolvedMcpServer | None = None
         self._started = False
+        # Apps the account has ready that the chat's own load left out (hub_apps.missing_hub_apps):
+        # fetch_missing loads them on a thread of its own, and attach_missing brings them in and
+        # says whether some are still missing.
+        self.fetch_missing: Callable[[], Any] = lambda: None
+        self.attach_missing: Callable[[Any], bool] = lambda _fetched: False
+        self._loading = False
+        self._fetched: tuple[Any] | None = None
+        self._failed_loads = 0
+        self._next_load = 0.0
+        self.clock: Callable[[], float] = time.monotonic
+
+    def opened(self, missing: bool) -> None:
+        """Note whether the chat's own load, at its start, left out apps the account has ready."""
+        self._failed_loads = 1 if missing else 0
+        self._next_load = 0.0
+
+    def before_turn(self) -> None:
+        """Start to load the apps the chat lacks, only while some are missing. Never waits.
+
+        The turn after a failed load loads them again at once. Each further failure waits twice as
+        long, from 2 to at most 30 minutes, as the desktop app's own chats do: an outage doesn't
+        slow every message, and a chat with all its apps never loads them again."""
+        with self._changed:
+            if self._loading or not self._failed_loads or self.clock() < self._next_load:
+                return
+            self._loading = True
+            self._fetched = None
+        threading.Thread(target=self._fetch, name="alysis-owl-apps", daemon=True).start()
+
+    def _fetch(self) -> None:
+        fetched = None
+        try:
+            fetched = self.fetch_missing()
+        finally:
+            with self._changed:
+                self._fetched = (fetched,)
+                self._changed.notify_all()
+
+    def await_missing(self, cancellation_token: Any = None) -> None:
+        """Bring in what ``before_turn`` loads, on the turn's own thread, or end with its Stop.
+
+        What comes after a Stop waits for the chat's next turn."""
+
+        def stopped() -> bool:
+            return self._cancelled or getattr(cancellation_token, "is_cancelled", False)
+
+        with self._changed:
+            while self._loading and not self._fetched and not stopped():
+                self._changed.wait(0.2)  # The engine's own end sets only the token.
+            if stopped() or not self._fetched:
+                return
+            fetched = self._fetched[0]
+            self._loading, self._fetched = False, None
+        missing = fetched is None or self.attach_missing(fetched)
+        with self._changed:
+            if not missing:
+                self._failed_loads = 0
+                return
+            self._failed_loads += 1
+            self._next_load = self.clock() + min(2 ** (self._failed_loads - 1), 30) * 60
 
     def begin(
         self,
@@ -509,11 +600,26 @@ class OwlConnections:
                 return {"status": "canceled"}
             turn, exclude = self._turn, self.exclude
         wanted = _key(query)
-        local = [
-            {"id": plugin, "name": name}
-            for plugin, (name, aliases) in self.desktop.items()
-            if any(wanted in key for key in (plugin, _key(name), *aliases))
-        ]
+        # A phrase that names apps among other words matches no app's name as a whole: when the
+        # whole phrase finds nothing, each of its words is looked up.
+        words = [w for w in dict.fromkeys(_words(wanted)) if len(w) > 1][:_SEARCH_WORDS]
+
+        def desktop(term: str) -> list[dict[str, str]]:
+            return [
+                {"id": plugin, "name": name}
+                for plugin, (name, aliases) in self.desktop.items()
+                if any(term in key for key in (plugin, _key(name), *aliases))
+            ]
+
+        try:
+            client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
+        except hub_apps.HubAppsError:
+            client = None
+        local = desktop(wanted)
+        rows, partial = _lookup(client, [query.strip()])
+        if not local and not rows and len(words) > 1:
+            local = list({row["id"]: row for w in words for row in desktop(w)}.values())
+            rows, partial = _lookup(client, words)
         # Prefer an already mounted catalog identity when both directories list it.
         local = [
             row
@@ -522,12 +628,6 @@ class OwlConnections:
             or not any(self.hub_loaded(key) for key in self.desktop[row["id"]][1])
         ]
         covered = {key for row in local for key in self.desktop[row["id"]][1]}
-        partial = False
-        try:
-            client = hub_apps.HubAppsClient.from_saved_account(timeout_s=8)
-            rows = _directory(client, query.strip())
-        except hub_apps.HubAppsError:
-            rows, partial = [], True
         with self._changed:
             if turn != self._turn or self._cancelled:
                 return {"status": "canceled"}
@@ -536,7 +636,17 @@ class OwlConnections:
             for row in rows
             if hub_apps.hub_app_id(row["catalog_id"]) not in exclude | covered
         ]
-        visible.sort(key=lambda row: wanted not in {_key(row["name"]), row["id"]})
+
+        def rank(row: dict[str, str]) -> tuple[bool, int, int]:
+            # The whole phrase as an app's name or ID first, then the apps it names most nearly.
+            keys = {_key(row["name"]), row["id"]}
+            return (
+                wanted not in keys,
+                -sum(w in keys for w in words),
+                -sum(any(w in key for key in keys) for w in words),
+            )
+
+        visible.sort(key=rank)
         return {"apps": visible[:12], "partial": partial or len(visible) > 12}
 
     def search_tool(self) -> ToolDef:

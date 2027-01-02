@@ -58,11 +58,6 @@ event llm_usage
 event history_chunk_written
 event conversation_summary_updated
 event compaction_check
-model compaction
-event llm_usage
-event history_chunk_written
-event conversation_summary_updated
-event compaction_check
 event compaction_warning
 run_turn
 event turn_outcome

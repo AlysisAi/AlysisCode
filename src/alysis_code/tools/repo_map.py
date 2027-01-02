@@ -9,9 +9,15 @@ from typing import Any
 
 from ..file_classification import BROAD_SOURCE_EXTENSIONS, CODE_SCAN_SKIP_DIR_NAMES
 from ..repo_scan import scan_workspace
+from ..sensitive_paths import secret_files_note, sensitive_path_category
 from ..workspace_context import resolve_workspace_context
-from .symbols import SymbolSearchError, symbol_search
-from .test_discovery import CHANGED_FILES_UNKNOWN, _git_changed_paths, test_discover
+from .symbols import SymbolSearchError, search_symbols
+from .test_discovery import (
+    CHANGED_FILES_UNKNOWN,
+    _git_changed_paths,
+    discover_tests,
+    is_read_for_names,
+)
 
 _MAX_FILE_BYTES = 512 * 1024
 _MAX_SCAN_FILES = 900
@@ -63,7 +69,10 @@ def repo_map(
         changed_unknown = changed_paths is None
         normalized_paths = (changed_paths or [])[:safe_max]
 
-    symbol_matches = _symbol_matches(root_abs, normalized_symbols, safe_max=max(1, safe_max // 3))
+    secret_files: set[str] = set()
+    symbol_matches = _symbol_matches(
+        root_abs, normalized_symbols, safe_max=max(1, safe_max // 3), secret_files=secret_files
+    )
     for match in symbol_matches:
         path = str(match.get("path") or "").strip()
         if path and path not in normalized_paths:
@@ -89,17 +98,19 @@ def repo_map(
             related=related,
             max_depth=safe_depth,
             max_edges=safe_max,
+            secret_files=secret_files,
         )
 
     test_result: dict[str, Any] = {}
     if include_tests:
-        test_result = test_discover(
+        test_result, secret_tests = discover_tests(
             root=root_abs,
             paths=normalized_paths,
             symbols=normalized_symbols,
             include_commands=True,
             max_results=min(safe_max, 50),
         )
+        secret_files.update(secret_tests)
         for test in test_result.get("candidate_tests") or []:
             if not isinstance(test, dict):
                 continue
@@ -119,6 +130,7 @@ def repo_map(
             paths=normalized_paths,
             symbols=normalized_symbols,
             max_items=min(safe_max, 50),
+            secret_files=secret_files,
         )
         for ref in references:
             path = str(ref.get("path") or "").strip()
@@ -145,6 +157,7 @@ def repo_map(
         "broad_commands": broad_commands,
         "symbol_matches": symbol_matches[:safe_max],
         "references": references[:safe_max],
+        **secret_files_note(secret_files, instead="Open one with fs_read if the task needs it."),
         "language_hints": list(scan.get("language_hints") or [])[:10],
         "manifests": list(scan.get("manifests") or [])[:10],
         "depth": safe_depth,
@@ -232,13 +245,18 @@ def _normalized_input_paths(*, root: Path, paths: list[str]) -> list[str]:
     return _dedupe(normalized)
 
 
-def _symbol_matches(root: Path, symbols: list[str], *, safe_max: int) -> list[dict[str, Any]]:
+def _symbol_matches(
+    root: Path, symbols: list[str], *, safe_max: int, secret_files: set[str]
+) -> list[dict[str, Any]]:
     matches: list[dict[str, Any]] = []
     for symbol in symbols:
         try:
-            result = symbol_search(root=root, query=symbol, max_results=safe_max, exact=False)
+            result, left_out = search_symbols(
+                root=root, query=symbol, max_results=safe_max, exact=False
+            )
         except SymbolSearchError:
             continue
+        secret_files.update(left_out)
         for match in result.get("matches") or []:
             if isinstance(match, dict):
                 matches.append(dict(match))
@@ -254,6 +272,7 @@ def _collect_import_graph(
     related: _RelatedCollector,
     max_depth: int,
     max_edges: int,
+    secret_files: set[str],
 ) -> list[dict[str, Any]]:
     edges: list[dict[str, Any]] = []
     frontier = list(seed_paths)
@@ -270,7 +289,13 @@ def _collect_import_graph(
                 file_path.relative_to(root)
             except ValueError:
                 continue
-            if not file_path.is_file() or _too_large(file_path):
+            if not file_path.is_file():
+                continue
+            if sensitive_path_category(rel_path):
+                if is_read_for_names(rel_path):
+                    secret_files.add(rel_path)
+                continue
+            if _too_large(file_path):
                 continue
             imports = _imports_for_file(root=root, rel_path=rel_path, path=file_path)
             for target, import_name in imports:
@@ -412,7 +437,9 @@ def _collect_reference_hints(
     paths: list[str],
     symbols: list[str],
     max_items: int,
+    secret_files: set[str],
 ) -> list[dict[str, Any]]:
+    """Lines that name one of them. Files left out as they may hold secrets go to ``secret_files``."""
     needles = _dedupe(
         [
             *[PurePosixPath(path).stem for path in paths if path],
@@ -423,17 +450,21 @@ def _collect_reference_hints(
         return []
     out: list[dict[str, Any]] = []
     files_scanned = 0
-    for path in _iter_source_files(root):
+    files = _iter_source_files(root)
+    secret_files.update(
+        rel for path in files if sensitive_path_category(rel := path.relative_to(root).as_posix())
+    )
+    for path in files:
         files_scanned += 1
         if files_scanned > _MAX_SCAN_FILES:
             break
-        if _too_large(path):
+        rel = path.relative_to(root).as_posix()
+        if sensitive_path_category(rel) or _too_large(path):
             continue
         try:
             lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             continue
-        rel = path.relative_to(root).as_posix()
         for lineno, line in enumerate(lines, start=1):
             for needle in needles:
                 if needle and needle in line:

@@ -187,8 +187,9 @@ def classify_workspace_risk(
     """How likely it is that this folder was not meant.
 
     A crowded plain folder is a likely slip where the command happened to start. It says nothing
-    about a ``chosen_folder``, one an app opened by name: a folder of invoices, or an owl's own
-    after its twelfth file. A disk's root, the home folder and what holds it are checked either way.
+    about a ``chosen_folder``, one a person named or an app opened: a folder of invoices, or an
+    owl's own after its twelfth file. A disk's root, the home folder and what holds it are checked
+    either way.
     """
     workspace_root = workspace_context.workspace_root
     if _is_filesystem_root(workspace_root):

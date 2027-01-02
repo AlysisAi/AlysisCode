@@ -92,6 +92,7 @@ from ..extensions.activation import (
 from ..extensions.plugin_skills import PluginSkill, active_plugin_skills
 from ..failure_category import FailureCategory, classify_failure_category
 from ..git_safe import build_git_cmd, build_git_process_env
+from ..hidden_words import forget_in_conversation as forget_hidden_words
 from ..hooks import (
     HOOK_AUDIT_ARTIFACT_PARTS,
     HookDispatcher,
@@ -120,7 +121,7 @@ from ..llm.metadata import (
     endpoint_descriptor,
 )
 from ..llm.openai_compat import OpenAICompatClient as _OpenAICompatClient
-from ..llm.output_limit import planned_output_limit
+from ..llm.output_limit import measured_request_input, planned_output_limit
 from ..llm.protocols import OPENAI_COMPAT_PROTOCOL, get_provider_protocol_capabilities
 from ..llm.provider_limits import provider_retry_snapshot_values
 from ..llm.types import InputTokenCount, UsageConfidence, UsageSource
@@ -162,6 +163,7 @@ from ..repo_scan import scan_workspace as scan_workspace
 from ..request_estimation import (
     estimate_request_token_breakdown,
     estimate_request_tokens,
+    estimate_tool_schema_tokens,
     request_contains_media,
     request_message_signatures,
     tool_schema_signature,
@@ -258,6 +260,7 @@ from .llm_calls import (
     _main_agent_chat,
     _rewrite_final_summary_for_language,
 )
+from .printed_secrets import KeyFiles
 from .prompt_context import (
     _build_plugin_activation_index,
     _component_plugin_allowed,
@@ -309,6 +312,7 @@ if TYPE_CHECKING:
 from .office_originals import OfficeOriginals
 from .plan_wiring import new_plan_wiring, plan_bind, plan_outcome_fields
 from .steering import SteerInbox
+from .stricter_permissions import StricterPermissions
 from .subagent_execution import ChildScheduler, SubagentCoordinator
 
 OpenAICompatClient = _OpenAICompatClient
@@ -591,6 +595,9 @@ class AgentSession:
     tools: dict[str, ToolDef]
     tool_list: list[dict[str, Any]]
     messages: list[dict[str, Any]]
+    # The connection, and the tools in front of its conversation since the first request there
+    # (agent/prompt_reuse.py).
+    front_tools: tuple[str, frozenset[str]] | None = field(default=None, init=False, repr=False)
     # A depth-0 TUI turn may finish on a complete captured-duplicate lifecycle
     # transition.  The TUI consumes this once at its post-turn boundary to
     # replace stale model-visible history with one allowlisted state capsule.
@@ -644,9 +651,16 @@ class AgentSession:
     # What the person's own request permits inside the owl's own computer, for the turn running
     # now (person_request.py); the host vouches for it per prompt and it never outlives the turn.
     own_computer_grant: Any = field(default=None, init=False, repr=False)
+    # The person's request, on the owl's turn running now, that it set itself up ({"folder",
+    # "apps", "chief"}), as its host says per prompt; None on any other turn. Like the call below,
+    # it never outlives the turn.
+    owl_setup_request: dict[str, Any] | None = field(default=None, init=False, repr=False)
     # The live voice call the owl's turn running now is on ({"room": bool}), as its host says per
     # prompt; None when there is none. Like the grant above, it never outlives the turn.
     owl_call: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    # Whether the person runs the owl's turn running now at Full access, as its host says per
+    # prompt. Like the call above, it never outlives the turn.
+    owl_full_access: bool = field(default=False, init=False, repr=False)
     memory_scope: dict[str, Any] | None = field(default=None, init=False, repr=False)
     memory_managed_externally: bool = field(default=False, init=False, repr=False)
     # The host asks for each answer to be checked against what its turn did before it is final
@@ -669,6 +683,11 @@ class AgentSession:
         default=None, init=False, repr=False
     )
     person_ask_rules: list[dict[str, str]] | None = field(default=None, init=False, repr=False)
+    # Whether a routine's run may take this step to read a file of its owl's own chats without a
+    # card (acp/owl_routine_folders.py). None in every other turn.
+    owl_routine_reads: Callable[[ApprovalRequest], bool | str] | None = field(
+        default=None, init=False, repr=False
+    )
     owl_request_source: dict[str, str] | None = field(default=None, init=False, repr=False)
     # What a host added to the next turn's message (ide.host_context), set by the bridge for
     # that turn only. The turn keeps it in the conversation where it was sent.
@@ -684,6 +703,10 @@ class AgentSession:
     prompt_cache_stream_key: str | None = None
     mcp_manager: McpManager | None = None
     terminal_manager: TerminalManager | None = None
+    # What the files with keys held that a command in the background names, by its process.
+    key_files_of_processes: dict[str, KeyFiles] = field(
+        default_factory=dict, init=False, repr=False
+    )
     durable_service_manager: DurableServiceManager | None = None
     edit_discipline: EditDisciplineState | None = None
     managed_browser_service: ManagedBrowserService | None = None
@@ -764,6 +787,8 @@ class AgentSession:
     # Compatibility alias for callers that still use the scheduler name.
     child_scheduler: ChildScheduler | None = None
     pending_permissions_mode: str | None = None
+    # A stricter choice that the running turn still has to take over (agent/stricter_permissions).
+    stricter_permissions: StricterPermissions | None = None
     steer_inbox: SteerInbox = field(default_factory=SteerInbox)
     child_repetition_signal: Callable[[dict[str, Any]], bool] | None = None
     read_ledger: SessionReadLedger | None = None
@@ -1098,6 +1123,16 @@ class AgentSession:
                 self.store.append("cache_efficiency_summary", cache_summary)
             self._cache_efficiency_summary_recorded = True
         try:
+            # Words the person's host hid leave every copy still holding them: those of a turn
+            # that was stopped, and those that were in use until now.
+            if not forget_hidden_words(self):
+                self.store.append(
+                    "warning",
+                    {
+                        "warning": "hidden_words_left",
+                        "message": "A stored copy still holds words that were hidden.",
+                    },
+                )
             if self.crash_diagnostics is not None:
                 run_finished_payload: dict[str, Any] = {
                     "status": reason,
@@ -1309,7 +1344,7 @@ class AgentSession:
     def refresh_compactor_calibration_filters(self) -> None:
         compactor = self.conversation_compactor
         if isinstance(compactor, ConversationCompactor):
-            compactor.request_measurement = self.request_context_measurement
+            compactor.update_request_measurement(self.request_context_measurement)
         client_updater = getattr(compactor, "update_main_client", None)
         if callable(client_updater):
             client_updater(self.client, stream=self.stream)
@@ -1322,6 +1357,22 @@ class AgentSession:
                 response=None,
                 operation="main_llm",
             )
+        )
+
+    def measured_request_tokens(
+        self,
+        request_messages: list[dict[str, Any]],
+        tool_list: list[dict[str, Any]] | None,
+    ) -> int | None:
+        """The size compaction goes by, for a request with this chat's messages. None: not known."""
+        measure = getattr(self.conversation_compactor, "measured_request_tokens", None)
+        if not callable(measure):
+            return None
+        return measure(
+            messages=self.messages,
+            request_messages=request_messages,
+            tool_list=tool_list,
+            main_model=self.client.model,
         )
 
     def invalidate_request_context(self, *, reason: str) -> None:
@@ -1551,6 +1602,7 @@ class AgentSession:
                         persistent, len(persistent) - 1 if generated else None
                     ),
                     tool_schema_signature=tool_schema_signature(measurement_tools),
+                    tool_schema_tokens=estimate_tool_schema_tokens(measurement_tools),
                     session_tool_schema_signature=session_tools,
                     request_has_media=usage_record.request_has_media,
                     persistent_has_media=request_contains_media(persistent),
@@ -2125,10 +2177,15 @@ class AgentSession:
             fallback_reason = "local_summary_due_to_deadline"
         else:
             try:
-                with temporarily_clamp_client_timeout(
-                    self.client,
-                    deadline,
-                    operation="forced_final_summary_llm",
+                with (
+                    temporarily_clamp_client_timeout(
+                        self.client,
+                        deadline,
+                        operation="forced_final_summary_llm",
+                    ),
+                    measured_request_input(
+                        self.client, lambda: self.measured_request_tokens(request_messages, None)
+                    ),
                 ):
                     resp = _main_agent_chat(
                         client=self.client,

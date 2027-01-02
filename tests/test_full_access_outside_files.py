@@ -227,11 +227,12 @@ def test_a_search_outside_leaves_key_folders_out_and_says_so(place, tmp_path, mo
         shown = json.dumps(result, ensure_ascii=False)
         assert "open.py" in shown and "notes.py" not in shown
         assert result["key_folders_left_out"]["folders"] == ["αντίγραφο/.ssh"]
-    # The project's own folders are searched as before.
+    # The project's own are left out too, and named when the search met them.
     (root / ".ssh").mkdir()
     (root / ".ssh" / "own.py").write_text("def canary(): pass\n", encoding="utf-8")
     result = tools["search_rg"].run({"pattern": "canary", "include_hidden": True})
-    assert "own.py" in json.dumps(result) and "key_folders_left_out" not in result
+    assert result["matches"] == [] and "key_folders_left_out" not in result
+    assert result["secret_files_left_out"]["files"] == [".ssh/"]
 
 
 @pytest.mark.parametrize("tool", ["fs_read", "fs_write", "fs_edit", "fs_delete", "fs_list"])

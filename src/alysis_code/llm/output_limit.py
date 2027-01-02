@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from .metadata import ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY
@@ -174,6 +176,44 @@ def inline_media_estimate(payload: dict[str, Any]) -> dict[str, Any]:
     return payload if copy_of_messages is None else {**payload, history: copy_of_messages}
 
 
+_measured_input: ContextVar[tuple[str, str | None, Callable[[], int | None]] | None] = ContextVar(
+    "measured_request_input", default=None
+)
+
+
+@contextmanager
+def measured_request_input(client: Any, measure: Callable[[], int | None]) -> Iterator[None]:
+    """For the one request made inside: its size as far as the provider has counted its chat.
+
+    Only a chat knows that of its own request. Everything else that asks the same client (a
+    helper, a summary, another chat) is sent outside, and is fitted by its estimate.
+    """
+    token = _measured_input.set((client.model, getattr(client, "provider_key", None), measure))
+    try:
+        yield
+    finally:
+        _measured_input.reset(token)
+
+
+def room_for_reply(client: Any, requested: int, input_tokens: int, window: int) -> int:
+    """What the window has left for a reply by our estimate, or by the measured size of the
+    request where the estimate would take from the reply and is the higher of the two.
+
+    Text in some scripts comes out at up to twice what the provider counts. Where it counts
+    more than we do, it refuses the request itself if it has to.
+    """
+    room = window - input_tokens
+    measured = _measured_input.get()
+    if (
+        room >= requested
+        or measured is None
+        or measured[:2] != (client.model, getattr(client, "provider_key", None))
+    ):
+        return room
+    tokens = measured[2]()
+    return room if tokens is None else max(room, window - tokens)
+
+
 def fit_request_output(client: Any, requested: int, input_tokens: int, *, minimum: int = 1) -> int:
     """Fit one reply to the full prompt, including any cached or continued prefix.
 
@@ -183,7 +223,7 @@ def fit_request_output(client: Any, requested: int, input_tokens: int, *, minimu
     context = getattr(client, "_request_context", None)
     if not context or context[:2] != (client.model, getattr(client, "provider_key", None)):
         return requested
-    remaining = context[2] - input_tokens
+    remaining = room_for_reply(client, requested, input_tokens, context[2])
     if remaining < minimum:
         error = LLMError("Context length exceeded. The request leaves no room for a valid reply.")
         error.provider_response_code = "context_length_exceeded"

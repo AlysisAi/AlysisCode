@@ -15,7 +15,6 @@ from typing import Any
 
 import typer
 from click import get_current_context
-from click.core import ParameterSource
 
 from ..branding import env_get
 from ..config import ConfigError, clone_cfg, load_config
@@ -111,8 +110,17 @@ _RAW_BENCHMARK_PROFILE_NAMES: set[str] = {
 _RAW_BENCHMARK_MIN_MAX_STEPS = 80
 
 
+def _given_by_the_person(source: Any) -> bool:
+    """Whether an option was given rather than left at its default.
+
+    By name: typer brings a Click of its own, whose sources are never equal to those of the
+    installed one.
+    """
+    return source is not None and getattr(source, "name", "") != "DEFAULT"
+
+
 def _path_binding_source(path_source: Any, path: Any) -> str:
-    if path_source is not None and path_source is not ParameterSource.DEFAULT:
+    if _given_by_the_person(path_source):
         return "explicit_path"
     if path not in (None, ".", Path(".")):
         return "explicit_path"
@@ -329,11 +337,7 @@ def run(
     )
     max_steps_provided = max_steps is not None
     if current_ctx is not None:
-        max_steps_provided = (
-            max_steps is not None
-            and max_steps_source is not None
-            and max_steps_source is not ParameterSource.DEFAULT
-        )
+        max_steps_provided = max_steps is not None and _given_by_the_person(max_steps_source)
 
     effective = _patchable("clone_cfg", clone_cfg)(cfg)
     raw_benchmark_profile = _raw_benchmark_profile_requested(benchmark=benchmark)
@@ -429,6 +433,8 @@ def run(
             interactive=not non_interactive,
             create_if_missing=create_path,
             allow_broad_workspace=allow_broad_workspace,
+            # Only a folder the command happened to start in is a guess.
+            chosen_folder=binding_source == "explicit_path",
             source=binding_source,
             action=WorkspaceAction.CHAT,
         )

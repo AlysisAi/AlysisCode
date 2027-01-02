@@ -149,3 +149,80 @@ def test_a_very_long_wildcard_is_judged_at_once(word: str) -> None:
 def test_a_wildcard_too_long_to_search_asks_if_the_shell_fills_it_in() -> None:
     assert names_credential_file("./" + "*a" * 20_000)
     assert not evaluate_shell_command("python -c '" + "x = [1] * 2; " * 500 + "'").needs_confirm
+
+
+@pytest.mark.parametrize("dialect", ["posix", "powershell", "cmd"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "HEAD:.env",
+        ":.env",
+        "HEAD~2:ρυθμίσεις/id_rsa",
+        "main:id_rsa",
+        "θέμα:.aws/credentials",
+        ":0:.env",
+        ":2:id_rsa",
+        '"HEAD@{1 day ago}:.env"',
+        '"HEAD^{/fix: it}:.env"',
+        '":/fix it:secrets"',
+    ],
+)
+def test_a_secret_file_of_a_commit_asks_like_the_file_itself(name, dialect):
+    for command in (f"git show {name}", f"git cat-file -p {name}"):
+        assert not is_read_only_command(command, dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", ["posix", "powershell", "cmd"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git log -L1,3:.env",
+        "git log -L :κλειδί:.env",
+        "git log -p -- id_rsa",
+        "git show HEAD -- credentials",
+        'git diff HEAD -- ":(literal).env"',
+        'git diff HEAD -- ":(top,icase)id_rsa"',
+        "git grep . HEAD:.env",
+        "git grep . HEAD~1:id_rsa",
+        "git grep -e . HEAD -- id_rsa",
+        'git grep . -- ":(literal).env"',
+    ],
+)
+def test_a_secret_file_named_in_gits_own_way_asks_too(command, dialect):
+    assert not is_read_only_command(command, dialect=dialect)
+
+
+@pytest.mark.parametrize("dialect", ["posix", "powershell", "cmd"])
+def test_a_wildcard_that_git_fills_in_itself_asks_too(dialect):
+    for path in (".en*", ":(top).en?", ":(top,icase)id_r[s]a", "ρυθμίσεις/.en*", ":/.en*"):
+        for command in ("git diff HEAD --", "git log -p --", "git grep . --"):
+            assert not is_read_only_command(f'{command} "{path}"', dialect=dialect), path
+    for path in ("*.py", ":(glob)src/**", ":(top)s*", ":(exclude).en*"):
+        assert is_read_only_command(f'git diff HEAD -- "{path}"', dialect="posix"), path
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git show HEAD:app.py",
+        "git show :0:app.py",
+        "git log -L1,3:app.py",
+        "git log -p -- app.py src",
+        "git diff HEAD -- ':(literal)app.py'",
+        "git diff HEAD -- . ':(exclude).env'",
+        "git log --since '2026-01-01 10:00:00'",
+        "git log --grep 'secrets: say which'",
+        "git show HEAD:.env.example",
+        "git show main:docs/εγχειρίδιο.md",
+        "git log --format=%h:%s",
+        "git log -L :main:app.py",
+        "git log --grep 'fix: .env is read twice'",
+        "git show 'HEAD:docs/secret plans.md'",
+        "git diff -- . ':(exclude).env'",
+        "git grep id_rsa",
+        "git grep -n 'url: .env' -- src",
+        "git grep id_rsa HEAD:src",
+    ],
+)
+def test_other_files_of_a_commit_and_texts_with_a_colon_do_not_ask(command):
+    assert is_read_only_command(command, dialect="posix")

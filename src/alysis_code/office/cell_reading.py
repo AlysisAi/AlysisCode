@@ -522,8 +522,6 @@ def every_place(
     data: bytes, changes: list, *, check: Callable[[], None] = lambda: None
 ) -> tuple[list, list[dict]]:
     """``changes`` with each {find, replace} as the cells it changes, and what each of them met."""
-    from openpyxl.cell.rich_text import CellRichText
-
     from .everywhere import new_pieces, whole_matches
 
     wanted = [change for change in changes if isinstance(change, dict) and "find" in change]
@@ -539,10 +537,9 @@ def every_place(
     met = [{"find": change["find"], "cells": 0} for change in wanted]
     formulas: list[list[str]] = [[] for _ in wanted]
     numbers: list[list[str]] = [[] for _ in wanted]
-    mixed: list[list[str]] = [[] for _ in wanted]
     inside = [0] * len(wanted)
     cells = []
-    with _open(data, saved_results=False, rich_text=True) as book:
+    with _open(data, saved_results=False) as book:
         names = [sheet.title for sheet in book.worksheets]
         if unknown := {change["sheet"] for change in wanted if "sheet" in change} - {*names}:
             raise ValueError(
@@ -559,8 +556,6 @@ def every_place(
                     if value is None or isinstance(value, bool):
                         continue
                     place = f"{sheet.title}!{getattr(cell, 'coordinate', '')}"
-                    several_looks = isinstance(value, CellRichText)
-                    value = str(value) if several_looks else value
                     if not isinstance(value, str) or cell.data_type == "f":
                         for index in here:
                             if whole_matches(str(value), wanted[index]["find"])[0]:
@@ -574,15 +569,12 @@ def every_place(
                     for index, (times, longer) in zip(here, counts, strict=True):
                         met[index]["cells"] += bool(times)
                         inside[index] += longer
-                        if times and several_looks:
-                            mixed[index].append(place)
                     if text != value and (sheet.title, cell.coordinate) not in taken:
                         cells.append({"sheet": sheet.title, "cell": cell.coordinate, "value": text})
     for index, found in enumerate(met):
         for key, places in (
             ("formulas_left_as_they_are", formulas),
             ("numbers_left_as_they_are", numbers),
-            ("cells_now_in_one_look", mixed),
         ):
             if places[index]:
                 found[key] = places[index][:20]

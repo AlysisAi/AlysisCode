@@ -11,10 +11,21 @@ from __future__ import annotations
 import os
 import re
 import unicodedata
-from functools import lru_cache
+from collections.abc import Callable
+from functools import lru_cache, partial
+from itertools import groupby
+from pathlib import Path
+
+from ..git_safe import git_spelling
 
 _MAX_ALTERNATIVES = 64
 _ALTERNATIVES = re.compile(r"\{([^{}]*,[^{}]*)\}")
+# What signs of a pattern become. Every other piece stands for one character.
+_STAR = "[^/]*"
+_FOLDERS = "(?:[^/]+/)*"
+_REST = ".*"
+_OPEN, _OR, _CLOSE = "(?:", "|", ")"
+_SIGNS = frozenset({_STAR, _FOLDERS, _REST, _OPEN, _OR, _CLOSE})
 
 
 def glob_spellings(pattern: str) -> list[str]:
@@ -83,74 +94,149 @@ def clean_globs(globs: list[str] | None, *, base: str = "") -> list[str]:
     return cleaned
 
 
-def _translate(pattern: str) -> str:
+def _pieces(pattern: str) -> list[str]:
+    """The pattern sign by sign, each as a regular expression."""
     out: list[str] = []
     index = 0
     depth = 0
+    last_bracket, last_brace = pattern.rfind("]"), pattern.rfind("}")
     while index < len(pattern):
         char = pattern[index]
         if pattern.startswith("**", index) and (index == 0 or pattern[index - 1] == "/"):
             if pattern.startswith("**/", index):
-                out.append("(?:[^/]+/)*")
+                out.append(_FOLDERS)
                 index += 3
                 continue
             if index + 2 == len(pattern):
-                out.append(".*")
+                out.append(_REST)
                 index += 2
                 continue
         if char == "*":
-            out.append("[^/]*")
+            out.append(_STAR)
         elif char == "?":
             out.append("[^/]")
         elif char == "[":
             start = index + 2 if pattern[index + 1 : index + 2] in ("!", "^") else index + 1
-            end = pattern.find("]", start + 1)
+            end = pattern.find("]", start + 1) if start < last_bracket else -1
             if end < 0:
                 out.append(re.escape(char))
             else:
                 members = re.sub(r"([\\\[\]^&~|])", r"\\\1", pattern[start:end])
                 out.append(f"(?!/)[{'^' if start == index + 2 else ''}{members}]")
                 index = end
-        elif char == "{" and "}" in pattern[index:]:
+        elif char == "{" and index < last_brace:
             depth += 1
-            out.append("(?:")
+            out.append(_OPEN)
         elif char == "}" and depth:
             depth -= 1
-            out.append(")")
+            out.append(_CLOSE)
         elif char == "," and depth:
-            out.append("|")
+            out.append(_OR)
         elif char == "\\" and index + 1 < len(pattern):
             index += 1
             out.append(re.escape(pattern[index]))
         else:
             out.append(re.escape(char))
         index += 1
-    return "".join(out) + ")" * depth
+    return out + [_CLOSE] * depth
 
 
-@lru_cache(maxsize=512)
-def _compiled(pattern: str) -> tuple[re.Pattern[str], bool] | None:
-    """The pattern over a whole relative path, and whether it only names folders."""
+def _expression(pieces: list[str]) -> str:
+    """One regular expression for a pattern without alternatives.
+
+    What stands between two stars has a fixed length, so where it fits first is as good as any
+    place further on. A star therefore keeps its choice, "(?>...)": otherwise a name that doesn't
+    match "*a*a*a*a*b" is divided among the stars in every possible way, which has no end. The
+    same goes for "**/" and whole folders.
+    """
+
+    def _in_steps(repeat: str, parts: list[str]) -> str:
+        first, *others = parts
+        if not others:
+            return first
+        steps = "".join(f"(?>{repeat}?{part})" for part in others[:-1])
+        return f"{first}{steps}{repeat}{others[-1]}"
+
+    folders = "".join(pieces).split(_FOLDERS)
+    return _in_steps(_FOLDERS, [_in_steps(_STAR, part.split(_STAR)) for part in folders])
+
+
+def _reaches_end(pieces: list[str | re.Pattern[str]], path: str) -> bool:
+    """Whether a pattern with alternatives takes all of ``path``.
+
+    They differ in length, so no choice is the best one. Followed are the places in ``path`` that
+    the pattern can have come to; ways that meet at one are followed once.
+    """
+    places = {0}
+    outer: list[tuple[set[int], set[int]]] = []  # where an alternative starts, and may have ended
+    for piece in pieces:
+        if piece == _OPEN:
+            outer.append((places, set()))
+        elif piece == _OR:
+            outer[-1][1].update(places)
+            places = outer[-1][0]
+        elif piece == _CLOSE:
+            places = places | outer.pop()[1]
+        elif isinstance(piece, re.Pattern):
+            places = {found.end() for at in places if (found := piece.match(path, at))}
+        elif places and piece == _FOLDERS:
+            first = min(places)
+            places = places | {at for at in range(first + 1, len(path) + 1) if path[at - 1] == "/"}
+        elif places:
+            reached: set[int] = set()
+            until = -1
+            for at in sorted(places):
+                if at > until:
+                    until = path.find("/", at) if piece == _STAR else -1
+                    until = len(path) if until < 0 else until
+                    reached.update(range(at, until + 1))
+            places = reached
+    return len(path) in places
+
+
+def _compile(pattern: str) -> tuple[Callable[[str], object], bool] | None:
+    """What tells whether a whole relative path fits, and whether only folders are meant."""
     body = pattern.rstrip("/")
     folders_only = body != pattern
     if not body:
         return None
-    anchored = "/" in body
+    pieces = _pieces(body.lstrip("/"))
     try:
-        expression = _translate(body.lstrip("/"))
-        return (
-            re.compile(expression if anchored else f"(?:.*/)?(?:{expression})", re.DOTALL),
-            folders_only,
-        )
+        if _OPEN not in pieces:
+            anchor = "" if "/" in body else "(?:.*/)?"
+            return re.compile(anchor + _expression(pieces), re.DOTALL).fullmatch, folders_only
+        if "/" not in body:
+            pieces.insert(0, _FOLDERS)
+        joined: list[str | re.Pattern[str]] = []
+        for sign, group in groupby(pieces, _SIGNS.__contains__):
+            if sign:
+                joined.extend(group)
+            else:
+                joined.append(re.compile("".join(group), re.DOTALL))
+        return partial(_reaches_end, joined), folders_only
     except re.error:
         return None
 
 
-def glob_matches(pattern: str, rel_path: str, *, is_dir: bool = False) -> bool:
-    compiled = _compiled(pattern)
-    if compiled is None or (compiled[1] and not is_dir):
-        return False
-    return compiled[0].fullmatch(rel_path) is not None
+# Kept by the list, for all of its patterns are asked about every file: kept one by one, a list with
+# more than there is room for would be compiled anew for each. An ignore file in every folder of a
+# deep path has room.
+@lru_cache(maxsize=32)
+def _compiled(patterns: tuple[str, ...]) -> list[tuple[str, Callable[[str], object], bool]]:
+    """The patterns that can match, the last one first."""
+    return [
+        (pattern, *compiled)
+        for pattern in reversed(patterns)
+        if (compiled := _compile(pattern.removeprefix("!")))
+    ]
+
+
+def last_match(patterns: list[str], rel_path: str, *, is_dir: bool = False) -> str | None:
+    """The pattern that decides about a path: the last one that matches, with its "!"."""
+    for pattern, fits, folders_only in _compiled(tuple(patterns)):
+        if (is_dir or not folders_only) and fits(rel_path):
+            return pattern
+    return None
 
 
 def matches_globs(rel_path: str, globs: list[str] | None) -> bool:
@@ -159,13 +245,46 @@ def matches_globs(rel_path: str, globs: list[str] | None) -> bool:
         return True
     parts = rel_path.split("/")
     for depth in range(1, len(parts)):
-        folder = "/".join(parts[:depth])
-        for pattern in reversed(globs):
-            if glob_matches(pattern.removeprefix("!"), folder, is_dir=True):
-                if pattern.startswith("!"):
-                    return False
-                break
-    for pattern in reversed(globs):
-        if glob_matches(pattern.removeprefix("!"), rel_path):
-            return not pattern.startswith("!")
+        if (last_match(globs, "/".join(parts[:depth]), is_dir=True) or "").startswith("!"):
+            return False
+    if decides := last_match(globs, rel_path):
+        return not decides.startswith("!")
     return all(pattern.startswith("!") for pattern in globs)
+
+
+def ignore_patterns(
+    folder: Path, names: tuple[str, ...] = (".gitignore", ".ignore", ".rgignore")
+) -> list[str]:
+    """The rules of the ignore files in ``folder``, in their order. By default those of ripgrep.
+
+    As in Git, one that is a link isn't read: it can lead to any file. The lines are Git's too: one
+    ends at a line feed and at most one carriage return before it, and only spaces behind a rule
+    don't count, unless a backslash keeps them. "Icon\\r\\r" names a file with a return in its name.
+    """
+    patterns: list[str] = []
+    for name in names:
+        if (folder / name).is_symlink():
+            continue
+        try:
+            text = (folder / name).read_bytes().decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        for line in text.split("\n"):
+            line = line.removesuffix("\r")
+            pattern = line.rstrip(" ")
+            backslashes = len(pattern) - len(pattern.rstrip("\\"))
+            if backslashes % 2:
+                pattern = line[: len(pattern) + 1]
+            if pattern and not pattern.startswith("#"):
+                patterns.append(pattern)
+    return patterns
+
+
+def is_ignored(rel_path: str, rules: list[tuple[str, list[str]]], *, is_dir: bool = False) -> bool:
+    """Whether ignore files leave a path out: the innermost folder's last match decides."""
+    rel_path = git_spelling(rel_path)
+    for folder, patterns in reversed(rules):
+        inner = rel_path[len(git_spelling(folder)) :]
+        if decides := last_match(patterns, inner, is_dir=is_dir):
+            return not decides.startswith("!")
+    return False

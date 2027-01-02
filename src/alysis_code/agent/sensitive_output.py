@@ -5,12 +5,13 @@ import json
 import math
 import re
 import secrets
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any
 
 from ..llm.metadata import (
     ANTHROPIC_MESSAGES_PROVIDER_METADATA_KEY,
+    ANTHROPIC_REQUEST_NOTES_KEY,
     GEMINI_GENERATE_CONTENT_PROVIDER_METADATA_KEY,
     OPENAI_RESPONSES_PROVIDER_METADATA_KEY,
     PROVIDER_METADATA_KEY,
@@ -58,6 +59,7 @@ _DIRECT_PATH_FIELDS = (
     "file",
     "file_path",
 )
+PATH_ARGUMENTS = frozenset(_DIRECT_PATH_FIELDS)
 _PATCH_PATH_RE = re.compile(r"^(?:\+\+\+|---)\s+(?:[ab]/)?([^\t\r\n]+)", re.MULTILINE)
 _TAINT_VALUE_KEYS = _CONTENT_ARGUMENT_KEYS | frozenset({"insert_content", "replacement", "target"})
 
@@ -70,6 +72,8 @@ class SensitiveToolBoundary:
     paths: tuple[str, ...] = ()
     categories: tuple[str, ...] = ()
     ephemeral_io: bool = False
+    #: The secrets in the output of a command. Only they are hidden, and the rest of it stays.
+    values: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +147,11 @@ def _candidate_paths(tool_name: str, arguments: Any) -> tuple[str, ...]:
         if patch is not None:
             candidates.extend(_PATCH_PATH_RE.findall(str(patch)))
     return _normalized_unique_strings(candidates)
+
+
+def paths_in_call(tool_name: str, arguments: Any) -> tuple[str, ...]:
+    """The files a call of a file tool names, each of those in a patch included."""
+    return _candidate_paths(tool_name, arguments)
 
 
 def _policy_categories(result: Any) -> tuple[str, ...]:
@@ -220,6 +229,8 @@ def redact_sensitive_tool_arguments(
         return arguments
     if effective.ephemeral_io:
         return {"_alysis_redacted": True, "message": _REDACTED_ARGUMENT}
+    if effective.values:
+        return _redact_tainted_value(arguments, effective.values)
     redacted = _redact_content_fields(arguments)
     return redacted
 
@@ -252,6 +263,8 @@ def redact_sensitive_tool_result(
     effective = boundary or sensitive_tool_boundary(tool_name, arguments, result=result)
     if not effective.sensitive:
         return result
+    if effective.values:
+        return _redact_tainted_value(result, effective.values)
     stub = sensitive_result_stub(tool_name, effective)
     if isinstance(result, dict) and "error" in result:
         normalized_tool = str(tool_name or "").strip().casefold()
@@ -272,7 +285,111 @@ def redact_sensitive_tool_result(
     return stub
 
 
-def _add_taint_variants(values: set[str], raw_value: Any) -> None:
+_LINE_NUMBER = re.compile(r"\d+: ?")
+_KEY_NAMES = (
+    "pass(?:word|wd|phrase|code)|pwd|secret|credentials?|token|(?:api|access|private)[ _-]?key"
+    "|(?<![a-z])(?:pass|pin|pw)"
+)
+# "Password=abc;", "&token=abc", "{api_key: abc}" and "<secret>abc</secret>" inside a longer value.
+_NAMED_KEY = re.compile(
+    rf"(?:{_KEY_NAMES})"
+    r"[\"']?\s*(?:=(?![=>])|>|:\s)\s*[\"']?([^;&,<>\]}\"']+)",
+    re.I,
+)
+
+
+def _quoted_values(text: str) -> Iterator[str]:
+    """The texts in quotes, without those that name a value (``"user": ``, ``'user' => ``)."""
+    start, quote = 0, ""
+    for match in re.finditer(r"\\.|[\"']", text):
+        sign = match[0]
+        if not quote and len(sign) == 1:
+            start, quote = match.end(), sign
+        elif sign == quote:
+            if not text[match.end() : match.end() + 8].lstrip().startswith((":", "=")):
+                yield text[start : match.start()]
+            quote = ""
+
+
+def looks_like_a_key(text: str) -> bool:
+    """A piece of a longer value that nothing names. Everyday words and dates must stay readable."""
+    return (
+        len(text) >= 8
+        and any(map(str.isalpha, text))
+        and (
+            any(map(str.isdigit, text))
+            or (len(text) >= 20 and text != text.lower() and text != text.upper())
+        )
+    )
+
+
+def signed_in_with(address: str) -> Iterator[str]:
+    """The password or token in ``scheme://user:password@host`` and ``scheme://token@host``."""
+    after = address.partition("://")[2]
+    # A password may hold an "@" or a "/", and so may the path.
+    for reading in (after, after.split("/", 1)[0]):
+        user, named, password = reading.rpartition("@")[0].partition(":")
+        if named:
+            yield password
+        elif looks_like_a_key(user):
+            yield user
+
+
+def _values_inside(value: str) -> Iterator[str]:
+    """The keys in a longer value: a connection string, a list, a word before a token.
+
+    Its other parts are ordinary settings, such as "sslmode=prefer" or "Encrypt=no".
+    """
+    for named in _NAMED_KEY.findall(value):
+        yield named.strip()
+    for piece in re.split(r"[;&?,=\s<>\[\]{}()\"']+", value):
+        if not piece.endswith(":"):  # That would be the name of what follows.
+            yield from filter(looks_like_a_key, piece.split(":"))
+
+
+# '[branch "main"]' and "[[servers]]". A list on a line of its own, '["a", "b"]', is none.
+_SECTION = re.compile(
+    r"\[+\s*[^\s\"'\[\]{},](?:[^\"\[\]{},]|\"[^\"]*\")*\]+\s*(?:[#;].*)?", re.DOTALL
+)
+
+
+def is_section(line: str) -> bool:
+    """Whether a line only names the settings below it: "[server]"."""
+    return _SECTION.fullmatch(line.strip()) is not None
+
+
+# '"timeout": 30,': by itself this number would hide every 30 there is.
+_SHORT_NUMBER = re.compile(r"\s*\d{1,3}\s*,\s*")
+
+
+def _written_values(line: str) -> Iterator[str]:
+    """The values in one line of a settings file: .env, INI, YAML, TOML, or a part of a JSON file.
+
+    Which of them a separator, quote or comment sign belongs to can't always be told, so each
+    reading counts.
+    """
+    for word in line.split():
+        if "://" in word:
+            yield from signed_in_with(word)
+    if is_section(line):
+        return
+    # The sign that comes first separates. An "=" behind a ":" can too: "//registry/:_token=abc".
+    parts = (re.split(sign, line, maxsplit=1) for sign in ("[=:]", "="))
+    written = [part[1] for part in parts if len(part) == 2 and part[0].strip() and part[1].strip()]
+    for value in written or [line.removeprefix("- ")]:
+        yield from _quoted_values(value)
+        yield from _values_inside(value)
+        if _SHORT_NUMBER.fullmatch(value) and not names_a_key(line):
+            yield value.strip()
+            continue
+        for reading in (value, re.split(" #| //", value, maxsplit=1)[0], value.rstrip(", ;")):
+            yield reading.strip().strip("\"'")
+            yield reading.strip().rstrip(",")
+
+
+def _add_taint_variants(
+    values: set[str], raw_value: Any, *, may_have_line_numbers: bool = True
+) -> None:
     if isinstance(raw_value, bytes):
         text = raw_value.decode("utf-8", errors="replace")
     elif isinstance(raw_value, str):
@@ -304,26 +421,24 @@ def _add_taint_variants(values: set[str], raw_value: Any) -> None:
 
     def _collect_json_text(candidate: str) -> None:
         try:
-            decoded = json.loads(candidate)
-        except (TypeError, ValueError, json.JSONDecodeError):
+            _collect_json_strings(json.loads(candidate))
+        except (TypeError, ValueError, RecursionError):
             return
-        _collect_json_strings(decoded)
 
-    for line in text.splitlines():
-        line_value = line.strip()
-        if line_value:
-            values.add(line_value)
-        for separator in ("=", ":"):
-            if separator not in line_value:
-                continue
-            key, candidate = line_value.split(separator, 1)
-            if not key.strip() or not candidate.strip():
-                continue
-            candidate = candidate.strip().strip("\"'")
-            if candidate:
-                values.add(candidate)
-                _collect_json_text(candidate)
-            break
+    lines = [line.strip() for line in text.splitlines()]
+    values.update(filter(None, lines))
+    if may_have_line_numbers and all(_LINE_NUMBER.match(line) for line in lines if line):
+        # A read with line numbers. The values are those of the file without them.
+        plain = "\n".join(_LINE_NUMBER.sub("", line, count=1) for line in lines)
+        _add_taint_variants(values, plain, may_have_line_numbers=False)
+        return
+    for candidate in (value for line in lines if line for value in _written_values(line)):
+        _collect_json_text(candidate)
+        # What stands in quotes comes without them too, and a bare "==" is no secret.
+        if candidate[:1] not in ("", '"', "'") and (
+            len(candidate) > 3 or any(map(str.isalnum, candidate))
+        ):
+            values.add(candidate)
     _collect_json_text(text)
 
 
@@ -366,6 +481,8 @@ def collect_sensitive_response_taints(
     effective = boundary or sensitive_tool_boundary(tool_name, arguments, result=result)
     if not effective.sensitive:
         return ()
+    if effective.values:
+        return effective.values
     values: set[str] = set()
     if effective.ephemeral_io:
         _collect_ephemeral_values(arguments, values)
@@ -377,7 +494,62 @@ def collect_sensitive_response_taints(
             _add_taint_variants(values, result)
         else:
             _collect_taint_values(result, values)
-    return tuple(sorted(values, key=lambda item: (-len(item), item)))
+    return _longest_first(values)
+
+
+def _longest_first(values: set[str]) -> tuple[str, ...]:
+    return tuple(sorted(filter(may_be_a_secret, values), key=lambda item: (-len(item), item)))
+
+
+def sensitive_output_boundary(values: set[str]) -> SensitiveToolBoundary:
+    """The boundary of a result in which only these values are secret."""
+    known = _longest_first(values)
+    if not known:
+        return SensitiveToolBoundary()
+    return SensitiveToolBoundary(sensitive=True, categories=("printed_secret",), values=known)
+
+
+def taints_of_text(texts: Collection[str]) -> set[str]:
+    values: set[str] = set()
+    for text in texts:
+        _add_taint_variants(values, text)
+    return values
+
+
+def readings_of_line(line: str) -> set[str]:
+    """What the value in a line of a settings file can be."""
+    return set(_written_values(line))
+
+
+def names_a_key(line: str) -> bool:
+    """Whether the name in a line of a settings file says that its value is secret."""
+    name = re.split("[=:]", line, maxsplit=1)[0].strip().strip("\"'")
+    return re.search(rf"(?:{_KEY_NAMES})$", name, re.I) is not None
+
+
+def key_names_in(line: str) -> Iterator[str]:
+    """What follows a name such as "password=" anywhere in a line."""
+    yield from (named.strip() for named in _NAMED_KEY.findall(line))
+
+
+def keys_in_line(line: str, *, by_look: bool = True) -> Iterator[str]:
+    """The values that are secret wherever they stand: a name says so, or their look."""
+    for word in line.split():
+        if "://" in word:
+            yield from signed_in_with(word)
+    yield from key_names_in(line)
+    is_named = names_a_key(line)
+    for value in _written_values(line):
+        if is_named or (by_look and looks_like_a_key(value) and not re.search(r"\s|//", value)):
+            yield value
+
+
+def may_be_a_secret(value: str) -> bool:
+    """A file with secrets holds settings too, such as ``DEBUG=1`` or ``bare = false``.
+
+    Hiding every 1 of an answer protects nothing and leaves numbers nobody can read.
+    """
+    return len(value) > 1 and value.casefold() not in {"true", "false", "null", "none"}
 
 
 def _collect_ephemeral_values(value: Any, values: set[str]) -> None:
@@ -576,20 +748,56 @@ def requested_result_summary_text(response: Any, protected_taints: Collection[st
     return redact_log_text(redact_secrets(_redact_tainted_text(text, tuple(protected_taints))))
 
 
+# Where a letter or digit in front of a value belongs to an escape (``\\n471`` in JSON, ``%20471``, a
+# colour code) or a switch (``-pabc``), and not to a longer word or number.
+_NOT_PART_OF_THE_WORD = (
+    r"(?<=\\[A-Za-z])|(?<=\\u[0-9A-Fa-f]{4})|(?<=\\x[0-9A-Fa-f]{2})|(?<=%[0-9A-Fa-f]{2})|(?<=%25[0-9A-Fa-f]{2})"
+    r"|(?<=[0-9;\[]m)|(?<=[^0-9A-Za-z]-[A-Za-z])|(?<=\A-[A-Za-z])"
+)
+
+
+def _taint_pattern(taint: str) -> str:
+    """Where ``taint`` is hidden: everywhere, but not a short one inside a longer word or number.
+
+    The 80 of a port isn't the 80 in 8080, and the de of a language isn't the one in "der".
+    """
+    pattern = re.escape(taint)
+    if len(taint) > 3 or not taint.isascii():
+        return pattern
+    if taint.isdigit():
+        same = "[0-9]"
+    elif taint.isalpha():
+        same = "[A-Za-z]"
+    else:
+        return pattern
+    return f"(?:(?<!{same})|{_NOT_PART_OF_THE_WORD}){pattern}(?!{same})"
+
+
 def _redact_tainted_text(text: str, taints: tuple[str, ...]) -> str:
     # Apply exact taints to the original text in one pass. Never rescan inserted
     # markers: short values must remain protected without corrupting the marker.
+    if "\\u" in text:  # JSON may write any letter outside ASCII as an escape.
+        escaped = [json.dumps(taint)[1:-1] for taint in taints if not taint.isascii()]
+        escaped += [
+            re.sub(r"(?<=\\u)[0-9a-f]{4}", lambda m: m[0].upper(), item) for item in escaped
+        ]
+        # Tool arguments are JSON inside the JSON of the answer.
+        taints = (*taints, *escaped, *(json.dumps(item)[1:-1] for item in escaped))
     candidates = sorted(
         {taint for taint in taints if taint and taint in text},
         key=lambda value: (-len(value), value),
     )
     if not candidates:
         return text
-    matcher = re.compile("|".join(re.escape(taint) for taint in candidates))
+    matcher = re.compile("|".join(map(_taint_pattern, candidates)))
     return _REDACTED_RESPONSE_TAINT.join(
         matcher.sub(lambda _: _REDACTED_RESPONSE_TAINT, part)
         for part in text.split(_REDACTED_RESPONSE_TAINT)
     )
+
+
+def redact_values(value: Any, values: Collection[str]) -> Any:
+    return _redact_tainted_value(value, tuple(values)) if values else value
 
 
 def _redact_tainted_value(value: Any, taints: tuple[str, ...]) -> Any:
@@ -1131,7 +1339,10 @@ def _project_anthropic_replay(
             projected_blocks.append(projected_text)
             continue
         raise _tool_contract_error()
-    return {"content_blocks": projected_blocks}, native_call_ids
+    projected: dict[str, Any] = {"content_blocks": projected_blocks}
+    if notes := metadata.get(ANTHROPIC_REQUEST_NOTES_KEY):
+        projected[ANTHROPIC_REQUEST_NOTES_KEY] = copy.deepcopy(notes)
+    return projected, native_call_ids
 
 
 def _project_gemini_replay(
@@ -1744,6 +1955,29 @@ def _rewrite_provider_native_tool_arguments(
                 if call_id in normalized_arguments:
                     function_call["args"] = copy.deepcopy(normalized_arguments[call_id])
     return copied
+
+
+def with_called_arguments(
+    response: Any, original: Any, arguments_as_written: Collection[str]
+) -> Any:
+    """``response`` with the arguments of these calls as they stand in ``original``."""
+    written = {
+        str(call.id): call.arguments
+        for call in getattr(original, "tool_calls", None) or []
+        if call.id in arguments_as_written
+    }
+    if not written:
+        return response
+    return replace(
+        response,
+        tool_calls=[
+            replace(call, arguments=written[call.id]) if call.id in written else call
+            for call in response.tool_calls
+        ],
+        provider_metadata=_rewrite_provider_native_tool_arguments(
+            response.provider_metadata, written
+        ),
+    )
 
 
 def redact_assistant_tool_call_message(

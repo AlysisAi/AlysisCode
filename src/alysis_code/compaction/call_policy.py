@@ -8,9 +8,14 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import Any
 
+from ..llm.types import LLMError
+
 ProviderCallPolicy = Callable[[Any], AbstractContextManager[None]]
 _policy: ContextVar[ProviderCallPolicy | None] = ContextVar(
     "compaction_provider_call_policy", default=None
+)
+_runner: ContextVar[Callable[..., Any] | None] = ContextVar(
+    "compaction_provider_call_runner", default=None
 )
 
 
@@ -62,3 +67,25 @@ def compaction_provider_call(client: Any) -> Iterator[None]:
     else:
         with policy(client):
             yield
+
+
+class SummaryAbandoned(LLMError):
+    """Whoever asked for the summary gave up on it. That says nothing about the provider."""
+
+
+@contextmanager
+def compaction_call_runner(runner: Callable[..., Any]) -> Iterator[None]:
+    """Let the caller make each provider request of a compaction, to be able to walk away from it.
+
+    A request it gives up on raises ``SummaryAbandoned``.
+    """
+    token = _runner.set(runner)
+    try:
+        yield
+    finally:
+        _runner.reset(token)
+
+
+def run_compaction_call(call: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    runner = _runner.get()
+    return call(*args, **kwargs) if runner is None else runner(call, *args, **kwargs)

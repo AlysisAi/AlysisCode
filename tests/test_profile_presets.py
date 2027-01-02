@@ -342,6 +342,7 @@ def test_anthropic_preset_uses_native_messages_endpoint_and_current_models() -> 
     assert preset.extra_headers == {}
     assert preset.suggested_models == (
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-haiku-5-5",
         "claude-fable-5-2",
@@ -359,6 +360,7 @@ def test_anthropic_preset_uses_native_messages_endpoint_and_current_models() -> 
     assert canonical_model_alias_for_preset(preset, "claude-fable-5.1") == "claude-fable-5-1"
     assert canonical_model_alias_for_preset(preset, "claude-fable-5.2") == "claude-fable-5-2"
     assert canonical_model_alias_for_preset(preset, "claude-sonnet-5.5") == "claude-sonnet-5-5"
+    assert canonical_model_alias_for_preset(preset, "claude-sonnet-5.6") == "claude-sonnet-5-6"
 
 
 def test_anthropic_presets_all_offer_the_same_claude_roster() -> None:
@@ -497,6 +499,7 @@ def test_launch_provider_presets_use_supported_chat_models() -> None:
         ),
         "openrouter": (
             "anthropic/claude-sonnet-5.5",
+            "anthropic/claude-sonnet-5.6",
             "anthropic/claude-opus-5.5",
             "anthropic/claude-fable-5.2",
             "anthropic/claude-sonnet-5",

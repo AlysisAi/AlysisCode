@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import threading
 import time
 
 import pytest
@@ -40,7 +41,7 @@ def escape(app, pipe):
     app.key_processor.process_keys()
 
 
-def drive(monkeypatch, root, scenario, *, workdir_provider=None):
+def drive(monkeypatch, root, scenario, *, workdir_provider=None, scanner=None):
     module = importlib.import_module("alysis_code.cli_impl.tui.app")
     calls, errors, personas, closed = [], [], [], []
     original_application = module.Application
@@ -60,7 +61,7 @@ def drive(monkeypatch, root, scenario, *, workdir_provider=None):
                 )
             )
 
-        original_index_init(index, scanner=scan)
+        original_index_init(index, scanner=scanner or scan)
 
     def close(index):
         closed.append(index)
@@ -232,6 +233,63 @@ def test_active_workdir_changes_and_slash_skill_completion(monkeypatch, tmp_path
         assert [c.text for c in buffer.complete_state.completions] == ["@new.py"]
 
     drive(monkeypatch, first, scenario, workdir_provider=lambda: active[0])
+
+
+@pytest.mark.parametrize("wait_for_note", [True, False])
+def test_a_long_search_says_so_and_what_is_typed_meanwhile_is_completed(
+    monkeypatch, tmp_path, wait_for_note
+):
+    release = threading.Event()
+
+    def scanner(root, *, cancelled, resume=None, **kwargs):
+        if resume is None:
+            return FileIndexSnapshot(("οδηγός.md",), out_of_time=True, progress=1, rest=1)
+        while not release.wait(0.01) and not cancelled():
+            pass
+        return FileIndexSnapshot(("οδηγός.md", "src/tief.py"), progress=2)
+
+    def shown(app):
+        screen = app.renderer.last_rendered_screen
+        rows = screen.data_buffer if screen else {}
+        return "\n".join("".join(rows[y][x].char for x in sorted(rows[y])) for y in sorted(rows))
+
+    async def scenario(app, pipe, calls):
+        buffer = app.current_buffer
+        pipe.send_text("see @src")
+        await eventually(lambda: "Still looking through the files" in shown(app))
+        pipe.send_text("\x7f\x7f\x7fοδ")
+        await eventually(
+            lambda: buffer.complete_state is not None and bool(buffer.complete_state.completions)
+        )
+        assert [c.text for c in buffer.complete_state.completions] == ["@οδηγός.md"]
+        assert "Still looking" not in shown(app)
+        assert not release.is_set()
+        pipe.send_text("\x7f\x7fs")
+        await eventually(lambda: "Still looking through the files" in shown(app))
+        pipe.send_text("rc/t")
+        await eventually(lambda: buffer.text == "see @src/t")
+        if wait_for_note:
+            await eventually(lambda: buffer.complete_state is not None)
+            await eventually(lambda: "Still looking through the files" in shown(app))
+        escape(app, pipe)
+        # Typed on during the search, then closed: it stays closed.
+        await eventually(lambda: "Still looking" not in shown(app))
+        await asyncio.sleep(1)
+        assert "Still looking" not in shown(app) and buffer.complete_state is None
+        assert buffer.text == "see @src/t"
+        pipe.send_text("i")
+        await eventually(lambda: "Still looking through the files" in shown(app))
+        release.set()
+        await eventually(
+            lambda: buffer.complete_state is not None and bool(buffer.complete_state.completions)
+        )
+        assert [c.text for c in buffer.complete_state.completions] == ["@src/tief.py"]
+        await eventually(lambda: "Still looking" not in shown(app))
+
+    try:
+        drive(monkeypatch, tmp_path, scenario, scanner=scanner)
+    finally:
+        release.set()
 
 
 def test_completion_worker_closed_when_application_run_fails(monkeypatch, tmp_path):

@@ -20,7 +20,6 @@ import {
   IdeContextSource
 } from "../context/IdeContextTypes";
 
-const DEFAULT_MAX_POLL_ATTEMPTS = 120;
 const DEFAULT_MAX_CONSECUTIVE_ERRORS = 3;
 const DEFAULT_POLL_INTERVAL_MS = 1_000;
 const MAX_FINDINGS = 100;
@@ -50,6 +49,7 @@ export interface ReviewProgress {
 }
 
 export interface CodeReviewPresenterOptions {
+  /** Without it, a review is waited for as long as the Engine says that it is running. */
   maxPollAttempts?: number;
   maxConsecutiveErrors?: number;
   pollIntervalMs?: number;
@@ -67,7 +67,7 @@ export interface CodeReviewPresenterOptions {
  */
 export class CodeReviewPresenter implements vscode.Disposable {
   private readonly diagnostics: vscode.DiagnosticCollection;
-  private readonly maxPollAttempts: number;
+  private readonly maxPollAttempts: number | undefined;
   private readonly maxConsecutiveErrors: number;
   private readonly pollIntervalMs: number;
   private readonly sleep: (milliseconds: number) => Promise<void>;
@@ -83,12 +83,9 @@ export class CodeReviewPresenter implements vscode.Disposable {
     private readonly output: vscode.OutputChannel,
     options: CodeReviewPresenterOptions = {}
   ) {
-    this.maxPollAttempts = boundedInteger(
-      options.maxPollAttempts ?? DEFAULT_MAX_POLL_ATTEMPTS,
-      1,
-      600,
-      "poll attempt"
-    );
+    this.maxPollAttempts = options.maxPollAttempts === undefined
+      ? undefined
+      : boundedInteger(options.maxPollAttempts, 1, 600, "poll attempt");
     this.maxConsecutiveErrors = boundedInteger(
       options.maxConsecutiveErrors ?? DEFAULT_MAX_CONSECUTIVE_ERRORS,
       1,
@@ -215,15 +212,18 @@ export class CodeReviewPresenter implements vscode.Disposable {
         return cancelledReview(started.session_id, started.job_id, started.scope);
       }
 
+      // How long a review takes depends on the change and the model. The Engine bounds its steps,
+      // and the person can cancel it; ending it here would only lose what was already paid for.
+      const maxPollAttempts = this.maxPollAttempts ?? Number.POSITIVE_INFINITY;
+      progress.report({ message: "Reviewing changes…" });
       let consecutiveErrors = 0;
-      for (let attempt = 1; attempt <= this.maxPollAttempts; attempt += 1) {
+      for (let attempt = 1; attempt <= maxPollAttempts; attempt += 1) {
         if (cancellationRequested || token.isCancellationRequested) {
           requestCancellation();
           await cancelPromise;
           this.diagnostics.clear();
           return cancelledReview(started.session_id, started.job_id, started.scope);
         }
-        progress.report({ message: `Reviewing changes… (${attempt}/${this.maxPollAttempts})` });
         let result: CodeReviewResult;
         try {
           result = await this.bridge.codeReviewResult(started.job_id);
@@ -244,7 +244,7 @@ export class CodeReviewPresenter implements vscode.Disposable {
           this.diagnostics.clear();
           return boundedReviewResult(result, [], 0, false);
         }
-        if (isFailed(result)) {
+        if (isFailed(result) || !(isCompleted(result) || isRunning(result))) {
           terminalResultObserved = true;
           throw new Error("Alysis Code code review failed before producing safe findings.");
         }
@@ -256,12 +256,12 @@ export class CodeReviewPresenter implements vscode.Disposable {
           }
           return this.publishCompleted(result, generation, workspaceRoot);
         }
-        if (attempt < this.maxPollAttempts) {
+        if (attempt < maxPollAttempts) {
           await this.waitForNextPoll();
         }
       }
       throw new Error(
-        `Alysis Code code review did not complete within ${this.maxPollAttempts} bounded status checks.`
+        `Alysis Code code review did not complete within ${maxPollAttempts} bounded status checks.`
       );
     } catch (error) {
       if (started && !terminalResultObserved) {
@@ -529,7 +529,13 @@ function boundedReviewResult(
         warnings: warnings.slice(0, MAX_WARNINGS)
       }
     } : {}),
-    ...(result.diff ? { diff: boundedDiff(result.diff) } : {})
+    ...(result.diff ? { diff: boundedDiff(result.diff) } : {}),
+    ...(result.reviewer ? {
+      reviewer: {
+        name: boundedRedactedText(result.reviewer.name, MAX_TITLE_CHARS),
+        reason: boundedRedactedText(result.reviewer.reason, MAX_WARNING_CHARS)
+      }
+    } : {})
   };
 }
 
@@ -652,6 +658,11 @@ function isCompleted(result: CodeReviewResult): boolean {
 
 function isCancelled(result: CodeReviewResult): boolean {
   return result.cancelled === true || ["cancelled", "canceled"].includes(result.status.toLowerCase());
+}
+
+function isRunning(result: CodeReviewResult): boolean {
+  return result.complete === false
+    || ["started", "queued", "running", "cancellation_requested"].includes(result.status.toLowerCase());
 }
 
 function isFailed(result: CodeReviewResult): boolean {

@@ -37,10 +37,12 @@ from .computer_context import opening_task
 from .desktop_linux import (
     HUMAN_KEYS,
     ComputerActionUncertain,
+    ComputerRefused,
     ComputerReplyTooLarge,
     DesktopCapacityBusy,
     DesktopError,
     DesktopNotSent,
+    DesktopNotStarted,
     DesktopStartupCleanupError,
     declared_features,
 )
@@ -200,6 +202,19 @@ def _refusal_reason(detail: object) -> str:
         return ""
     text = " ".join("".join(ch if ch.isprintable() else " " for ch in detail).split())
     return text[:200].rstrip(". ")
+
+
+def _desktop_did_not_start(reply: dict) -> bool:
+    """Whether this refusal says that the computer's desktop ended while it came up.
+
+    A computer that names ``error_class`` also declares its desktop in every reply once it has
+    one, so a refusal without that declaration comes from a computer that has none. A desktop it
+    could not take down again is another class (DesktopStartupCleanupError)."""
+    return (
+        reply.get("error_class") == DesktopError.__name__
+        and not reply.get("fatal")
+        and "desktop_features" not in reply
+    )
 
 
 class ComputerReadUnconfirmed(DesktopError):
@@ -974,8 +989,9 @@ class CloudDesktop:
         self.browser_features = frozenset()
         self._browser_declared = False
         # What its desktop declared (desktop_worker.ELEMENTS), with each reply once it runs;
-        # none for older images.
+        # none for older images. ``desktop_declared``: whether it has said so to this host yet.
         self.desktop_features = frozenset()
+        self.desktop_declared = False
         self._unified_desktop = True
         self._lock = threading.RLock()
         # The person's hands on it now: how many of their gestures wait or run, and when the last
@@ -1243,12 +1259,16 @@ class CloudDesktop:
             or reply.get("id") != identity
             or reply.get("session") != self.identity.allocation_id
             or restored != {"ready": True, "uid": 1000, "memory_sleep": True, "surface": surface}
-            or surface not in {"desktop", "browser"}
+            or surface not in {None, "desktop", "browser"}
         ):
             raise DesktopError("Computer memory could not be reconnected. Recover from saved work.")
+        self._heard_features(reply)
         self._input_sequence = 0
         self._resume_surface = surface
-        self.memory_reopened = True
+        # None: nothing had come up on it before it slept, so its desktop starts now.
+        self.memory_reopened = surface is not None
+        # A browser whose start was stopped before its answer came is running all the same.
+        self._browser_started = self._browser_started or surface == "browser"
         self._save("allocated")
         self.workspace_reopened = True
         self._start_meter()
@@ -1314,6 +1334,12 @@ class CloudDesktop:
         self._unified_desktop = True
         self._task_id = None
         self.ref = self.identity = None
+
+    def _heard_features(self, reply):
+        """Every reply of a computer whose desktop runs says what that desktop can do."""
+        if "desktop_features" in reply:
+            self.desktop_features = declared_features(reply["desktop_features"])
+            self.desktop_declared = True
 
     def _return_to_sleep(self, failure):
         """A wake-up that did not finish leaves the computer asleep, not "resuming".
@@ -1495,16 +1521,20 @@ class CloudDesktop:
         # clock, apps and commands show it. A worker from before it ignores the field.
         time_zone = getattr(self._store, "computer_time_zone", None)
         zone = time_zone(self._account) if callable(time_zone) else None
-        started = self._request(
-            "browser_start",
-            {
-                "preview_urls": list(previews),
-                "persistent": self._browser_states is not None,
-                **({"language": language} if language else {}),
-                **({"time_zone": zone} if zone else {}),
-            },
-            cancel=cancel,
-        )
+        options = {
+            "preview_urls": list(previews),
+            "persistent": self._browser_states is not None,
+            **({"language": language} if language else {}),
+            **({"time_zone": zone} if zone else {}),
+        }
+        try:
+            started = self._request("browser_start", options, cancel=cancel)
+        except DesktopNotStarted:
+            # On images whose display resets when its last client leaves, the check for the window
+            # manager can cut that same window manager off while it connects, and the desktop ends.
+            # Such a computer makes a new display and desktop when it is asked again. A second
+            # loss has another cause and is reported.
+            started = self._request("browser_start", options, cancel=cancel)
         self.browser_features = declared_features(
             started.get("features") if isinstance(started, dict) else None
         )
@@ -1897,7 +1927,7 @@ class CloudDesktop:
             receipt = None
             started = time.monotonic()
             try:
-                receipt = self._run_cancellable(argv, cancel)
+                receipt = self._run_cancellable(argv, cancel, urgent=operation == "human_input")
                 if cancel() or self._stop.is_set():
                     raise CooperativeCancellationError("Cloud computer operation cancelled.")
                 text = receipt.stdout
@@ -1918,8 +1948,7 @@ class CloudDesktop:
                         "Cloud action has no matching complete receipt; outcome is uncertain."
                     )
                 matched = True
-                if "desktop_features" in reply:
-                    self.desktop_features = declared_features(reply["desktop_features"])
+                self._heard_features(reply)
                 if "error" in reply:
                     from . import diagnostics
 
@@ -1936,13 +1965,19 @@ class CloudDesktop:
                         self._answers = False
                         self._lifecycle(self.owner, "failed")
                         self.close()
+                    # The computer's own reason, when it gives one: fixed text written in its
+                    # code, or an operating-system error's name (cloud_desktop_worker.py).
+                    reason = _refusal_reason(reply.get("error_detail"))
+                    if operation == "browser_start" and _desktop_did_not_start(reply):
+                        raise DesktopNotStarted(
+                            "The owl's computer did not come up: its desktop ended while it was starting"
+                            + (f" ({reason})" if reason else "")
+                            + ". Nothing ran on it."
+                        )
                     if operation.startswith("browser_"):
                         from .cloud_browser import remote_error
 
                         raise remote_error(reply)
-                    # The computer's own reason, when it gives one: fixed text written in its
-                    # code, or an operating-system error's name (cloud_desktop_worker.py).
-                    reason = _refusal_reason(reply.get("error_detail"))
                     if reply.get("error_type") == DesktopNotSent.__name__:
                         # The computer refused before it sent anything (a stale look, a screen
                         # that changed where the step acts): nothing happened.
@@ -1951,8 +1986,11 @@ class CloudDesktop:
                             + (f" ({reason})" if reason else "")
                             + "."
                         )
-                    # Local and Cloud owls' computers answer through this same channel.
-                    raise DesktopError(
+                    # Local and Cloud owls' computers answer through this same channel. What the
+                    # computer does not take is a ValueError there; a fatal answer is its last.
+                    refused = reply.get("error_type") == ValueError.__name__
+                    kind = ComputerRefused if refused and not reply.get("fatal") else DesktopError
+                    raise kind(
                         "The owl's computer refused this step"
                         + (f" ({reason})" if reason else "")
                         + "."
@@ -2003,16 +2041,28 @@ class CloudDesktop:
                     self.close()
                 raise
 
-    def _run_cancellable(self, argv, cancel, timeout=REQUEST_SECONDS):
+    def _run_cancellable(self, argv, cancel, timeout=REQUEST_SECONDS, *, urgent=False):
         """Run one command on the computer, giving up waiting as soon as the task is cancelled
-        or the computer stops. The command itself is never retried here."""
+        or the computer stops. The command itself is never retried here. ``urgent``: the
+        person's own input."""
         pool = ThreadPoolExecutor(max_workers=1)
+
+        def given_up():
+            return cancel() or self._stop.is_set()
+
+        # A provider whose requests take turns (local_vm) drops one still waiting once it is
+        # given up, and lets the person's input go ahead of other waiting requests.
+        extra = (
+            {"cancel": given_up, "urgent": urgent}
+            if getattr(self.provider, "run_takes_turns", False)
+            else {}
+        )
         try:
-            if cancel() or self._stop.is_set():
+            if given_up():
                 raise CooperativeCancellationError("Cloud computer operation cancelled.")
-            future = pool.submit(self.provider.run, self.ref, argv, timeout=timeout)
+            future = pool.submit(self.provider.run, self.ref, argv, timeout=timeout, **extra)
             while not future.done():
-                if cancel() or self._stop.is_set():
+                if given_up():
                     raise CooperativeCancellationError("Cloud computer operation cancelled.")
                 time.sleep(0.05)
             return future.result()

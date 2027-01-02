@@ -28,6 +28,9 @@ COMMAND_FIELDS = frozenset({"cmd", "command", "commands", "argv"})
 COMMAND_APPROVAL_KINDS = frozenset(
     {"shell_run", "shell_background", "verify_run", "sandbox_access"}
 )
+# Where such a preview has the lines of the diff that the same yes writes. They are text: no shell
+# reads them, and a quote in one says nothing about the next.
+CHANGED_LINES = "diff"
 
 # What already stands in place of a secret counts as one piece of a word.
 # A mark's name holds nothing that a shell reads as more than a word, or it is no mark.

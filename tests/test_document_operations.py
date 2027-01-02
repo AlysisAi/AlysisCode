@@ -223,6 +223,7 @@ def test_artifact_preview_requires_review_approval_before_writing(tmp_path):
     assert surface.requests[0].files[0].replace("\\", "/").startswith("Task reviews/")
     # QA-009: the approval says which document the files check, not only the random folder.
     assert surface.requests[0].metadata == {
+        "new_files": True,
         "purpose": "verification_files",
         "source_artifact": "input.pdf",
     }
@@ -245,6 +246,7 @@ def test_a_pdf_asks_once_for_itself_and_the_pictures_of_its_pages(tmp_path):
     assert request.files[1].startswith("Task reviews/")
     assert "Create verification files for report.pdf" in request.preview
     assert request.metadata == {
+        "new_files": True,
         "purpose": "document_with_verification_files",
         "source_artifact": "report.pdf",
         "new_document": True,

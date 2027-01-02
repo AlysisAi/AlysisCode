@@ -264,6 +264,16 @@ def owl_mail_url() -> str:
     return _checked(_clean(env_get("ALYSIS_OWL_MAIL_URL")) or DEFAULT_OWL_MAIL_URL)
 
 
+# Owl files: a file an owl made as a link anyone can open, a service of the Alysis account.
+DEFAULT_OWL_FILES_URL = "https://files.owls.alysis.ai/v1"
+
+
+def owl_files_url() -> str:
+    """The service that turns an owl's file into a link. Named like the mail service: a Cloud server is told its own,
+    and ALYSIS_OWL_FILES_URL names another anywhere else."""
+    return _checked(_clean(env_get("ALYSIS_OWL_FILES_URL")) or DEFAULT_OWL_FILES_URL)
+
+
 def models_url() -> str:
     """The gateway's OpenAI-shaped model listing."""
     base = gateway_base_url()

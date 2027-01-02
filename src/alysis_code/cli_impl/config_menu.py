@@ -10,10 +10,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 import typer
-from click import Abort
 from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
+from typer import Abort
 
 from ..branding import env_get
 from ..config import (

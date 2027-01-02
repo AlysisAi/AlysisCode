@@ -845,7 +845,7 @@ class _BaseMcpClient:
                 "arguments": arguments,
                 **({"_meta": copy.deepcopy(meta)} if meta else {}),
             },
-            timeout_s=self.server.call_timeout_s,
+            timeout_s=self.server.tool_call_timeout_s or self.server.call_timeout_s,
         )
         result = self._response_result_object(method="tools/call", response=response)
         content = result.get("content")

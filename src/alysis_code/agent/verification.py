@@ -5,9 +5,10 @@ import hashlib
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 from ..diff_paths import iter_patch_paths
@@ -176,26 +177,6 @@ _TEST_EXECUTION_COMMAND_RE = re.compile(
     r"\b(?:vitest|jest|rspec|phpunit|ctest)\b|"
     r"\b(?:mvn|mvnw|maven|gradle|gradlew|dotnet|bazel|mix)\b[^\n]*\btest\b|"
     r"\b(?:make|just)\s+(?:test|check)\b",
-    re.IGNORECASE,
-)
-_TEST_SUCCESS_CLAIM_RE = re.compile(
-    r"\b(?:all\s+)?(?:\d+\s+)?tests?(?:\s+suite)?\s+"
-    r"(?:(?:is|are|was|were)\s+)?"
-    r"(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?|green)\b|"
-    r"\btests?\s*:\s*[^\n]{0,120}\b(?:pass(?:ed|es|ing)?|succeed(?:ed|s)?)\b|"
-    r"\b(?:pass(?:ed|es|ing)?|green)\s+(?:all\s+)?tests?\b",
-    re.IGNORECASE,
-)
-_GENERIC_VERIFICATION_SUCCESS_CLAIM_RE = re.compile(
-    r"\bverified\b|"
-    r"\bverification\s+(?:passed|succeeded|completed|was\s+successful)\b|"
-    r"\b(?:validation|checks?)\s+(?:passed|succeeded)\b",
-    re.IGNORECASE,
-)
-_NEGATED_CLAIM_PREFIX_RE = re.compile(
-    r"(?:\b(?:not|never|no|without)\b[^.!?\n]{0,32}|"
-    r"\b(?:cannot|can't|could\s+not|couldn't|did\s+not|didn't|wasn't|isn't|"
-    r"unable\s+to|failed\s+to)(?:\s+be)?)\s*$",
     re.IGNORECASE,
 )
 _SAFE_LEADING_CD_RE = re.compile(
@@ -410,6 +391,7 @@ class _TestsStarted:
 
     shape: VerificationCommandShape
     directory: Path
+    words: str  # the command as written, without the change of folder before it
 
 
 @dataclass(frozen=True)
@@ -425,6 +407,9 @@ class _ObservedVerificationFailure:
     host_launcher_unavailable: bool = False
     tool_call_id: str | None = None
     unstarted_tests: _TestsStarted | None = None
+    # A test may have failed there, so only a pass of the very same words settles it: a variable
+    # set in front can leave that test out.
+    tests_may_have_failed: bool = False
     # The program itself is missing or can't start: that says nothing about the work.
     program_missing: bool = False
     # A program typed into the command broke by a mistake in its own lines, before it checked all.
@@ -456,6 +441,10 @@ class TurnExecutionState:
     turn_picture_paths: set[str] = field(default_factory=set, repr=False)
     # The paths the tool being recorded changed. The turn clears it before each tool.
     tool_touched_repo_paths: set[str] = field(default_factory=set, repr=False)
+    # Files Alysis made for its own work this turn, with a file tool or by a command.
+    turn_own_paths: set[str] = field(default_factory=set, repr=False)
+    # Files that commands made this turn, also those of ``turn_own_paths``.
+    turn_command_written_paths: set[str] = field(default_factory=set, repr=False)
     # Workspace paths the user wrote in this chat, as the host detected them,
     # without a role. A path the model declares leaves this set.
     turn_host_read_paths: set[str] = field(default_factory=set, repr=False)
@@ -477,6 +466,8 @@ class TurnExecutionState:
     artifact_check_observations: list[dict[str, Any]] = field(default_factory=list)
     verification_tools: set[str] = field(default_factory=set)
     last_verification_passed: bool | None = None
+    # The edits that the last passed check has seen (verification_relevant_edit_generation).
+    last_passed_verification_generation: int | None = None
     last_verification_failure_snippet: str = ""
     last_verification_failure_category: str = ""
     failed_verification_command_snippets: dict[str, str] = field(default_factory=dict)
@@ -582,9 +573,30 @@ class TurnExecutionState:
             self.acceptance_contract, generation=self.verification_relevant_edit_generation
         )
 
+    def note_verification_passed(self) -> None:
+        self.last_verification_passed = True
+        self.last_passed_verification_generation = self.verification_relevant_edit_generation
+
+    def newest_edit_passed_verification(self) -> bool:
+        """Whether the last check passed, and ran after the last edit it is needed for."""
+        return (
+            self.last_verification_passed is True
+            and self.last_passed_verification_generation
+            == self.verification_relevant_edit_generation
+        )
+
     def note_material_edit(self) -> None:
         self.material_edit_count += 1
         self.material_edit_generation += 1
+
+    def nothing_to_verify(self) -> bool:
+        """Whether this turn left every file alone, but for a log or report that a command wrote.
+
+        A failed check is then what the turn found out, not something wrong with its work."""
+        return (
+            self.material_edit_tools <= _COMMAND_LIKE_MUTATION_TOOL_NAMES
+            and self.verification_relevant_edit_generation == self.turn_start_generation
+        )
 
     def record_diff_review(self) -> None:
         self.last_diff_review_generation = self.material_edit_generation
@@ -1233,6 +1245,7 @@ class TurnExecutionState:
             "last_verification_failure_category": self.last_verification_failure_category,
             "unresolved_observed_verification_failures": len(self.observed_verification_failures),
             "observed_failures_from_before": self.observed_failures_from_before,
+            "nothing_to_verify": self.nothing_to_verify(),
             "observed_programs_missing": sum(
                 failure.program_missing for failure in self.observed_verification_failures.values()
             ),
@@ -1242,6 +1255,7 @@ class TurnExecutionState:
             "failed_verification_commands": sorted(self.failed_verification_commands()),
             "verification_relevant_edit_generation": self.verification_relevant_edit_generation,
             "last_successful_verification_generation": self.last_successful_verification_generation,
+            "last_passed_verification_generation": self.last_passed_verification_generation,
             "verification_coverage_stale": self.verification_coverage_is_stale(),
             "verification_evidence_counts": dict(sorted(self.verification_evidence_counts.items())),
             "latest_verification_evidence_category": (self.latest_verification_evidence_category),
@@ -1290,25 +1304,8 @@ class TurnExecutionState:
         }
 
 
-def _successful_verification_claim_kind(final_text: str) -> str | None:
-    text = str(final_text or "")
-    for kind, pattern in (
-        ("tests", _TEST_SUCCESS_CLAIM_RE),
-        ("verification", _GENERIC_VERIFICATION_SUCCESS_CLAIM_RE),
-    ):
-        for match in pattern.finditer(text):
-            prefix = text[max(0, match.start() - 48) : match.start()]
-            if _NEGATED_CLAIM_PREFIX_RE.search(prefix):
-                continue
-            return kind
-    return None
-
-
-def _fresh_executed_evidence_for_claim(
-    state: TurnExecutionState,
-    *,
-    claim_kind: str,
-) -> list[dict[str, Any]]:
+def _fresh_test_runs(state: TurnExecutionState) -> list[dict[str, Any]]:
+    """The runs of tests that passed since the last edit."""
     required_generation = state.verification_relevant_edit_generation
     evidence: list[dict[str, Any]] = []
     for raw_item in state.executed_verification_evidence:
@@ -1330,11 +1327,10 @@ def _fresh_executed_evidence_for_claim(
         command = str(item.get("normalized_command") or "").strip()
         if not command:
             continue
-        if claim_kind == "tests":
-            analysis = analyze_verification_command(command, trusted=True)
-            family = str(analysis.command_family or "").casefold()
-            if "test" not in family and _TEST_EXECUTION_COMMAND_RE.search(command) is None:
-                continue
+        analysis = analyze_verification_command(command, trusted=True)
+        family = str(analysis.command_family or "").casefold()
+        if "test" not in family and _TEST_EXECUTION_COMMAND_RE.search(command) is None:
+            continue
         evidence.append(item)
     return evidence
 
@@ -1462,6 +1458,109 @@ def _extract_touched_repo_paths(
     if normalized_tool in _COMMAND_LIKE_MUTATION_TOOL_NAMES:
         return set(material_mutation_paths(touched, root=root))
     return touched
+
+
+_FILES_NAMED = 5
+
+
+def _note_on_files_to_name(
+    *,
+    root: Path,
+    state: TurnExecutionState,
+    tool_name: str,
+    arguments: dict[str, Any],
+    result: dict[str, Any],
+    touched_paths: set[str],
+) -> str:
+    """Ask for a word on files the person would not expect to be gone or changed.
+
+    Those are files that this step removed, and files that a command had made by itself and a file
+    tool then changed. Neither are Alysis's own, and a file that was moved is not gone.
+    """
+    state.turn_own_paths |= state.agent_created_paths
+    gone = {path for path in touched_paths if not os.path.lexists(root / path)}
+    changed: set[str] = set()
+    if tool_name in _COMMAND_LIKE_MUTATION_TOOL_NAMES:
+        moved = _files_the_run_moved(result)
+        made = _files_the_run_made(result)
+        _note_own_files_of_a_command(state, _command_text(arguments), made=made, moved=moved)
+        # Not what was there before: a formatter or a change of branch goes over sources, too.
+        written = state.turn_command_written_paths
+        written |= made - set(moved.values())
+        written |= {new for old, new in moved.items() if old in written}
+        gone -= moved.keys()
+        if len(gone) > _FILES_NAMED:
+            # A change of branch or a build's own clean-up, not single files that were removed.
+            gone = set()
+    else:
+        changed = (touched_paths & state.turn_command_written_paths) - state.turn_own_paths - gone
+        if tool_name == "fs_move" and gone & state.turn_own_paths:
+            state.turn_own_paths |= touched_paths
+        if tool_name != "fs_delete":
+            gone = set()
+    parts = [
+        f"{words} {', '.join(names[:_FILES_NAMED])}"
+        + (f" and {len(names) - _FILES_NAMED} more" if len(names) > _FILES_NAMED else "")
+        for words, names in (
+            ("you removed", sorted(gone - state.turn_own_paths)),
+            ("you changed by hand what a command wrote:", sorted(changed)),
+        )
+        if names
+    ]
+    return f"Say this in your answer: {'; '.join(parts)}." if parts else ""
+
+
+def _command_text(arguments: dict[str, Any]) -> str:
+    commands = arguments.get("commands")
+    return "\n".join(
+        str(item)
+        for item in (arguments.get("cmd"), *(commands if isinstance(commands, list) else ()))
+        if item
+    )
+
+
+def _note_own_files_of_a_command(
+    state: TurnExecutionState, command: str, *, made: set[str], moved: dict[str, str]
+) -> None:
+    """Tell files Alysis made on purpose from those that a command of the project leaves.
+
+    A command that names the file it makes, or that runs a file of Alysis's own, made it for
+    Alysis. What a check or a build writes by itself is the project's.
+    """
+    text = unicodedata.normalize("NFC", command)
+
+    def named(path: str) -> bool:
+        name = unicodedata.normalize("NFC", PurePosixPath(path).name)
+        # A pattern is made for each name, so only for one that is there at all.
+        return name in text and (
+            re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-])", text) is not None
+        )
+
+    if any(named(path) for path in state.turn_own_paths):
+        state.turn_own_paths |= made - set(moved.values())
+    else:
+        state.turn_own_paths |= {path for path in made - set(moved.values()) if named(path)}
+    state.turn_own_paths |= {new for old, new in moved.items() if old in state.turn_own_paths}
+
+
+def _files_the_run_moved(result: dict[str, Any]) -> dict[str, str]:
+    """Where a command moved files that were there before it, by their old paths."""
+    classified = result.get("mutation_path_classifications")
+    return {
+        str(item.get("path")): str(item["moved_to"])
+        for item in (classified if isinstance(classified, list) else [])
+        if isinstance(item, dict) and item.get("moved_to")
+    }
+
+
+def _files_the_run_made(result: dict[str, Any]) -> set[str]:
+    """The files a command wrote that were not there before it. It can't have checked them."""
+    classified = result.get("mutation_path_classifications")
+    return {
+        str(item.get("path"))
+        for item in (classified if isinstance(classified, list) else [])
+        if isinstance(item, dict) and item.get("existed_before") is False
+    }
 
 
 def _run_changed_checked_files(result: dict[str, Any]) -> bool:
@@ -1926,15 +2025,18 @@ def _retire_rewritten_probes(
 
 
 def _tests_started(root: Path, command: str, working_directory: object) -> _TestsStarted | None:
-    shape = _parse_verification_command_shape(command)
-    if shape is None or not isinstance(working_directory, str):
+    if not isinstance(working_directory, str) or not command.strip():
         return None
+    # A runner whose options aren't known starts the same tests with the very same words.
+    shape = _parse_verification_command_shape(command) or VerificationCommandShape(
+        family=command.strip(), args=(), options=(), positionals=()
+    )
     analysis = analyze_verification_command(command, trusted=True, workspace_root=root)
     try:
         directory = (root / working_directory / (analysis.cd_target or ".")).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
-    return _TestsStarted(shape, directory)
+    return _TestsStarted(shape, directory, analysis.primary_command)
 
 
 def _no_test_ran(tool_name: str, item: dict[str, Any]) -> bool:
@@ -1954,7 +2056,9 @@ def _retire_unstarted_tests(state: TurnExecutionState, passed: _TestsStarted | N
     """Retire failures in which no test ran, once the same tests ran and passed.
 
     A runner started another way finds the program where the first one didn't. The first start
-    says nothing about the tests then. One in which a test failed keeps needing its own pass.
+    says nothing about the tests then. Nor does one that the sandbox kept from a local port, which
+    passes only with that access, but other tests may have failed beside it: there the very same
+    command has to pass. Any other run in which a test failed keeps needing its own pass.
     """
     if passed is None:
         return False
@@ -1964,6 +2068,7 @@ def _retire_unstarted_tests(state: TurnExecutionState, passed: _TestsStarted | N
         if (unstarted := failure.unstarted_tests) is not None
         and unstarted.directory == passed.directory
         and _verification_command_shapes_match(observed=passed.shape, expected=unstarted.shape)
+        and (not failure.tests_may_have_failed or unstarted.words == passed.words)
     ]
     for key in replaced:
         del state.observed_verification_failures[key]
@@ -2138,9 +2243,11 @@ def _record_observed_verification_outcomes(
                 broke_itself=_broke_in_its_own_lines(_verification_output_text(item)),
                 unstarted_tests=(
                     _tests_started(root, command, cwd)
-                    if key is not None and _no_test_ran(tool_name, item)
+                    if key is not None
+                    and (_no_test_ran(tool_name, item) or item.get("local_port_refused") is True)
                     else None
                 ),
+                tests_may_have_failed=not _no_test_ran(tool_name, item),
             )
     # No execution/exit observation is not a failed execution. It also cannot
     # retire an older failure or establish a passing attempt.
@@ -3066,6 +3173,17 @@ def _record_tool_effect(
     material_edit = normalized_tool in _MATERIAL_EDIT_TOOL_NAMES or (
         normalized_tool == "document_operation" and bool(touched_paths)
     )
+    if status != "failed" and (
+        note := _note_on_files_to_name(
+            root=root,
+            state=state,
+            tool_name=normalized_tool,
+            arguments=arguments,
+            result=result,
+            touched_paths=touched_paths,
+        )
+    ):
+        result["name_in_your_answer"] = note
     # Reproduction-first guardrail (step 5): the reproduction is only evidence
     # while it stays the one that failed before the fix. Editing a recorded
     # artifact once product code has already changed is recorded and surfaced.
@@ -3136,6 +3254,10 @@ def _record_tool_effect(
         # separately executed host/user verification contract, pass or fail.
         return
 
+    # A new log or report leaves the check's own result as it is. New code still needs a check.
+    changed_paths = touched_paths - {
+        path for path in _files_the_run_made(result) if not _paths_require_verification({path})
+    }
     verification_attempt = False
     evidence_records: list[VerificationEvidence] = []
     evidence_observations: list[_ObservedVerificationEvidence] = []
@@ -3145,13 +3267,15 @@ def _record_tool_effect(
         reason="not_checked",
     )
     if normalized_tool == "verify_run":
-        verification_attempt = True
+        # One that was given nothing it could run says nothing about the work, so it is no failed
+        # check that a later one would have to make good.
+        verification_attempt = result.get("command_results") != []
         evidence_observations = _verify_run_evidence_observations(
             result=result,
             known_verification_commands=known_verification_commands,
             required_verification_commands=state.expected_verification_commands,
             verification_authoritative=verification_authoritative,
-            material_touched_paths=touched_paths,
+            material_touched_paths=changed_paths,
             root=root,
             evidence_v2=evidence_v2,
             acceptance_contract=state.acceptance_contract,
@@ -3166,7 +3290,7 @@ def _record_tool_effect(
             result=result,
             known_verification_commands=known_verification_commands,
             verification_authoritative=verification_authoritative,
-            material_touched_paths=touched_paths | external_command_paths,
+            material_touched_paths=changed_paths | external_command_paths,
             evidence_v2=evidence_v2,
         )
         evidence_records = [evidence]
@@ -3205,6 +3329,13 @@ def _record_tool_effect(
         evidence_allowed=evidence.allowed_to_satisfy_contract,
         generation=state.verification_relevant_edit_generation,
         task_id=state.acceptance_contract.task_id if state.acceptance_contract else None,
+        changed_checked_files=bool(
+            _verification_relevant_material_paths(
+                changed_paths,
+                root=root,
+                contract=state.acceptance_contract,
+            )
+        ),
     )
     # Baseline-first regression protocol (step 3): capture parsed per-test
     # outcomes for baseline/attribution. Runs for every executed test-runner
@@ -3280,7 +3411,10 @@ def _record_tool_effect(
     # that executed can itself return 126/127. A successful later attempt can
     # establish a newer verdict; retain individual accepted observations for audit.
     if not preserve_prior_verification_outcome:
-        state.last_verification_passed = bool(attempt_physically_passed and any_allowed_evidence)
+        if attempt_physically_passed and any_allowed_evidence:
+            state.note_verification_passed()
+        else:
+            state.last_verification_passed = False
     for observation in evidence_observations:
         record = observation.evidence
         observed_exit_code = observation.observed_exit_code
@@ -3408,7 +3542,7 @@ def _record_tool_effect(
     if (
         (
             resolved_observed_failure
-            or (preserve_prior_verification_outcome and state.last_verification_passed is not True)
+            or (preserve_prior_verification_outcome and not state.newest_edit_passed_verification())
         )
         and attempt_physically_passed
         and complete_execution_observations
@@ -3422,7 +3556,7 @@ def _record_tool_effect(
         # a wider command. With no outstanding failure it can supersede an
         # inconclusive/non-executing attempt; missing/stale coverage is checked
         # independently.
-        state.last_verification_passed = True
+        state.note_verification_passed()
         state.last_verification_attempt_was_test_run = _verification_attempt_executed_test_runner(
             tool_name=normalized_tool, arguments=arguments, result=result
         )
@@ -3482,7 +3616,7 @@ def _completion_gate_blocker_allows_final(
         return True
     if state.verification_attempt_count <= 0:
         return False
-    if state.last_verification_passed is True:
+    if state.newest_edit_passed_verification():
         return True
     return state.last_verification_failure_category == FailureCategory.INFRA_UNAVAILABLE.value
 

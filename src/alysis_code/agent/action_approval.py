@@ -9,6 +9,7 @@ from typing import Any
 
 from ..approval_scope import SCOPE_EXACT_FILE_SET, exact_file_set_scope
 from ..command_deletes import CommandDeletes, command_deletes, files_deleted
+from ..config import ConfigError
 from ..shell_command_lexer import ShellDialect
 from ..surface import ApprovalDecision, ApprovalRequest, StandingApproval
 from ..surface.approval_text import approval_review_line
@@ -185,9 +186,13 @@ def decide_action_approval(
         except Exception:  # noqa: BLE001 - preserve the existing fail-closed policy boundary
             standing = StandingApproval("deny", "the permission rules could not be read")
     if standing is not None and standing.outcome == "deny":
+        if standing.settled:
+            raise ConfigError(standing.reason)
         return ApprovalDecision(allow=False, status="denied_by_policy")
     if mode == "fullaccess" and request.metadata.get("always_ask_person") is not True:
         return ApprovalDecision(allow=True, status="allowed_by_mode")
+    if standing is not None and standing.outcome == "allow" and standing.settled:
+        return ApprovalDecision(allow=True, status="allowed_by_policy")
     if not requires_authorization and not any(
         request.metadata.get(flag)
         for flag in (

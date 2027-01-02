@@ -51,4 +51,7 @@ def hook_approval_refusal(
         return None
     if decision.status == "expired":
         return f"a hook asked for approval, and nobody answered in time{detail}"
+    if (decision.status or "").startswith("cancelled:"):
+        # The stop closed the card. Kept as a no, it would turn the next message against the step.
+        return f"a hook asked for approval, and the turn was stopped before anyone answered{detail}"
     return f"a hook asked for approval, and the person said no{detail}"

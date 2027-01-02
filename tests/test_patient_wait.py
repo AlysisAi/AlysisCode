@@ -152,14 +152,15 @@ def test_a_slow_program_is_waited_for_and_a_stuck_one_is_not(monkeypatch, nested
     child = _spawn(program(_STUCK))
     started = time.monotonic()
     try:
-        with patiently(limit), pytest.raises(PatientTimeout, match="no progress") as caught:
+        with patiently(limit), pytest.raises(PatientTimeout, match="no progress"):
             communicate_until_cancelled(child, timeout=60, cancel_check=lambda: False)
     finally:
         for process in (*psutil.Process(child.pid).children(recursive=True), child):
             process.kill()
-        child.communicate(timeout=10)
+        # On Windows the error itself holds no output: it comes with the end of the program.
+        out, _ = child.communicate(timeout=10)
     assert time.monotonic() - started < 30
-    assert caught.value.output.strip() == b"started"
+    assert out.strip() == b"started"
 
 
 def test_without_a_patient_limit_a_command_keeps_its_own_timeout():
@@ -228,8 +229,43 @@ def test_work_is_measured_for_the_whole_tree():
         while (work := process_tree_work(child.pid)).cpu_s < 0.3:
             assert time.monotonic() < deadline
             time.sleep(0.1)
-        assert len(work.processes) == 2
+        # On Windows the python.exe of a virtual environment is one process more, which starts it.
+        tree = [child.pid, *(process.pid for process in psutil.Process(child.pid).children(True))]
+        assert len(work.processes) == len(tree) >= 2
     finally:
         for process in (*psutil.Process(child.pid).children(recursive=True), child):
             process.kill()
         child.communicate(timeout=10)
+
+
+def test_a_program_gets_all_of_a_long_input_however_late_it_takes_it():
+    # More than a pipe holds, and taken long after the first look at Stop.
+    program = (
+        "import sys, time; time.sleep(1); data = sys.stdin.buffer.read(); "
+        "sys.stdout.buffer.write(data[::-1])"
+    )
+    sent = bytes(range(256)) * 8_000
+
+    done = run_patiently([sys.executable, "-c", program], limit=PatientLimit(10, 60), input=sent)
+
+    assert (done.returncode, done.stdout) == (0, sent[::-1])
+
+
+def test_a_program_that_is_stopped_at_the_first_look_gets_no_input():
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; print(sys.stdin.read())"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    with pytest.raises(CommandCancelledError):
+        communicate_until_cancelled(child, timeout=60, cancel_check=lambda: True, input=b"do this")
+    received, _ = child.communicate(timeout=60)
+    assert received.strip() == b""
+
+
+def test_a_program_that_ends_without_taking_its_input_is_no_failure():
+    done = run_patiently(
+        [sys.executable, "-c", "print('done')"], limit=PatientLimit(10, 60), input=b"x" * 2_000_000
+    )
+
+    assert (done.returncode, done.stdout.strip()) == (0, b"done")

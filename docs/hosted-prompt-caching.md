@@ -15,6 +15,12 @@ For Sonnet, five-minute writes cost 1.25 times ordinary input and reads cost
 credits. Output tokens keep their normal price. See
 [Anthropic's prompt-caching documentation](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
 
+On OpenAI's GPT-5.6 and GPT-6 models, Luna included, a tool that is found during a
+chat joins the conversation where it was found. The tool list before the
+conversation stays as it was, so the provider can still read the whole chat from
+its cache. A connection that refuses this gets every tool in the list again, from
+the same request on.
+
 ## Existing configurations
 
 The updated client migrates an Alysis hosted configuration from the old Manual

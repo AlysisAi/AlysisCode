@@ -471,6 +471,7 @@ def _resolve_startup_workspace_binding(
     interactive: bool,
     create_if_missing: bool = False,
     allow_broad_workspace: bool = False,
+    chosen_folder: bool = False,
     source: str = "explicit_path",
     action: str = WorkspaceAction.CHAT,
 ) -> WorkspaceBinding:
@@ -515,6 +516,7 @@ def _resolve_startup_workspace_binding(
         interactive=interactive,
         create_if_missing=create_if_missing,
         allow_broad_workspace=allow_broad_workspace,
+        chosen_folder=chosen_folder,
         source=source,
         action=action,
         console=console,

@@ -11,11 +11,9 @@ import hashlib
 import json
 import posixpath
 import re
-import unicodedata
 from copy import deepcopy
-from difflib import SequenceMatcher
 from io import BytesIO
-from itertools import accumulate, pairwise
+from itertools import pairwise
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
 
@@ -30,15 +28,24 @@ from docx.text.run import Run
 from lxml import etree
 
 from ..unicode_text import words_as_stored
-from . import charts, text_format, word_leftovers, word_structure, word_tracking
+from . import (
+    charts,
+    mixed_looks,
+    text_format,
+    themes,
+    word_leftovers,
+    word_structure,
+    word_tracking,
+)
 from .column_widths import column_widths
 from .digests import require_digest, shown_digest
-from .everywhere import places_as_seen, whole_matches
+from .everywhere import changed_words, places_as_seen, whole_matches
 from .numeric_columns import number_columns
 from .pictures import image_bytes
 from .source_links import source_url
 from .text_direction import right_to_left
 from .word_links import HYPERLINK_REL, paragraph_sources
+from .word_looks import Looks
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 MC = "http://schemas.openxmlformats.org/markup-compatibility/2006"
@@ -141,8 +148,6 @@ GUIDE = {
 }
 
 
-#: This many words that stay between two changed places make them two changes.
-_WORDS_BETWEEN_CHANGES = 3
 # What follows the direction in a paragraph's settings; Word's format has a fixed order.
 _AFTER_DIRECTION = [
     f"w:{name}"
@@ -436,11 +441,28 @@ def _link_targets(parts: dict) -> dict[str, str]:
     }
 
 
+def _looks(parts: dict, link_targets: dict[str, str]) -> Looks:
+    styles = parts.get("word/styles.xml")
+    rels = parts.get("word/_rels/document.xml.rels")
+    theme = next(
+        (
+            parts.get(
+                posixpath.normpath(posixpath.join("/word", rel.get("Target") or "")).lstrip("/")
+            )
+            for rel in (_xml(rels) if rels else ())
+            if (rel.get("Type") or "").endswith("/theme")
+        ),
+        None,
+    )
+    return Looks(_xml(styles) if styles else None, link_targets, themes.read(theme))
+
+
 def _metadata(data: bytes, parts: dict | None = None) -> dict:
     parts = _parts(data) if parts is None else parts
     root = _xml(parts[DOC_PART])
     restriction = _document_edit_restriction(parts)
     targets = _link_targets(parts)
+    looks = _looks(parts, targets)
     records = []
     characters = 0
     url_characters = 0
@@ -460,9 +482,13 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
         if characters + url_characters > MAX_CHARACTERS:
             raise ValueError("DOCX main-body text exceeds 1000000 characters")
         reason = restriction
+        stands_out = []
         if reason is None:
             try:
-                _text_nodes(paragraph)
+                nodes = _text_nodes(paragraph)
+                own = (node.getparent().find(qn("w:rPr")) for node, _ in nodes if node is not None)
+                if len({b"" if one is None else etree.tostring(one) for one in own}) > 1:
+                    stands_out = mixed_looks.standing_out(looks.pieces(paragraph, nodes))
             except ValueError as error:
                 reason = str(error)
         records.append(
@@ -482,6 +508,7 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
                 **({"in_table": place} if (place := places.cell(paragraph)) else {}),
                 **({"page_break": True} if word_structure.breaks_page(paragraph) else {}),
                 **({"links": links} if links else {}),
+                **({"stands_out": stands_out} if stands_out else {}),
             }
         )
     warnings = [
@@ -502,6 +529,15 @@ def _metadata(data: bytes, parts: dict | None = None) -> dict:
     return {
         "format": "docx",
         "source_sha256": _digest(data),
+        **(
+            {
+                "looks": "stands_out names the words of a paragraph that look different from its "
+                "rest. A replacement gives all of its words one look: replace the text before, in "
+                "and after them in separate edits, or give the look back with format."
+            }
+            if any("stands_out" in record for record in records)
+            else {}
+        ),
         "paragraphs": records,
         "paragraph_count": len(records),
         "table_count": len(root.xpath("/w:document/w:body//w:tbl", namespaces=NS)),
@@ -1180,52 +1216,6 @@ def _split_run(child) -> None:
     run.addnext(rest)
 
 
-def _changed_words(old: str, new: str) -> list[tuple[int, int, str]]:
-    """The stretches of the old text that change, each with its new words. Writing only these
-    leaves the looks, links and notes in the rest alone, and records no more than what changed."""
-
-    def words(text: str) -> list[str]:
-        parts = [""]
-        for char in text:
-            # Letters, marks and digits make a word; anything else stands alone.
-            joins = unicodedata.category(char)[0] in "LMN"
-            if joins and unicodedata.category(parts[-1][-1:] or " ")[0] in "LMN":
-                parts[-1] += char
-            else:
-                parts.append(char)
-        return parts[1:]
-
-    before, after = words(old), words(new)
-    blocks = SequenceMatcher(None, before, after).get_matching_blocks()
-    kept = [
-        (a, b, size)
-        for a, b, size in blocks
-        # A few words alike in the middle of new ones are no reason to part the change in two.
-        if not size
-        or (a == 0 and b == 0)
-        or (a + size == len(before) and b + size == len(after))
-        or len("".join(before[a : a + size]).split()) >= _WORDS_BETWEEN_CHANGES
-    ]
-    changes = []
-    old_at = new_at = 0
-    for a, b, size in kept:
-        if a > old_at or b > new_at:
-            first, last, new_first, new_last = old_at, a, new_at, b
-            if first == last:
-                # Words are only added. They take the look of the word before them, or of the next.
-                while first and not "".join(before[first:last]).strip():
-                    first, new_first = first - 1, new_first - 1
-                while last < len(before) and not "".join(before[first:last]).strip():
-                    last, new_last = last + 1, new_last + 1
-            changes.append((first, last, new_first, new_last))
-        old_at, new_at = a + size, b + size
-    places = [0, *accumulate(len(word) for word in before)]
-    return [
-        (places[first], places[last], "".join(after[new_first:new_last]))
-        for first, last, new_first, new_last in changes
-    ]
-
-
 def _replace_text(paragraph, start: int, end: int, replacement: str, tracker=None) -> None:
     """Write other words in place of a stretch; they take the look of the stretch's beginning."""
     position = 0
@@ -1460,6 +1450,8 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
     changed = list(chosen)
     expected_texts = {}
     links_kept = []
+    looks_lost = []
+    looks = _looks(before, link_targets)
     for locator, (index, original, stretches) in chosen.items():
         links = paragraph_sources(paragraphs[index], link_targets)[1]
         whole = [style for *_, style, is_whole in stretches if is_whole]
@@ -1477,21 +1469,35 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
                     "final text"
                 )
         text = original
+        pieces = (
+            looks.pieces(paragraphs[index], _text_nodes(paragraphs[index]))
+            if any(replacement for _, _, replacement, *_ in parts)
+            else []
+        )
+        gone = []
         for start, end, replacement, style, _ in reversed(parts):
             if replacement is None:
                 _format_text(paragraphs[index], style, start, end, tracker=tracker)
                 continue
-            for first, last, words in reversed(_changed_words(text[start:end], replacement)):
-                _replace_text(paragraphs[index], start + first, start + last, words, tracker)
+            changes = [
+                (start + first, start + last, words)
+                for first, last, words in changed_words(text[start:end], replacement)
+            ]
+            for first, last, words in reversed(changes):
+                _replace_text(paragraphs[index], first, last, words, tracker)
+            gone = mixed_looks.lost(pieces, changes, chosen={*style, *(whole and whole[0])}) + gone
             if style and replacement:
                 _format_text(
                     paragraphs[index], style, start, start + len(replacement), tracker=tracker
                 )
             text = text[:start] + replacement + text[end:]
+        looks_lost += [{"locator": locator, **place} for place in gone]
+        still_there = {ref.url for ref in paragraph_sources(paragraphs[index], link_targets)[1]}
         links_kept += [
             {"locator": locator, "replaced": original[ref.start : ref.end], "url": ref.url}
             for ref in links
-            if any(
+            if ref.url in still_there
+            and any(
                 replacement is not None and ref.start < end and start < ref.end
                 for start, end, replacement, *_ in parts
             )
@@ -1562,6 +1568,7 @@ def edit(source: Path, spec: dict, output: Path, workspace: Path) -> dict:
         "operation": "edit",
         "input_sha256": _digest(data),
         "output_sha256": result["source_sha256"],
+        **mixed_looks.report(looks_lost),
         "preservation": {
             "changed_paragraphs": changed,
             **({"replaced_everywhere": replaced} if replaced else {}),

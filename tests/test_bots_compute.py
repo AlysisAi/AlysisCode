@@ -32,9 +32,11 @@ class AzureWire:
         self.exec_reply = {"exitCode": 0, "stdout": "Ω 日本語", "stderr": ""}
         self.exec_raw = None
         self.drop = False
+        self.gone = False
         self.list_reply = {"value": []}
         # As Azure answers for a computer made before inspection was turned off.
         self.egress = {"defaultAction": "Allow", "trafficInspection": "Full", "hostRules": []}
+        self.lifecycle = None
         self.provider = AzureComputers(
             subscription=str(uuid4()),
             resource_group="test-rg",
@@ -51,6 +53,7 @@ class AzureWire:
             "state": self.state,
             "labels": self.labels,
             "egressPolicy": self.egress,
+            "lifecycle": self.lifecycle,
         }
 
     def handle(self, request):
@@ -67,6 +70,11 @@ class AzureWire:
         if request.url.path.endswith("/stop"):
             self.state = "Stopping"
             return httpx.Response(204)
+        if request.url.path.endswith("/lifecycle"):
+            import json
+
+            self.lifecycle = json.loads(request.content)
+            return httpx.Response(200, json=self.lifecycle)
         if request.url.path.endswith("/egresspolicy"):
             import json
 
@@ -90,6 +98,8 @@ class AzureWire:
             return httpx.Response(200, json=self.detail())
         if request.url.path.endswith("/sandboxes"):
             return httpx.Response(200, json=self.list_reply)
+        if self.gone:
+            return httpx.Response(404, json={})
         return httpx.Response(200, json=self.detail())
 
 
@@ -279,12 +289,62 @@ def test_accepted_transition_does_not_mean_completed(operation, initial, raw):
     assert result == ComputerStatus("transitioning", raw)
 
 
+@pytest.mark.parametrize("operation", ["start", "stop"])
+def test_a_computer_that_is_gone_is_answered_as_gone_and_nothing_is_dispatched(operation):
+    wire = AzureWire()
+    wire.gone = True
+    assert getattr(wire.provider, operation)(wire.ref) == ComputerStatus("missing", "missing")
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
+def test_a_state_the_caller_has_just_read_is_not_read_again_before_a_start():
+    wire = AzureWire()
+    wire.state = "Stopped"
+    observed = wire.provider.status(wire.ref)
+    wire.requests.clear()
+    assert wire.provider.start(wire.ref, observed=observed).raw_state == "Resuming"
+    assert [(r.method, r.url.path.rsplit("/", 1)[1]) for r in wire.requests] == [
+        ("POST", "resume"),
+        ("GET", wire.id),
+    ]
+    # What it was seen to be still decides: one that runs is not woken, one that is changing state is refused.
+    wire.requests.clear()
+    running = ComputerStatus("running", "Running")
+    assert wire.provider.start(wire.ref, observed=running) == running
+    with pytest.raises(ComputeError):
+        wire.provider.start(wire.ref, observed=ComputerStatus("transitioning", "Stopping"))
+    assert wire.requests == []
+
+
+@pytest.mark.parametrize("mode", ["Memory", "Disk", None])
+def test_a_stop_tells_azure_how_the_computer_is_to_sleep_when_its_caller_says(mode):
+    import json
+
+    wire = AzureWire()
+    named = {"mode": mode} if mode else {}
+    assert wire.provider.stop(wire.ref, **named).raw_state == "Stopping"
+    [stop] = [r for r in wire.requests if r.method == "POST"]
+    assert stop.url.path.endswith("/stop")
+    # Without one, the request is as it always was: no body, and Azure chooses.
+    assert (json.loads(stop.content) if stop.content else None) == (named or None)
+
+
 def test_stopped_computer_does_not_resume_implicitly_for_command():
     wire = AzureWire()
     wire.state = "Stopped"
     with pytest.raises(ComputeError, match="explicitly"):
         wire.provider.run(wire.ref, ["true"])
     assert all(r.method == "GET" for r in wire.requests)
+
+
+def test_a_computer_its_caller_knows_to_run_is_not_asked_before_a_command():
+    wire = AzureWire()
+    assert wire.provider.run(wire.ref, ["true"], running=True).exit_code == 0
+    assert [r.method for r in wire.requests] == ["POST"]
+    # Anyone else's command still asks first.
+    wire.requests.clear()
+    wire.provider.run(wire.ref, ["true"])
+    assert [r.method for r in wire.requests] == ["GET", "POST"]
 
 
 def test_unknown_lifecycle_never_reports_ready_or_dispatches():
@@ -505,6 +565,37 @@ def test_an_egress_policy_azure_does_not_state_is_never_guessed():
     wire.egress = None
     with pytest.raises(ComputeError, match="reaches the internet"):
         wire.provider.keep_current_egress(wire.ref)
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
+def test_a_computer_takes_up_another_idle_time_in_place_once():
+    import json
+
+    wire = AzureWire()
+    delete = {"enabled": False, "deleteIntervalInSeconds": 86400}
+    suspend = {"enabled": True, "interval": 180, "mode": "Memory"}
+    wire.lifecycle = {"autoSuspendPolicy": suspend, "autoDeletePolicy": delete}
+    assert wire.provider.keep_current_idle(wire.ref, 120) is True
+    (change,) = [r for r in wire.requests if r.method == "POST"]
+    assert change.url.path == f"{wire.provider._path}/{wire.id}/lifecycle"
+    # Azure is told all of it again, so nothing else about it changes.
+    assert json.loads(change.content) == {
+        "autoSuspendPolicy": {**suspend, "interval": 120},
+        "autoDeletePolicy": delete,
+    }
+    assert wire.state == "Running" and not any(r.method in ("PUT", "DELETE") for r in wire.requests)
+
+    wire.requests.clear()
+    assert wire.provider.keep_current_idle(wire.ref, 120) is False
+    assert [r.method for r in wire.requests] == ["GET"]
+
+
+@pytest.mark.parametrize("stated", [None, {}, {"autoSuspendPolicy": {"enabled": False}}])
+def test_an_idle_time_azure_does_not_state_is_never_guessed(stated):
+    wire = AzureWire()
+    wire.lifecycle = stated
+    with pytest.raises(ComputeError, match="when this computer sleeps"):
+        wire.provider.keep_current_idle(wire.ref, 120)
     assert [r.method for r in wire.requests] == ["GET"]
 
 

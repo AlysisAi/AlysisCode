@@ -13,9 +13,8 @@ from alysis_code.agent.verification import _verification_evidence_observation
 from alysis_code.agent_loop import (
     TurnExecutionState,
     VerificationEvidenceCategory,
-    _fresh_executed_evidence_for_claim,
+    _fresh_test_runs,
     _shell_command_is_verification_attempt,
-    _successful_verification_claim_kind,
     classify_verification_evidence,
 )
 
@@ -416,8 +415,7 @@ def test_successful_test_claim_accepts_fresh_observed_execution_evidence() -> No
         observed_output=True,
     )
 
-    assert _successful_verification_claim_kind("All tests passed.") == "tests"
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="tests")
+    assert _fresh_test_runs(state)
 
 
 @pytest.mark.parametrize(
@@ -426,7 +424,7 @@ def test_successful_test_claim_accepts_fresh_observed_execution_evidence() -> No
         (
             "shell_run",
             {
-                "effective_cmd": "python check.py",
+                "effective_cmd": "python tests/runtests.py",
                 "exit_code": 0,
                 "stdout": "",
                 "stderr": "",
@@ -438,8 +436,8 @@ def test_successful_test_claim_accepts_fresh_observed_execution_evidence() -> No
                 "status": "passed",
                 "command_results": [
                     {
-                        "command": "python check.py",
-                        "effective_command": "python check.py",
+                        "command": "python tests/runtests.py",
+                        "effective_command": "python tests/runtests.py",
                         "exit_code": 0,
                         "real_execution": True,
                         "output_preview": "",
@@ -455,8 +453,8 @@ def test_silent_successful_execution_has_observed_output_capture(
     result: dict[str, object],
 ) -> None:
     evidence = classify_verification_evidence(
-        "python check.py",
-        known_verification_commands=["python check.py"],
+        "python tests/runtests.py",
+        known_verification_commands=["python tests/runtests.py"],
         authoritative=True,
         exit_code=0,
         output="",
@@ -477,7 +475,7 @@ def test_silent_successful_execution_has_observed_output_capture(
         observed_exit_code=observation[0],
         observed_output=observation[1],
     )
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="verification")
+    assert _fresh_test_runs(state)
 
 
 @pytest.mark.parametrize(
@@ -532,7 +530,7 @@ def test_successful_test_claim_rejects_stale_or_unobserved_execution_evidence() 
     )
     state.note_verification_relevant_edit()
 
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="tests") == []
+    assert _fresh_test_runs(state) == []
 
     state.record_verification_evidence(
         evidence,
@@ -540,17 +538,28 @@ def test_successful_test_claim_rejects_stale_or_unobserved_execution_evidence() 
         observed_exit_code=0,
         observed_output=False,
     )
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="tests") == []
+    assert _fresh_test_runs(state) == []
 
 
-def test_claim_detector_ignores_truthful_non_execution_reports() -> None:
-    assert _successful_verification_claim_kind("I verified the behavior.") == "verification"
-    assert _successful_verification_claim_kind("I did not run tests.") is None
-    assert (
-        _successful_verification_claim_kind("Tests could not run; verification impossible.") is None
+def test_a_passed_check_that_is_no_test_run_doesnt_stand_for_the_tests() -> None:
+    """With only a lint run behind it, "all tests passed" went out unread."""
+    state = TurnExecutionState(execution_requested=True)
+    state.note_verification_relevant_edit()
+    command = "ruff check ."
+    evidence = classify_verification_evidence(
+        command,
+        known_verification_commands=[command],
+        authoritative=True,
+        exit_code=0,
+        output="All checks passed!\n",
+        real_execution=True,
     )
-    assert _successful_verification_claim_kind("The change was not verified.") is None
-    assert _successful_verification_claim_kind("No tests passed because collection failed.") is None
+    state.record_verification_evidence(
+        evidence, accepted=True, observed_exit_code=0, observed_output=True
+    )
+
+    assert state.executed_verification_evidence[-1]["accepted"] is True
+    assert _fresh_test_runs(state) == []
 
 
 def test_test_claim_accepts_repo_specific_test_runner_execution() -> None:
@@ -568,9 +577,7 @@ def test_test_claim_accepts_repo_specific_test_runner_execution() -> None:
         observed_output=True,
     )
 
-    claim = "Tests: python tests/runtests.py migrations.test_loader (passed)."
-    assert _successful_verification_claim_kind(claim) == "tests"
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="tests")
+    assert _fresh_test_runs(state)
 
 
 @pytest.mark.parametrize(

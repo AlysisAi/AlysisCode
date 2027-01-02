@@ -18,6 +18,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 
 WS_GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 64 * 1024
@@ -323,7 +324,11 @@ class RfbClient:
         if copied and keysym in PASTE_KEYS and set(self.modifiers) <= CONTROLS and self.modifiers:
             if len(copied) <= MAX_PASTE_CHARS:
                 events.extend(
-                    {"kind": "text", "text": copied[start : start + PASTE_CHARS]}
+                    {
+                        "kind": "text",
+                        "text": copied[start : start + PASTE_CHARS],
+                        **({"rest": True} if start else {}),
+                    }
                     for start in range(0, len(copied), PASTE_CHARS)
                 )
             return
@@ -347,57 +352,107 @@ class RfbClient:
 
 
 class InputQueue:
-    """The person's input, in order, on one thread. A pointer move waiting behind another move
-    with the same buttons replaces it, and such moves go at most every ``POINTER_INTERVAL``;
-    presses, releases, keys and scrolls are never dropped while there is room. Key presses that
-    wait together go as one event (a text sent as keys, or typing faster than the computer
-    answers), in their order."""
+    """The person's input, in order, on one thread, and all of it. A pointer move waiting behind
+    another move replaces it, and moves go at most every ``POINTER_INTERVAL``; a press or a release
+    keeps the place it was made at. Key presses that wait together go as one event (a text sent as
+    keys, or typing faster than the computer answers), in their order. When ``LIMIT`` events wait,
+    ``put`` waits for room, so a viewer that sends faster than the computer takes it is read no
+    faster than that. ``send`` answers False for a pasted text that nothing took: the rest of that
+    same text (``rest``) is then left out, so it never lands with a part missing."""
 
     LIMIT = 512
 
-    def __init__(self, send: Callable[[dict], None], *, clock=time.monotonic):
+    def __init__(
+        self,
+        send: Callable[[dict], bool | None],
+        *,
+        clock=time.monotonic,
+        lost: Callable[[], None] | None = None,
+    ):
         self._send = send
         self._clock = clock
+        self._lost = lost
         self._items: deque = deque()
         self._ready = threading.Condition()
         self._closed = False
+        self._takes = True
+        self._sending = False
+        self._paste_ignored = False
         self._buttons = 0
         self._last_move = float("-inf")
+        # The buttons of the newest pointer event put here, and whether that event only moved.
+        self._put_buttons = 0
+        self._put_moved = False
         self._thread = threading.Thread(target=self._run, name="owl-computer-input", daemon=True)
         self._thread.start()
 
     def put(self, event: dict) -> None:
         with self._ready:
-            if self._closed or len(self._items) >= self.LIMIT:
-                return
-            last = self._items[-1] if self._items else None
-            if (
-                event["kind"] == "pointer"
-                and last is not None
-                and last["kind"] == "pointer"
-                and last["buttons"] == event["buttons"]
-            ):
-                self._items[-1] = event
-            elif (
-                event["kind"] == "key"
-                and last is not None
-                and last["kind"] in {"key", "presses"}
-                and len(last.get("presses", ())) < RUN_OF_PRESSES
-            ):
-                before = last["presses"] if last["kind"] == "presses" else [last["keys"]]
-                self._items[-1] = {"kind": "presses", "presses": [*before, event["keys"]]}
-            else:
-                self._items.append(event)
-            self._ready.notify()
+            moved = event["kind"] == "pointer" and event["buttons"] == self._put_buttons
+            while self._takes and not self._closed and not self._joined(event, moved):
+                if len(self._items) < self.LIMIT:
+                    self._items.append(event)
+                    break
+                self._ready.wait()
+            if event["kind"] == "pointer":
+                self._put_buttons, self._put_moved = event["buttons"], moved
+            self._ready.notify_all()
+
+    def _joined(self, event: dict, moved: bool) -> bool:
+        """Whether ``event`` went into the last one that waits."""
+        last = self._items[-1] if self._items else None
+        if last is None:
+            return False
+        if moved and last["kind"] == "pointer" and self._put_moved:
+            self._items[-1] = event
+            return True
+        if (
+            event["kind"] == "key"
+            and last["kind"] in {"key", "presses"}
+            and len(last.get("presses", ())) < RUN_OF_PRESSES
+        ):
+            before = last["presses"] if last["kind"] == "presses" else [last["keys"]]
+            self._items[-1] = {"kind": "presses", "presses": [*before, event["keys"]]}
+            return True
+        return False
+
+    def takes(self, more: bool) -> None:
+        """Whether this input takes what the viewer sends from now on. What waits still goes."""
+        with self._ready:
+            self._takes = more
+            self._ready.notify_all()
 
     def close(self, last: dict | None = None) -> None:
-        """Send what waits, then ``last``, and stop."""
+        """Send what waits, then ``last``, and stop. An input that has already ended sends
+        nothing more, so ``last`` does not wait in it either."""
         with self._ready:
-            if last is not None:
+            if last is not None and not self._closed:
                 self._items.append(last)
             self._closed = True
-            self._ready.notify()
+            self._ready.notify_all()
         self._thread.join(timeout=5)
+
+    def drain(self, seconds: float) -> bool:
+        """Wait until everything put so far has gone to the computer, or this input ended.
+        False if some of it still waits after ``seconds``."""
+        deadline = time.monotonic() + seconds
+        with self._ready:
+            while self._items or self._sending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._ready.wait(remaining)
+        return True
+
+    def abandon(self) -> None:
+        """End this input without sending what still waits, and tell the viewer (``lost``)."""
+        with self._ready:
+            ended = self._closed and not self._items
+            self._items.clear()
+            self._closed = True
+            self._ready.notify_all()
+        if not ended and self._lost is not None:
+            self._lost()
 
     def _run(self) -> None:
         while True:
@@ -413,14 +468,29 @@ class InputQueue:
                         self._ready.wait(wait)
                         continue
                 event = self._items.popleft()
+                if not event.pop("rest", False):
+                    self._paste_ignored = False
+                elif self._paste_ignored:
+                    self._ready.notify_all()
+                    continue
+                self._sending = True
+                self._ready.notify_all()
             try:
-                self._send(event)
+                self._paste_ignored = self._send(event) is False
             except Exception:
-                # Control ended or the computer stopped: nothing more of this viewer is sent.
+                # The computer did not take it, or it stopped: nothing more of this viewer is
+                # sent, and the viewer is told (``lost``), so the person never types on unseen.
                 with self._ready:
                     self._items.clear()
                     self._closed = True
+                    self._sending = False
+                    self._ready.notify_all()
+                if self._lost is not None:
+                    self._lost()
                 return
+            with self._ready:
+                self._sending = False
+                self._ready.notify_all()
             if event["kind"] == "pointer":
                 self._buttons = event["buttons"]
                 self._last_move = self._clock()
@@ -429,10 +499,12 @@ class InputQueue:
 def bridge(
     ws: WebSocket,
     exchange: Callable[[dict], dict],
-    deliver: Callable[[dict], None],
+    deliver: Callable[[dict], bool | None],
+    typing: Callable[[InputQueue], AbstractContextManager] | None = None,
 ) -> None:
     """Carry one viewer until either side ends: the computer's picture to the viewer, the
-    viewer's picture requests to the computer's stream, its input to ``deliver``.
+    viewer's picture requests to the computer's stream, its input to ``deliver``. ``typing``
+    holds the viewer's input while it lasts, so giving control back can wait for it.
 
     A computer whose stream reads and writes at once (``duplex``) is read on its own thread;
     an older image's stream answers each request with what it has, so one thread sends what the
@@ -464,7 +536,14 @@ def bridge(
     opened = call("open")
     show(opened)
     duplex = opened.get("duplex") is True
-    inputs = InputQueue(deliver)
+
+    def input_lost() -> None:
+        # The viewer shows it is disconnected; reconnecting shows the screen as it is now.
+        stop.set()
+        ws.close(1011)
+
+    inputs = InputQueue(deliver, lost=input_lost)
+    held = typing(inputs) if typing is not None else nullcontext()
 
     def pictures():
         try:
@@ -489,21 +568,24 @@ def bridge(
     reader.start()
     client = RfbClient()
     try:
-        while not stop.is_set():
-            passed, events = client.feed(ws.receive())
-            if duplex:
-                for start in range(0, len(passed), MAX_WRITE):
-                    call("write", passed[start : start + MAX_WRITE])
-            elif passed:
-                with outgoing_lock:
-                    outgoing.extend(passed)
-            for event in events:
-                inputs.put(event)
-    except (Closed, ValueError, OSError):
-        pass
+        with held:
+            try:
+                while not stop.is_set():
+                    passed, events = client.feed(ws.receive())
+                    if duplex:
+                        for start in range(0, len(passed), MAX_WRITE):
+                            call("write", passed[start : start + MAX_WRITE])
+                    elif passed:
+                        with outgoing_lock:
+                            outgoing.extend(passed)
+                    for event in events:
+                        inputs.put(event)
+            except (Closed, ValueError, OSError):
+                pass
+            finally:
+                stop.set()
+                inputs.close({"kind": "release"})
     finally:
-        stop.set()
-        inputs.close({"kind": "release"})
         reader.join(timeout=2)
         try:
             exchange({"client_id": client_id, "action": "close", "sequence": 0, "data": ""})

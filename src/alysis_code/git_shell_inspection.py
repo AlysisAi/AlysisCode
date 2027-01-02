@@ -10,15 +10,24 @@ from __future__ import annotations
 
 import fnmatch
 import io
+import os
 import re
 import uuid
+from contextlib import suppress
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
+from unicodedata import combining, east_asian_width
 
+from .sensitive_paths import git_names_secret_file, secret_files_note, sensitive_path_category
 from .shell_command_lexer import split_simple_commands
-from .tools.git import GitError
+from .tools.git import SECRET_CHANGES_NOTE, GitError
 
 VERBS = frozenset({"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "branch"})
+
+
+class AskGit(GitError):
+    """The reader cannot answer this as Git does. Git itself is asked, if that is allowed."""
 
 
 def _show(reader, directory, revision, path, literal):
@@ -162,6 +171,279 @@ def literal_git_argv(command: str) -> list[str] | None:
     return prefix + words if words else None
 
 
+_DIFF_VIEWS = ("--numstat", "--stat", "--shortstat", "--summary")
+_DIFF_NAMES = ("--name-only", "--name-status")
+# What the reader does anyway: no colour, no program of the repository, no pager.
+_DIFF_AS_IT_IS = frozenset({"--no-ext-diff", "--no-textconv", "--no-color", "--color=never"})
+_MOST_DIFF_CHARS = 20_000
+
+
+def _diff_request(words: list[str], paths: list[str] | None, *, literal: bool = False):
+    """The options and the other words of a ``git diff`` that the reader can answer as Git does.
+
+    ``None`` for any other, which real Git answers in the sandbox of ordinary commands.
+    """
+    options = {word for word in words if word.startswith("-")}
+    others = [word for word in words if not word.startswith("-")]
+    known = {"--cached", "--staged", "--patch", "-p", "-u", *_DIFF_VIEWS, *_DIFF_NAMES}
+    if options - known - _DIFF_AS_IT_IS:
+        return None
+    names = options.intersection(_DIFF_NAMES)
+    if names and (len(names) > 1 or options.intersection({"--patch", "-p", "-u", *_DIFF_VIEWS})):
+        return None
+    for word in others:
+        # A file inside a commit, a pattern, a common ancestor or a place in the reflog.
+        if any(sign in word for sign in (":", "*", "?", "[", "...", "@{", "\\")):
+            return None
+        if word.startswith(("..", "/")):
+            return None
+    for path in paths or []:
+        name = path.removeprefix(":(literal)")
+        exact = literal or name != path
+        if name.startswith(("..", "/", ":")) or (not exact and any(c in name for c in "*?[:")):
+            return None
+    return options, others
+
+
+def _compared(reader, repo, word: str) -> list:
+    """What a word of ``git diff`` compares, the older one first."""
+    if ".." in word:
+        return [reader._tree_or_revision(repo, end or "HEAD") for end in word.split("..", 1)]
+    if word.endswith("^!"):  # what this commit changed
+        commit = reader._revision(repo, word[:-2])
+        if len(commit.parents) == 1:
+            return [repo[commit.parents[0]], commit]
+        raise GitError("Several commits before this one")
+    return [reader._tree_or_revision(repo, word)]
+
+
+def _diff_operands(reader, repo, directory: Path, others: list[str], paths: list[str] | None):
+    """The commits and the paths among the words, told apart as Git does."""
+    commits = []
+    found = []
+    for word in others:
+        there = os.path.lexists(directory / word)
+        named = None
+        if not found:  # after the first path, all the others are paths
+            with suppress(GitError):
+                named = _compared(reader, repo, word)
+        if named is not None and (paths is not None or not there):
+            commits.extend(named)
+        elif named is None and paths is None and there:
+            found.append(word)
+        else:
+            what = "both revision and filename" if named else "unknown revision or path"
+            raise (GitError if named else AskGit)(
+                f"ambiguous argument '{word}': {what}. "
+                "Use '--' to separate paths from revisions: git diff [<revision>...] -- [<file>...]"
+            )
+    if len(commits) > 2:
+        raise AskGit("Two revisions at most can be compared")
+    return commits, [*found, *(paths or [])]
+
+
+def _counted(number: int, what: str) -> str:
+    return f"{number} {what}{'' if number == 1 else 's'}"
+
+
+def _totals(changes) -> str:
+    changes = [change for change in changes if change.status != "U"]
+    if not changes:
+        return " 0 files changed\n"
+    counts = [change.line_counts() or (0, 0) for change in changes]
+    added, removed = (sum(numbers) for numbers in zip(*counts, strict=True))
+    parts = [f" {_counted(len(changes), 'file')} changed"]
+    if added or not removed:
+        parts.append(_counted(added, "insertion") + "(+)")
+    if removed or not added:
+        parts.append(_counted(removed, "deletion") + "(-)")
+    return ", ".join(parts) + "\n"
+
+
+def _columns(name: str) -> int:
+    """How wide a name is on a screen, where Chinese or Japanese signs take two places."""
+    return sum(
+        0 if combining(sign) else 2 if east_asian_width(sign) in "WF" else 1 for sign in name
+    )
+
+
+def _stat(reader, changes) -> str:
+    """A line for each file, as wide as Git makes it where no terminal says otherwise."""
+    rows = [
+        (reader._quoted(change.path), change.line_counts(), change.status) for change in changes
+    ]
+    width = max(_columns(name) for name, _, _ in rows)
+    digits = max(len(str(sum(counts))) if counts else 3 for _, counts, _ in rows)
+    room = max(10, 80 - width - digits - 6)
+    most = max((sum(counts) for _, counts, _ in rows if counts), default=0)
+
+    def signs(number: int) -> int:
+        if most <= room or not number:
+            return number
+        return 1 + number * (room - 1) // most
+
+    lines = []
+    for name, counts, status in rows:
+        name += " " * (width - _columns(name))
+        if status == "U":
+            lines.append(f" {name} | Unmerged\n")
+            continue
+        if counts is None:
+            lines.append(f" {name} | {'Bin':>{digits}}\n")
+            continue
+        fewer = signs(min(counts))
+        more = max(signs(sum(counts)), 2 if fewer else 0) - fewer
+        added, removed = (fewer, more) if counts[0] < counts[1] else (more, fewer)
+        graph = "+" * added + "-" * removed
+        lines.append(f" {name} | {sum(counts):>{digits}} {graph}".rstrip() + "\n")
+    return "".join(lines) + _totals(changes)
+
+
+def _numstat(reader, changes) -> str:
+    counted = [(change.line_counts() or ("-", "-"), change.path) for change in changes]
+    return "".join(f"{a}\t{r}\t{reader._quoted(path)}\n" for (a, r), path in counted)
+
+
+def _summary(reader, changes) -> str:
+    lines = []
+    for change in changes:
+        name = reader._quoted(change.path)
+        if change.status == "A":
+            lines.append(f" create mode {change.new_mode:06o} {name}\n")
+        elif change.status == "D":
+            lines.append(f" delete mode {change.old_mode:06o} {name}\n")
+        elif change.old_mode != change.new_mode:
+            lines.append(f" mode change {change.old_mode:06o} => {change.new_mode:06o} {name}\n")
+    return "".join(lines)
+
+
+def _not_shown(secret_files) -> str:
+    if not secret_files:
+        return ""
+    said = secret_files_note(secret_files, instead=SECRET_CHANGES_NOTE)["secret_files_left_out"]
+    more = said["count"] - len(said["files"])
+    listed = ", ".join(said["files"]) + (f" and {more} more" if more else "")
+    return f"Not shown: {listed}. {said['note']}\n"
+
+
+def _warning(answer):
+    note = answer.get("settings_note")
+    return f"warning: {note}\n" if note else ""
+
+
+def _diff(
+    reader, directory: Path, words: list[str], paths: list[str] | None, *, literal: bool
+) -> dict:
+    request = _diff_request(words, paths, literal=literal)
+    if request is None:
+        raise GitError("Unsupported diff option; use git_diff")
+    options, others = request
+    views = [view for view in _DIFF_VIEWS if view in options]
+    names = next((view for view in _DIFF_NAMES if view in options), None)
+    with_patch = not (views or names) or bool(options & {"--patch", "-p", "-u"})
+    secret_files: set[str] = set()
+    with reader._open(directory) as repo:
+        commits, found = _diff_operands(reader, repo, directory, others, paths)
+        staged = bool(options & {"--cached", "--staged"})
+        if staged and len(commits) > 1:
+            raise GitError("The index can be compared with one revision only")
+        compared = {
+            "staged": staged,
+            "since": commits[0] if commits else None,
+            "until": commits[1] if len(commits) > 1 else None,
+        }
+        selected = [
+            reader._path(repo, directory, path.removeprefix(":(literal)")) for path in found
+        ]
+        # A file that the command names itself was decided on with the command. Any other that
+        # may hold secrets is left out, like its lines in a search. Its name tells nothing.
+        asked = [
+            path
+            for word, path in zip(found, selected, strict=True)
+            if git_names_secret_file(word) and sensitive_path_category(os.fsdecode(path))
+        ]
+        changes = list(
+            reader.file_changes(
+                repo,
+                **compared,
+                selected=selected or None,
+                secret_files=secret_files if with_patch else None,
+            )
+        )
+        if with_patch and asked:
+            changes += reader.file_changes(repo, **compared, selected=asked)
+            secret_files = {
+                name for name in secret_files if not reader._matches(name.encode("utf-8"), asked)
+            }
+        if (
+            staged
+            and {"A", "D"} <= {change.status for change in changes}
+            and reader.finds_renames(repo)
+        ):
+            raise AskGit("Git may show a deleted and a new file as one that was renamed")
+        changes = sorted(dict.fromkeys(changes), key=lambda change: change.path)
+    output = ""
+    if names:
+        for path, statuses in groupby(changes, key=lambda change: change.path):
+            status = next(statuses).status + "\t" if names == "--name-status" else ""
+            output += f"{status}{reader._quoted(path)}\n"
+    if changes:
+        write = {
+            "--numstat": lambda: _numstat(reader, changes),
+            "--stat": lambda: _stat(reader, changes),
+            "--shortstat": lambda: _totals(changes),
+            "--summary": lambda: _summary(reader, changes),
+        }
+        output += "".join(write[view]() for view in views)
+    if with_patch:
+        patch = b"".join(change.patch for change in changes).decode("utf-8", "replace")
+        output += ("\n" if output and patch else "") + patch
+    by_line_ends = not (compared["staged"] or compared["until"])
+    note = _warning(reader.unread_settings_note()) if by_line_ends else ""
+    note += _not_shown(secret_files)
+    return {
+        "stdout": output[:_MOST_DIFF_CHARS],
+        "stderr": note,
+        "exit_code": 0,
+        "truncated": len(output) > _MOST_DIFF_CHARS,
+    }
+
+
+_STATUS_OPTIONS = frozenset(
+    {
+        "--porcelain",
+        "--porcelain=v1",
+        "--porcelain=v2",
+        "--porcelain=2",
+        "--short",
+        "-s",
+        "--branch",
+        "-b",
+        "-sb",
+        "-bs",
+        "--untracked-files=all",
+        "--untracked-files=normal",
+        "--untracked-files=no",
+        "-uno",
+    }
+)
+
+
+def _reader_answers(verb: str, words: list[str], paths: list[str] | None, *, literal: bool) -> bool:
+    """Whether the reader can do what these words ask. Real Git in the sandbox does the rest."""
+    if verb == "status":
+        return not paths and _STATUS_OPTIONS.issuperset(words)
+    if verb == "ls-files":
+        others = "--others" in words and {"--others", "--exclude-standard"}.issuperset(words)
+        patterns = [] if literal else [p for p in paths or [] if not p.startswith(":(literal)")]
+        if any(sign in path for path in patterns for sign in "*?[:"):
+            return False
+        return (others or words in ([], ["--cached"])) and len(paths or []) < 2
+    if verb == "diff":
+        return _diff_request(words, paths, literal=literal) is not None
+    return verb != "blame"
+
+
 def inspection_argv(command: str) -> list[str] | None:
     argv = literal_git_argv(command)
     if not argv:
@@ -177,7 +459,78 @@ def inspection_argv(command: str) -> list[str] | None:
         and words[1] not in {"--list", "--show-current", "-a", "--all", "-r", "--remotes"}
     ):
         return None
-    return argv
+    literal, verb, words, paths = _parts(argv)
+    return argv if _reader_answers(verb, words, paths, literal=literal) else None
+
+
+def _parts(argv: list[str]) -> tuple[bool, str, list[str], list[str] | None]:
+    """Whether paths are no patterns, the verb, the words after it and the paths after ``--``."""
+    start = next(index for index, word in enumerate(argv) if not word.startswith("--"))
+    words, paths = argv[start + 1 :], None
+    if "--" in words:
+        paths = words[words.index("--") + 1 :]
+        words = words[: words.index("--")]
+    return "--literal-pathspecs" in argv[:start], argv[start], words, paths
+
+
+def shows_text(argv: list[str]) -> bool:
+    """Whether the answer to these words, which the reader took, holds the text of files."""
+    _literal, verb, words, _paths = _parts(argv)
+    if verb != "diff":
+        return verb not in {"status", "ls-files", "branch", "rev-parse"}
+    return bool({"-p", "-u", "--patch"} & {*words}) or not {*_DIFF_VIEWS, *_DIFF_NAMES} & {*words}
+
+
+def diff_without_secrets(run, directory: Path, argv: list[str]):
+    """What Git itself prints for a ``git diff`` that the reader took and then couldn't answer.
+
+    As in the reader, a file that may hold secrets is left out and named unless the person was
+    asked about the command because of it. ``run`` starts Git with some words.
+    """
+    from .tools.git import NOT_LEFT_OUT, names_of_changes, paths_without, secret_names
+
+    literal, _verb, words, paths = _parts(argv)
+    options, others = _diff_request(words, paths, literal=literal)
+    if paths is None:
+        # The reader saw that each word is either a revision or a file that is there.
+        paths = [word for word in others if os.path.lexists(directory / word)]
+        others = [word for word in others if word not in paths]
+
+    def exactly(path):
+        return ":(literal)" + path.removeprefix(":(literal)")
+
+    listing = ["diff", "--no-relative", "--name-status", "-z", "-M"]
+    listing += [word for word in options if word in {"--cached", "--staged"}]
+
+    def listed(chosen, commits=others):
+        return run([*listing, *commits, "--", *chosen])
+
+    scope = [exactly(path) for path in paths] or [":(top)"]
+    first = listed(scope)
+    if first.returncode:
+        return first
+    decided = set()
+    asked = [exactly(path) for path in paths if git_names_secret_file(path)]
+    if asked:
+        decided = {name for names in names_of_changes(listed(asked).stdout) for name in names}
+    # Git knows a renamed file only where it looks at both names, and what got another name since
+    # the last commit may hold the secret text, whatever it is compared with.
+    renamed = set()
+    for commits in ([], others) if paths or others else ():
+        everywhere = listed([":(top)"], commits)
+        if everywhere.returncode:
+            return everywhere
+        renamed |= secret_names(everywhere.stdout)
+    left_out = secret_names(first.stdout, renamed) - decided
+    scope = paths_without(scope, left_out)
+    programs = ["--no-ext-diff", "--no-textconv"]
+    completed = run(["diff", "--no-relative", *programs, *sorted(options), *others, "--", *scope])
+    # Git can read a name in its command another way than it stores it, and files can change
+    # between two looks.
+    if secret_names(listed(scope).stdout, renamed) - decided:
+        raise GitError(NOT_LEFT_OUT)
+    completed.stderr = _not_shown(left_out) + (completed.stderr or "")
+    return completed
 
 
 def git_shell_inspect(*, root: Path, argv: list[str], cwd: str = "."):
@@ -203,15 +556,15 @@ def git_shell_inspect(*, root: Path, argv: list[str], cwd: str = "."):
         if "--" in words:
             index = words.index("--")
             paths, words = words[index + 1 :], words[:index]
-        if len(paths) > 1:
+        if len(paths) > 1 and verb != "diff":
             raise GitError("Use the dedicated Git tool to inspect one literal path at a time")
         path = paths[0] if paths else None
-        if path is not None:
+        if path is not None and verb != "diff":
             if path.startswith(":(literal)"):
                 path, literal = path[len(":(literal)") :], True
             if verb != "show" and not literal and any(c in path for c in "*?[:"):
                 raise GitError("Use --literal-pathspecs for an exact inspection path")
-        output, truncated = "", False
+        output, warning, truncated = "", "", False
         if verb == "branch":
             with reader._open(directory) as repo:
                 refs, _ = repo.refs.follow(b"HEAD")
@@ -241,23 +594,7 @@ def git_shell_inspect(*, root: Path, argv: list[str], cwd: str = "."):
                         if not patterns or any(fnmatch.fnmatchcase(short, p) for p in patterns):
                             output += ("* " if name == current else "  ") + short + "\n"
         elif verb == "status":
-            allowed = {
-                "--porcelain",
-                "--porcelain=v1",
-                "--porcelain=v2",
-                "--porcelain=2",
-                "--short",
-                "-s",
-                "--branch",
-                "-b",
-                "-sb",
-                "-bs",
-                "--untracked-files=all",
-                "--untracked-files=normal",
-                "--untracked-files=no",
-                "-uno",
-            }
-            if paths or any(w not in allowed for w in words):
+            if paths or any(w not in _STATUS_OPTIONS for w in words):
                 raise GitError("Unsupported status option; use git_status")
             version2 = any(w in {"--porcelain=v2", "--porcelain=2"} for w in words)
             untracked = (
@@ -268,60 +605,17 @@ def git_shell_inspect(*, root: Path, argv: list[str], cwd: str = "."):
                 else "normal"
             )
             branch = not words or any(w in {"--branch", "-b", "-sb", "-bs"} for w in words)
-            output = reader.git_status(
+            answer = reader.git_status(
                 root=directory,
                 porcelain_v2=version2,
                 untracked_files=untracked,
                 branch_header=branch,
-            )["status"]
-            if version2:
-                return {"stdout": output, "stderr": "", "exit_code": 0, "truncated": False}
-        elif verb == "diff":
-            allowed = {
-                "--cached",
-                "--staged",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--color=never",
-                "--patch",
-                "-p",
-                "--name-only",
-                "--name-status",
-            }
-            if any(w not in allowed for w in words):
-                raise GitError("Unsupported diff option; use git_diff")
-            result = reader.git_diff(
-                root=directory, path=path, staged=any(w in {"--cached", "--staged"} for w in words)
             )
-            output, truncated = result["diff"], result["truncated"]
-            if any(w in {"--name-only", "--name-status"} for w in words):
-                with reader._open(directory) as repo:
-                    selected = reader._path(repo, directory, path)
-                    index = repo.open_index()
-                    head = reader._head(repo)
-                    changes = []
-                    if any(w in {"--cached", "--staged"} for w in words):
-                        for (old, new), _, _ in index.changes_from_tree(
-                            repo.object_store, head.tree if head else None
-                        ):
-                            changes.append(
-                                (new or old, "D" if new is None else "A" if old is None else "M")
-                            )
-                    else:
-                        normalizer = reader._normalizer(repo)
-                        for name, entry in index.iteritems():
-                            mode, blob = reader._work_blob(repo, name, entry, normalizer)
-                            if blob is None or blob.id != entry.sha or mode != entry.mode:
-                                changes.append((name, "D" if blob is None else "M"))
-                    output = "".join(
-                        (status + "\t" if "--name-status" in words else "")
-                        + reader._quoted(name)
-                        + "\n"
-                        for name, status in sorted(changes)
-                        if reader._matches(name, selected)
-                    )
-                    truncated = False
+            output, warning = answer["status"], _warning(answer)
+            if version2:
+                return {"stdout": output, "stderr": warning, "exit_code": 0, "truncated": False}
+        elif verb == "diff":
+            return _diff(reader, directory, words, paths if "--" in argv else None, literal=literal)
         elif verb in {"show", "log"}:
             revision, limit, format_value = "HEAD", 10, None
             no_patch = verb == "log"
@@ -464,6 +758,14 @@ def git_shell_inspect(*, root: Path, argv: list[str], cwd: str = "."):
                 )
         else:
             raise GitError("Use git_history mode=blame for bounded line inspection")
-        return {"stdout": output, "stderr": "", "exit_code": 0, "truncated": truncated}
-    except (GitError, ValueError, IndexError, KeyError) as exc:
-        return {"stdout": "", "stderr": str(exc) + "\n", "exit_code": 2, "truncated": False}
+        return {"stdout": output, "stderr": warning, "exit_code": 0, "truncated": truncated}
+    except GitError as exc:
+        return _failed(exc, ask_git=isinstance(exc, AskGit))
+    except Exception as exc:  # noqa: BLE001 - what the library can't read, Git often can
+        return _failed(exc, ask_git=True)
+
+
+def _failed(error: Exception, *, ask_git: bool) -> dict:
+    said = str(error) or type(error).__name__
+    answer = {"stdout": "", "stderr": said + "\n", "exit_code": 2, "truncated": False}
+    return {**answer, "ask_git": True} if ask_git else answer

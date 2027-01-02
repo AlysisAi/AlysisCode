@@ -115,6 +115,7 @@ _CANONICAL_MODEL_SOURCES: dict[str, tuple[str, ...]] = {
     "gpt-6.2-astra": ("https://developers.openai.com/api/docs/models/gpt-6.2-astra",),
     "gpt-6.2-sol": ("https://developers.openai.com/api/docs/models/gpt-6.2-sol",),
     "gpt-6.1-terra": ("https://developers.openai.com/api/docs/models/gpt-6.1-terra",),
+    "claude-sonnet-5-6": ("https://platform.claude.com/docs/en/models/sonnet-5-6/overview",),
     "claude-sonnet-5-5": ("https://platform.claude.com/docs/en/models/sonnet-5-5/overview",),
     "claude-fable-5-2": ("https://platform.claude.com/docs/en/models/fable-5-2/overview",),
     **{
@@ -176,7 +177,7 @@ _CANONICAL_MODEL_METADATA: dict[str, dict[str, Any]] = {
         }
         for model in ("gpt-6.2-astra", "gpt-6.2-sol")
     },
-    # Claude Sonnet 5.5 (2026-09-28) and Fable 5.2 (2026-11-09): 1M context,
+    # Claude Sonnet 5.5 (2026-09-28), Fable 5.2 (2026-11-09) and Sonnet 5.6 (2026-12-21): 1M context,
     # 128K output, text and image input, adaptive thinking.
     **{
         model: {
@@ -185,7 +186,7 @@ _CANONICAL_MODEL_METADATA: dict[str, dict[str, Any]] = {
             "supports_vision": True,
             "supports_reasoning": True,
         }
-        for model in ("claude-sonnet-5-5", "claude-fable-5-2")
+        for model in ("claude-sonnet-5-6", "claude-sonnet-5-5", "claude-fable-5-2")
     },
     # Portable single-hop limits. Long decode needs a qualified native route
     # (https://aistudio.google.com/docs/long-decode?generate-content=true).
@@ -343,6 +344,7 @@ _PROVIDER_CANONICAL_MODEL_IDS: dict[str, dict[str, str]] = {
         "gpt-6.1-terra": "gpt-6.1-terra",
     },
     "anthropic": {
+        "claude-sonnet-5-6": "claude-sonnet-5-6",
         "claude-sonnet-5-5": "claude-sonnet-5-5",
         "claude-fable-5-2": "claude-fable-5-2",
     },
@@ -391,6 +393,7 @@ _PROVIDER_CANONICAL_MODEL_IDS: dict[str, dict[str, str]] = {
     "openrouter": {
         "openai/gpt-6.2-astra": "gpt-6.2-astra",
         "openai/gpt-6.2-sol": "gpt-6.2-sol",
+        "anthropic/claude-sonnet-5.6": "claude-sonnet-5-6",
         "anthropic/claude-sonnet-5.5": "claude-sonnet-5-5",
         "anthropic/claude-fable-5.2": "claude-fable-5-2",
         "google/gemini-4-neon": "gemini-4-neon",
@@ -557,6 +560,7 @@ _OFFICIAL_PROVIDER_MODEL_SOURCES: dict[str, dict[str, tuple[str, ...]]] = {
         for model in (
             "openai/gpt-6.2-astra",
             "openai/gpt-6.2-sol",
+            "anthropic/claude-sonnet-5.6",
             "anthropic/claude-sonnet-5.5",
             "anthropic/claude-fable-5.2",
             "google/gemini-4-neon",
@@ -754,6 +758,10 @@ _OFFICIAL_PROVIDER_MODEL_SOURCES: dict[str, dict[str, tuple[str, ...]]] = {
         )
     },
     "anthropic": {
+        "claude-sonnet-5-6": (
+            "https://platform.claude.com/docs/en/models/sonnet-5-6/overview",
+            "https://platform.claude.com/docs/en/about-claude/pricing",
+        ),
         "claude-sonnet-5-5": (
             "https://platform.claude.com/docs/en/models/sonnet-5-5/overview",
             "https://platform.claude.com/docs/en/about-claude/pricing",
@@ -1236,6 +1244,11 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
             "reasoning_output_cost_per_token": 0.00004,
         },
         "openai/gpt-6.2-sol": {
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.00001,
+            "reasoning_output_cost_per_token": 0.00001,
+        },
+        "anthropic/claude-sonnet-5.6": {
             "input_cost_per_token": 0.000002,
             "output_cost_per_token": 0.00001,
             "reasoning_output_cost_per_token": 0.00001,
@@ -2053,6 +2066,21 @@ _OFFICIAL_PROVIDER_MODEL_METADATA: dict[str, dict[str, dict[str, Any]]] = {
         # capacity lives here rather than as a hand-edit that would falsify the
         # snapshot's provenance. Drop these once a catalog refresh carries them.
         # Anthropic publishes separate input and output capacities. Preserve both.
+        # Sonnet 5.6 (2026-12-21): $2/$10, cache reads $0.10 (5% of input),
+        # cache writes $2.50 (5 minutes) / $4 (1 hour).
+        "claude-sonnet-5-6": {
+            "context_window_tokens": 1_128_000,
+            "max_input_tokens": 1_000_000,
+            "max_output_tokens": 128_000,
+            "supports_vision": True,
+            "supports_reasoning": True,
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.00001,
+            "cache_read_input_cost_per_token": 0.0000001,
+            "cache_creation_input_cost_per_token": 0.0000025,
+            "cache_creation_5m_input_cost_per_token": 0.0000025,
+            "cache_creation_1h_input_cost_per_token": 0.000004,
+        },
         # Sonnet 5.5 (2026-09-28): $2/$10, cache reads $0.10 (5% of input),
         # cache writes $2.50 (5 minutes) / $4 (1 hour).
         "claude-sonnet-5-5": {

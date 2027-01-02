@@ -6,6 +6,7 @@ from typing import Any
 
 from ..bounded_capture import ask_git
 from ..repo_scan import scan_workspace
+from ..sensitive_paths import secret_files_note, sensitive_path_category
 from ..verification_command_analysis import analyze_verification_command
 from ..workspace_context import resolve_workspace_context
 from ..workspace_provisioning import detect_declared_test_runner
@@ -29,6 +30,29 @@ def test_discover(
     max_results: int = 20,
     failure_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    result, _secret_files = discover_tests(
+        root=root,
+        paths=paths,
+        symbols=symbols,
+        changed_only=changed_only,
+        include_commands=include_commands,
+        max_results=max_results,
+        failure_summary=failure_summary,
+    )
+    return result
+
+
+def discover_tests(
+    *,
+    root: Path,
+    paths: list[str] | None = None,
+    symbols: list[str] | None = None,
+    changed_only: bool = False,
+    include_commands: bool = True,
+    max_results: int = 20,
+    failure_summary: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """The result of ``test_discover``, and all tests not read as they may hold secrets."""
     root_abs = root.resolve()
     safe_max = max(1, min(int(max_results), 100))
     normalized_paths = _normalized_input_paths(root=root_abs, paths=paths or [])
@@ -75,6 +99,9 @@ def test_discover(
                 )
 
     test_files = _iter_test_files(root_abs)
+    # Only for these is it asked what is in a test, and not just what it is called.
+    reads_tests = any(is_read_for_names(rel_path) for rel_path in normalized_paths)
+    secret_files = [rel for rel in test_files if reads_tests and sensitive_path_category(rel)]
     for rel_path in normalized_paths:
         suffix = PurePosixPath(rel_path).suffix.lower()
         if suffix in _PY_EXTENSIONS:
@@ -125,8 +152,14 @@ def test_discover(
             "Repository/test hints only. Runner availability is unverified; "
             "this tool does not execute tests."
         ),
+        **secret_files_note(secret_files, instead="Open one with fs_read if the task needs it."),
         **({"changed_files_note": CHANGED_FILES_UNKNOWN} if changed_unknown else {}),
-    }
+    }, secret_files
+
+
+def is_read_for_names(rel_path: str) -> bool:
+    """Whether a file is code whose imports and names these tools follow."""
+    return PurePosixPath(rel_path).suffix.lower() in _PY_EXTENSIONS | _JS_EXTENSIONS
 
 
 def _normalized_input_paths(*, root: Path, paths: list[str]) -> list[str]:
@@ -287,7 +320,7 @@ def _python_test_candidates(
         if f"/test_{stem}.py" in test_file or f"/{stem}_test.py" in test_file:
             score = max(score, 0.78)
             reasons.append("test path mirrors source filename")
-        if module and _file_contains(root / test_file, module):
+        if module and _file_contains(root, test_file, module):
             score = max(score, 0.9)
             reasons.append(f"test imports or references {module}")
         if score:
@@ -314,7 +347,7 @@ def _node_test_candidates(root: Path, rel_path: str, test_files: list[str]) -> l
         if name.startswith(stem.lower() + ".") and (".test." in name or ".spec." in name):
             score = max(score, 0.84)
             reasons.append("test filename mirrors source filename")
-        if _file_contains(root / test_file, PurePosixPath(rel_path).stem):
+        if _file_contains(root, test_file, PurePosixPath(rel_path).stem):
             score = max(score, 0.68)
             reasons.append("test references source basename")
         if score:
@@ -562,11 +595,11 @@ def _package_test_script(root: Path) -> str:
     return str(value or "") if isinstance(value, str) else ""
 
 
-def _file_contains(path: Path, needle: str) -> bool:
-    if not needle:
+def _file_contains(root: Path, rel_path: str, needle: str) -> bool:
+    if not needle or sensitive_path_category(rel_path):
         return False
     try:
-        text = path.read_text(encoding="utf-8", errors="ignore")
+        text = (root / rel_path).read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
     return needle in text

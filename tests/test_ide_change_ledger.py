@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import threading
+import tracemalloc
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -1689,6 +1690,80 @@ def test_files_a_checkpoint_never_saves_are_not_called_changed_by_others(tmp_pat
     assert ledger.files_left_out(checkpoint) == LeftOut([], ["large.txt"])
     assert (workspace / "gone.txt").read_text(encoding="utf-8") == "gone\n"
     assert not (workspace / "small.txt").exists()
+
+
+def test_a_file_too_large_for_a_checkpoint_is_never_read(tmp_path: Path, monkeypatch) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for name in ("video.bin", "φάκελος/raw.bin"):
+        (workspace / name).parent.mkdir(exist_ok=True)
+        (workspace / name).write_bytes(b"x" * 200)
+    (workspace / "small.txt").write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external", max_file_bytes=100)
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+    opened: set[str] = set()
+    plain_open = Path.open
+
+    def noted(path: Path, mode: str = "r", *args, **kwargs):
+        if "r" in mode:
+            opened.add(path.name)
+        return plain_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", noted)
+
+    def change() -> None:
+        for name in ("video.bin", "φάκελος/raw.bin"):
+            (workspace / name).write_bytes(b"y" * 300)
+        (workspace / "small.txt").write_text("changed\n", encoding="utf-8")
+
+    _alysis_step(ledger, turn, ("video.bin", "φάκελος", "small.txt"), change)
+    # The person goes on with one of them.
+    (workspace / "video.bin").write_bytes(b"z" * 400)
+    checkpoint = _undo(ledger, turn)
+
+    assert "small.txt" in opened and not opened & {"video.bin", "raw.bin"}
+    assert turn.shared == {"video.bin"}
+    assert ledger.files_left_out(checkpoint) == LeftOut([], ["video.bin", "φάκελος/raw.bin"])
+    assert (workspace / "small.txt").read_text(encoding="utf-8") == "start\n"
+    assert (workspace / "video.bin").read_bytes() == b"z" * 400
+
+
+def test_a_large_file_is_told_apart_without_loading_it_whole(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    large = workspace / "large.bin"
+    large.write_bytes(os.urandom(1024) * 20 * 1024 + b"end")
+    ledger = _ledger(workspace, tmp_path / "external")
+
+    tracemalloc.start()
+    try:
+        identity = ledger._path_identity(large)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+
+    assert identity == ("100644", ledger._blob_oid(large.read_bytes()))
+    assert peak < 5 * 1024 * 1024
+
+
+def test_a_deleted_folder_stands_for_its_files_and_not_for_its_namesakes(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    for name in ("α/β/one.txt", "α/two.txt", "α.txt", "αβ/three.txt", "new/four.txt"):
+        (workspace / name).parent.mkdir(parents=True, exist_ok=True)
+        (workspace / name).write_text("start\n", encoding="utf-8")
+    ledger = _ledger(workspace, tmp_path / "external")
+    ledger.ensure_baseline("chat")
+    turn = TurnFiles()
+
+    def change() -> None:
+        shutil.rmtree(workspace / "α")
+        (workspace / "new" / "five.txt").write_text("five\n", encoding="utf-8")
+
+    _alysis_step(ledger, turn, ("α", "new"), change)
+
+    files = {"α", "α/β/one.txt", "α/two.txt", "new", "new/four.txt", "new/five.txt"}
+    assert turn.left.keys() == files
 
 
 def test_an_undo_keeps_what_another_chat_wrote_while_a_command_ran(tmp_path: Path) -> None:

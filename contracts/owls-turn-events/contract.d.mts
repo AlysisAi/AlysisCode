@@ -98,7 +98,7 @@ export type ArtifactPreview = {
   readonly height?: number;
 };
 
-export type CopyKey = "title.planLimitReached" | "title.planLimitWithoutReset" | "title.planInactive" | "title.providerNotConnected" | "title.providerSignedOut" | "title.providerRateLimited" | "title.providerOutage" | "title.apiKeyInvalid" | "title.apiKeyQuotaExceeded" | "title.apiKeyQuotaWithoutProvider" | "title.networkOffline" | "title.networkInterrupted" | "title.appNeedsSignIn" | "title.appUnavailable" | "title.fileGenerationFailed" | "title.toolFailed" | "title.pageUnavailable" | "title.timeout" | "title.safetyBlocked" | "title.unknown" | "title.tooLarge" | "title.fileNotSaved" | "title.stopEnded" | "title.stopUnconfirmed" | "title.actionHeld" | "title.actionNotApproved" | "title.noResult" | "title.unverified" | "title.unverifiedChange" | "title.secretInChat" | "title.modelTimeout" | "title.connectionLost" | "body.resetsAt" | "body.checkPlan" | "body.choosePlan" | "body.chooseModel" | "body.reconnectProvider" | "body.tryInAMinute" | "body.tryInFewMinutes" | "body.tryInAMoment" | "body.updateKey" | "body.addCredit" | "body.sendWhenBack" | "body.checkConnection" | "body.reconnectApp" | "body.nothingSaved" | "body.checkDetails" | "body.tryAgainOrSmaller" | "body.tryDifferentRequest" | "body.checkModelConnection" | "body.uncertain" | "body.stepsFinished" | "body.stepsFinishedUncertain" | "body.shorterMessage" | "body.messageSaved" | "body.filesAttached" | "action.seePlans" | "action.choosePlan" | "action.chooseModel" | "action.reconnect" | "action.tryAgain" | "action.updateKey" | "action.waitForConnection" | "action.tryDifferentMessage" | "action.editMessage" | "action.sendNewMessage" | "action.reviewRun" | "action.reviewResult" | "action.openModelSettings";
+export type CopyKey = "title.planLimitReached" | "title.planLimitWithoutReset" | "title.planInactive" | "title.providerNotConnected" | "title.modelNotOfferedHere" | "title.imagesNotReadHere" | "title.providerSignedOut" | "title.providerRateLimited" | "title.providerOutage" | "title.apiKeyInvalid" | "title.apiKeyQuotaExceeded" | "title.apiKeyQuotaWithoutProvider" | "title.networkOffline" | "title.networkInterrupted" | "title.appNeedsSignIn" | "title.appUnavailable" | "title.fileGenerationFailed" | "title.toolFailed" | "title.pageUnavailable" | "title.timeout" | "title.safetyBlocked" | "title.unknown" | "title.tooLarge" | "title.fileNotSaved" | "title.stopEnded" | "title.stopUnconfirmed" | "title.actionHeld" | "title.actionNotApproved" | "title.noResult" | "title.unverified" | "title.unverifiedChange" | "title.secretInChat" | "title.modelTimeout" | "title.connectionLost" | "body.resetsAt" | "body.checkPlan" | "body.choosePlan" | "body.chooseModel" | "body.chooseModelForImages" | "body.reconnectProvider" | "body.tryInAMinute" | "body.tryInFewMinutes" | "body.tryInAMoment" | "body.updateKey" | "body.addCredit" | "body.sendWhenBack" | "body.checkConnection" | "body.reconnectApp" | "body.nothingSaved" | "body.checkDetails" | "body.tryAgainOrSmaller" | "body.tryDifferentRequest" | "body.checkModelConnection" | "body.uncertain" | "body.stepsFinished" | "body.stepsFinishedUncertain" | "body.shorterMessage" | "body.messageSaved" | "body.filesAttached" | "action.seePlans" | "action.choosePlan" | "action.chooseModel" | "action.reconnect" | "action.tryAgain" | "action.updateKey" | "action.waitForConnection" | "action.tryDifferentMessage" | "action.editMessage" | "action.sendNewMessage" | "action.reviewRun" | "action.reviewResult" | "action.openModelSettings";
 
 export type CopyParams = {
   readonly provider?: string;
@@ -207,7 +207,7 @@ export type ApprovalRequested = EventEnvelope & {
   readonly intent: "neutral" | "primary" | "warning" | "destructive";
   readonly canAlwaysAllow: boolean;
   readonly expiresAt: string;
-  readonly warning?: "irreversible" | "security" | "sharesData";
+  readonly warning?: "irreversible" | "security" | "sharesData" | "privateLink";
   readonly raw?: ApprovalRaw;
   readonly action?: string;
   readonly fullAccessAllows?: boolean;
@@ -230,6 +230,7 @@ export type DraftCreated = EventEnvelope & {
   readonly subject?: string;
   readonly attachments?: ReadonlyArray<DraftAttachment>;
   readonly sendable?: boolean;
+  readonly warning?: "privateLink";
 };
 
 export type ConnectRequested = EventEnvelope & {

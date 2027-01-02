@@ -12,14 +12,17 @@ import posixpath
 import re
 import zipfile
 from bisect import bisect_right
+from collections.abc import Iterable
 from copy import deepcopy
 
 from lxml import etree
 from openpyxl.formula.translate import Translator
+from openpyxl.styles.colors import COLOR_INDEX
 from openpyxl.styles.numbers import BUILTIN_FORMATS
-from openpyxl.utils.cell import get_column_letter, range_boundaries
+from openpyxl.utils.cell import absolute_coordinate, get_column_letter, range_boundaries
 
-from . import cell_ranges
+from . import cell_ranges, list_growth, mixed_looks, themes
+from .everywhere import changed_words, written_over
 from .package_parts import rels_name, target_part, xml_bytes
 
 PROFILE = "cells_in_place"
@@ -30,9 +33,9 @@ SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/"
 CELLS_ONLY = (
     "In this workbook cells can be changed, added and formatted, sheets and charts added, and "
-    "column widths and the page setup changed; everything else, such as filters and rules, stays "
-    "exactly as it is. Layout changes other than those (merges, row heights, print areas) are not "
-    "available for it."
+    "column widths, the page setup and the print area (extend_print_area) changed; everything "
+    "else, such as filters and rules, stays as it is, or grows with its list (extended_ranges). "
+    "Layout changes other than those (merges, row heights) are not available for it."
 )
 # What may come after an element this module adds, in the order the format prescribes.
 _AFTER_COLS = ("sheetData",)
@@ -329,6 +332,12 @@ class _Styles:
         protection = self._look(index).find(NS + "protection")
         return protection is not None and protection.get("locked") in ("0", "false")
 
+    def font_id(self, index: int) -> int:
+        return int(self._look(index).get("fontId") or 0)
+
+    def font(self, index: int):
+        return self.root.find(NS + "fonts").findall(NS + "font")[self.font_id(index)]
+
     def number_format(self, index: int) -> str:
         if index not in self.formats:
             self.formats[index] = self._number_format(index)
@@ -457,16 +466,83 @@ def _extend_table(sheet: _Sheet, table, texts: list[str]) -> tuple[dict | None, 
     return {"sheet": sheet.name, "table": name, "range": area}, left_out
 
 
-def _shared_texts(parts: dict[str, bytes]) -> list[str]:
+def _shared_items(parts: dict[str, bytes]) -> list:
     data = parts.get("xl/sharedStrings.xml")
-    if not data:
+    return _xml(data).findall(NS + "si") if data else []
+
+
+def _item_text(item) -> str:
+    return "".join(
+        node.text or "" for node in item.iter(NS + "t") if node.getparent().tag != NS + "rPh"
+    )
+
+
+def _shared_texts(parts: dict[str, bytes]) -> list[str]:
+    return [_item_text(item) for item in _shared_items(parts)]
+
+
+def _runs(item) -> list[tuple[object, str]]:
+    """The stretches of a text in several looks, each with its properties, or None where it looks
+    like the cell. A plain text has none."""
+    if item is None or item.find(NS + "r") is None:
         return []
     return [
-        "".join(
-            node.text or "" for node in item.iter(NS + "t") if node.getparent().tag != NS + "rPh"
+        (
+            deepcopy(node.find(NS + "rPr")) if node.tag == NS + "r" else None,
+            "".join(text.text or "" for text in node.iter(NS + "t")),
         )
-        for item in _xml(data).findall(NS + "si")
+        for node in item
+        if node.tag in (NS + "r", NS + "t")
     ]
+
+
+def _shown_color(color, theme: themes.Theme, palette_changed: bool) -> str | None:
+    """A colour as it is shown, or None where that can't be told."""
+    if color is None or color.get("auto") in ("1", "true"):
+        return "#000000"
+    if rgb := color.get("rgb"):
+        shown = f"#{rgb[-6:].upper()}"
+    elif (number := color.get("theme") or "").isdigit():
+        order = themes.EXCEL_ORDER
+        shown = theme.colors.get(order[int(number)], "") if int(number) < len(order) else ""
+    elif (number := color.get("indexed") or "").isdigit():
+        known = int(number) < len(COLOR_INDEX) and not palette_changed
+        # 64 stands for the colour of the system's text.
+        shown = (
+            "#000000" if number == "64" else f"#{COLOR_INDEX[int(number)][-6:]}" if known else ""
+        )
+    else:
+        return None
+    if not re.fullmatch(r"#[0-9A-F]{6}", shown):
+        return None
+    tint = mixed_looks.number(color.get("tint"))
+    if not tint:
+        return shown
+    return themes.shaded(shown, times=1 - abs(tint), plus=max(tint, 0))
+
+
+def _run_look(properties, cell_look: mixed_looks.Look, color_of) -> mixed_looks.Look:
+    """The look in the properties of a stretch of text, or in a cell's font. What a stretch says
+    nothing about looks like the cell."""
+    look: mixed_looks.Look = {
+        name: cell_look[name] for name in ("font_size", "font", "font_color") if name in cell_look
+    }
+    for item in properties:
+        name, value = etree.QName(item).localname, item.get("val")
+        if name in ("b", "i", "strike"):
+            if value not in ("0", "false"):
+                look[{"b": "bold", "i": "italic", "strike": "strikethrough"}[name]] = True
+        elif name == "u" and value != "none":
+            look["underline"] = True if value in (None, "single") else value
+        elif name == "vertAlign" and value != "baseline":
+            look[value] = True
+        elif name == "sz":
+            look["font_size"] = mixed_looks.number(value)
+        elif name in ("rFont", "name"):
+            look["font"] = value
+        elif name == "color":
+            look["font_color"] = color_of(item)
+    return look
 
 
 def _content(cell, texts: list[str]):
@@ -587,10 +663,130 @@ def _drop_calculation_order(parts: dict[str, bytes]) -> None:
             parts[links] = xml_bytes(relations)
 
 
-def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
+def _write_runs(cell, runs: list[tuple[object, str]]) -> None:
+    """Give a cell just written with a text the looks of its stretches."""
+    holder = cell.find(NS + "is")
+    for child in list(holder):
+        holder.remove(child)
+    for properties, words in runs:
+        if words:
+            run = etree.SubElement(holder, NS + "r")
+            if properties is not None:
+                run.append(deepcopy(properties))
+            text = etree.SubElement(run, NS + "t")
+            text.text = words
+            text.set(SPACE, "preserve")
+
+
+def _keep_looks(
+    cell, value, runs: list, fonts: tuple, color_of, *, keep: bool, chosen: dict
+) -> list[dict]:
+    """Give a cell just written the looks its old text had in the words that stay, and return the
+    looks that are gone. ``fonts`` are the cell's own, before and now.
+
+    A number or a formula can't have several looks, and a font given to the whole cell is for all
+    of its text (``keep``). So is the cell's own font for a text in which no old word stays."""
+    plain: mixed_looks.Look = {"font_color": color_of(None)}
+    before, now = (_run_look(font, plain, color_of) for font in fonts)
+    pieces = [(words, True) for _, words in runs]
+    old = "".join(words for words, _ in pieces)
+    written = [(0, len(old), str(value))]
+    if keep and isinstance(value, str) and old.strip():
+        changes = changed_words(old, value)
+        staying = written_over(pieces, [(start, end, "") for start, end, _ in changes])
+        if any(char.isalnum() for char in "".join(staying)):
+            written, now = changes, None
+            texts = written_over(pieces, changes)
+            _write_runs(cell, [(own, text) for (own, _), text in zip(runs, texts, strict=True)])
+    looks = [
+        (words, _run_look(own, before, color_of) if own is not None and len(own) else before)
+        for own, words in runs
+    ]
+    return mixed_looks.lost(looks, written, chosen=chosen, now=now)
+
+
+def _grow_ranges(
+    parts, workbook, listed: dict, sheets: dict, texts: list[str]
+) -> list_growth.Growth:
+    """Take along what covers a list when rows were written directly below it."""
+
+    def lists(sheet: _Sheet) -> list_growth.Lists:
+        def now(row: int, column: int):
+            return _content(sheet.cells.get((row, column)), texts)
+
+        def before(row: int, column: int):
+            place = row, column
+            return sheet.before[place] if place in sheet.before else now(row, column)
+
+        return list_growth.Lists(
+            sheet.name,
+            before,
+            now,
+            lambda row, column: (row, column) in sheet.before,
+            lambda row, column: sheet.merged.at(row, column) is not None,
+        )
+
+    found = {
+        name: lists(sheet)
+        for name, sheet in sheets.items()
+        # Emptying cells makes no list longer. The rules of a protected sheet are its owner's.
+        if any(
+            old is None and _content(sheet.cells.get(place), texts) is not None
+            for place, old in sheet.before.items()
+        )
+        and not sheet.protected()
+    }
+    growth = list_growth.Growth(found)
+    if not found:
+        return growth
+    growth.names(workbook, list(listed))
+    for name, (kind, part) in listed.items():
+        if kind != _REL_TYPE + "worksheet" or part not in parts:
+            continue
+        if name in sheets:
+            growth.sheet(name, sheets[name].root)
+        elif b"dataValidation" in parts[part]:
+            # A drop-down list can take its choices from another sheet.
+            root = _xml(parts[part])
+            if growth.sheet(name, root):
+                parts[part] = xml_bytes(root)
+        for relation, drawing in _rels(parts, part).values():
+            for kind_of, chart in (
+                _rels(parts, drawing).values() if relation == _REL_TYPE + "drawing" else ()
+            ):
+                if kind_of == _REL_TYPE + "chart" and chart in parts:
+                    root = _xml(parts[chart])
+                    if growth.chart(name, root):
+                        parts[chart] = xml_bytes(root)
+    return growth
+
+
+def _extend_print_area(workbook, listed: dict, change: dict, before: dict, tools) -> None:
+    """Print the given range too. A sheet without a print area prints all of it anyway.
+
+    `before` are the texts of the names as they were: the area may have grown with its list."""
+    name, wanted = change.get("sheet"), change["extend_print_area"]
+    if not isinstance(name, str) or listed.get(name, ("",))[0] != _REL_TYPE + "worksheet":
+        raise ValueError(unknown_sheet(name, listed))
+    tools._print_range(wanted)
+    of_wish = range_boundaries(wanted)
+    for item in workbook.iterfind(f"{NS}definedNames/{NS}definedName"):
+        own = item.get("localSheetId") == str(list(listed).index(name))
+        if not own or item.get("name") != "_xlnm.Print_Area":
+            continue
+        areas = [list_growth.one_area(text or "") for text in (before[item], item.text)]
+        if None in areas:
+            raise ValueError("This sheet's print area is no single range, so it can't be extended")
+        sheet = item.text.rpartition("!")[0]
+        area = absolute_coordinate(list_growth.printed_with(of_wish, *areas))
+        item.text = f"{sheet}!{area}"
+
+
+def edit(data: bytes, changes: list, tools, print_areas: Iterable[dict] = ()) -> tuple[bytes, dict]:
     """Return the package with the changes made, and the evidence of what changed.
 
-    `tools` is the module with the rules both ways of editing share (sheets)."""
+    `tools` is the module with the rules both ways of editing share (sheets). `print_areas` are
+    the changes that extend one."""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         infos, comment = archive.infolist(), archive.comment
         parts = {info.filename: archive.read(info) for info in infos}
@@ -606,7 +802,22 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
     properties = workbook.find(NS + "workbookPr")
     epoch = tools.epoch(properties is not None and properties.get("date1904") in ("1", "true"))
     styles = _Styles(parts["xl/styles.xml"])
-    texts = _shared_texts(parts)
+    items = _shared_items(parts)
+    texts = [_item_text(item) for item in items]
+    shared_runs = {index: runs for index, item in enumerate(items) if (runs := _runs(item))}
+    del items  # A long list of texts takes many times its size as XML.
+    looks_lost = []
+    theme = themes.read(
+        next(
+            (parts.get(part) for kind, part in relations.values() if kind == _REL_TYPE + "theme"),
+            None,
+        )
+    )
+    own_palette = styles.root.find(f"{NS}colors/{NS}indexedColors") is not None
+
+    def color_of(color) -> str | None:
+        return _shown_color(color, theme, own_palette)
+
     sheets: dict[str, _Sheet] = {}
     existing: dict[str, set[tuple[int, int]]] = {}
     touched, examples, changed = set(), [], 0
@@ -650,7 +861,13 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         if not style_only:
             sheet.before[row, column] = previous
         cell = sheet.cell(row, column)
-        looked = styles.number_format(int(cell.get("s") or 0))
+        old_look = int(cell.get("s") or 0)
+        looked = styles.number_format(old_look)
+        runs = (
+            shared_runs.get(int(cell.findtext(NS + "v")), [])
+            if cell.get("t") == "s" and cell.find(NS + "v") is not None
+            else _runs(cell.find(NS + "is"))
+        )
         if "format_like" in change:
             like_row, like_column = tools._position(change["format_like"])
             like = sheet.cells.get((like_row, like_column))
@@ -676,7 +893,17 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
         if not is_formula and (new_look or not tools._keeps_text(previous, number_format)):
             value = tools._dated(value, number_format)
         shown = tools._json_value(value)
-        _write(cell, tools._serial(value, epoch), is_formula)
+        stored = tools._serial(value, epoch)
+        _write(cell, stored, is_formula)
+        if runs and stored is not None:
+            fonts = styles.font(old_look), styles.font(look)
+            keep = not is_formula and styles.font_id(look) == styles.font_id(old_look)
+            looks_lost += [
+                {"sheet": name, "cell": reference, **lost}
+                for lost in _keep_looks(
+                    cell, stored, runs, fonts, color_of, keep=keep, chosen=style
+                )
+            ]
         sheet.grow(row, column)
         if previous == value and type(previous) is type(value):
             continue
@@ -702,6 +929,10 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
                 extended.append(grown)
             if total:
                 left_out.append(total)
+    names = {item: item.text for item in workbook.iterfind(f"{NS}definedNames/{NS}definedName")}
+    growth = _grow_ranges(parts, workbook, listed, sheets, texts)
+    for change in print_areas:
+        _extend_print_area(workbook, listed, change, names, tools)
     # Formatting leaves every result as true as it was. Working them out again could only lose
     # those of functions that the calculator here doesn't know.
     trusted = not changed and not tools.wants_calculation(workbook)
@@ -724,14 +955,18 @@ def edit(data: bytes, changes: list, tools) -> tuple[bytes, dict]:
     return stream.getvalue(), {
         "formula_count": formulas,
         "results_kept": kept,
-        "added_cells": [
-            (sheet.name, row, column)
-            for sheet in sheets.values()
-            for (row, column), value in sheet.before.items()
-            if value is None
-        ],
+        "added_cells": growth.new_cells(
+            {
+                (sheet.name, *place): value
+                for sheet in sheets.values()
+                for place, value in sheet.before.items()
+            }
+        ),
+        "left_out_cells": growth.left_out(),
         "extended_tables": extended,
         "rows_outside_tables": left_out,
+        "extended_ranges": growth.said(),
+        **mixed_looks.report(looks_lost, mixed_looks.ONLY_WHOLE_CELLS),
         "cell_edits": {
             "changed": changed,
             "examples": examples,

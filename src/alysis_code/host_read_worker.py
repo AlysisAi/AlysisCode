@@ -22,7 +22,8 @@ from .project_folders import allowed_roots, containing_root, folder_scope, valid
 
 # Each worker handles one request. Load only its implementation so a file
 # listing does not pay for importing Git and test discovery at every launch.
-_GIT_READER = ".tools.git_readonly" if os.name == "nt" else ".tools.git"
+READS_GIT_ITSELF = os.name == "nt"
+_GIT_READER = ".tools.git_readonly" if READS_GIT_ITSELF else ".tools.git"
 _READ_MODULES = {
     "fs_read": ".tools.fs",
     "fs_list": ".tools.fs",
@@ -169,8 +170,8 @@ def execute(name: str, arguments: dict[str, Any], root: Path) -> dict[str, Any]:
     accepted = set(inspect.signature(function).parameters) - {"root"}
     supplied = {key: value for key, value in arguments.items() if key != "path_base"}
     if unknown := sorted(map(str, set(supplied) - accepted)):
-        # The last two are the engine's own.
-        offered = sorted(accepted - {"without_links", "without_keys"})
+        # The last three are the engine's own.
+        offered = sorted(accepted - {"without_links", "without_keys", "without_secrets"})
         raise ValueError(
             f"Unsupported argument: {', '.join(unknown)}. {name} accepts: {', '.join(offered)}"
         )
@@ -237,7 +238,9 @@ def main() -> int:
         if (
             not isinstance(request, dict)
             or not {"tool", "arguments"}.issubset(request)
-            or set(request) - {"tool", "arguments", "project_folders", "opaque_files"}
+            or set(request)
+            - {"tool", "arguments", "project_folders", "opaque_files", "git_settings"}
+            or ("git_settings" in request and request["tool"] not in REPOSITORY_TOOLS)
         ):
             raise ValueError("Invalid contained read envelope")
         receipts = []
@@ -269,6 +272,11 @@ def main() -> int:
                     windows_workspace_paths(root, additional=allowed_roots(root)[1:]),
                 ):
                     result = execute_write(request["tool"], request["arguments"], root)
+            elif "git_settings" in request:
+                from .tools.git_readonly import given_settings
+
+                with given_settings(request["git_settings"]):
+                    result = execute(request["tool"], request["arguments"], root)
             else:
                 result = execute(request["tool"], request["arguments"], root)
         envelope = {"ok": True, "result": result}

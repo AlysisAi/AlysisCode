@@ -35,7 +35,11 @@ from .process_reaping import (
     run_in_tracked_process_group,
 )
 from .project_folders import allowed_roots, containing_root
-from .sandbox_settings import ShellSandboxSettings, resolve_shell_sandbox_settings
+from .sandbox_settings import (
+    ShellSandboxSettings,
+    network_leads_out,
+    resolve_shell_sandbox_settings,
+)
 
 _SENSITIVE_ENV_KEYS = {"ALYSIS_API_KEY", "OPENAI_API_KEY", "ALYSIS_BOTS_TOKEN"}
 _LOGGER = logging.getLogger("alysis_code.sandbox_runner")
@@ -1317,7 +1321,7 @@ def bwrap_scope_is_closed(
     from .linux_containment import command_filter
 
     return bool(
-        network == "off"
+        not network_leads_out(network)
         and clear_env
         and protect_repo_meta
         and profile == "hardened"
@@ -2190,6 +2194,8 @@ def linux_scope_has_no_remote_route(scope: object) -> str | None:
     Bubblewrap needs the hardened profile, a system call filter for this
     machine and a user other than root. Background runners are never certified,
     although Bubblewrap gives them the same limits (``bwrap_scope_is_closed``).
+    A network counts as none where its launcher says that it ends in the machine
+    (``network_leads_out``).
     What the project folder holds and what the command is are separate
     questions (``linux_containment``). WSL can start Windows programs, and the
     sandbox was not measured there.
@@ -2221,7 +2227,7 @@ def linux_scope_has_no_remote_route(scope: object) -> str | None:
         backend, profile = "bwrap", scope.profile
     else:
         return None
-    if scope.network != "off" or not scope.clear_env or not scope.protect_repo_meta:
+    if network_leads_out(scope.network) or not scope.clear_env or not scope.protect_repo_meta:
         return None
     from .linux_containment import bubblewrap_confines_commands
 

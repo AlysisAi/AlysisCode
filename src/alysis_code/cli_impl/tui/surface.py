@@ -728,7 +728,7 @@ class TuiSurface:
         # ``review`` into ``fullaccess`` while the footer still read "Ask first".)
         if _worker_cancelled():
             # The user interrupted this (now-abandoned) turn; deny without prompting.
-            return ApprovalDecision(allow=False)
+            return ApprovalDecision(allow=False, status="cancelled:cancelled_by_user")
         # Session grants: an earlier "[a] always" (exact scope) or "[d]
         # always for this folder" decision auto-approves matching requests
         # without re-prompting. Sensitive approvals never match (their scope is

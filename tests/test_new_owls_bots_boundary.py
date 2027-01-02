@@ -93,6 +93,7 @@ SHARED_WITH_NEW_OWLS = frozenset(
         "owl_data",
         "owl_language",
         "owl_rules",
+        "owl_setup",
         "owl_system",
         "reply_style",
         "routine_access",

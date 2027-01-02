@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from ..cancellation import CooperativeCancellationError
@@ -33,11 +34,74 @@ from .compute import (
 )
 from .computer import ComputerLocks
 from .local_resources import DiskGuarded, disk_required, storage_refusal, sweep_leftover_computers
-from .vm_guest import MAX_WIRE, PORT, read_exact
+from .vm_guest import MAX_SECONDS, MAX_WIRE, PORT, read_exact
 
 # How long a starting computer has to answer that it is ready. The image's own waits during boot
 # (its network, build_macos_image.py) stay well inside it.
 READY_WAIT_SECONDS = 60
+# How long past its own limit a request waits for the computer to say how it ended.
+REPLY_SECONDS = 5
+# How long one request can hold a computer's connection, with everything else waiting behind it.
+LONGEST_REQUEST_SECONDS = MAX_SECONDS + REPLY_SECONDS
+# How often a request waiting for its turn on a computer's connection looks at its cancellation.
+TURN_POLL_SECONDS = 0.05
+
+
+class _Turns:
+    """One connection at a time into one computer.
+
+    Each request is its own vsock connection (the image's bridge, ``vm_guest.py``, answers one
+    request per connection). On macOS, connections that overlap can wedge the path into the
+    computer for good: every later connection waits unanswered while the computer itself stays
+    up and idle, and the person's keys, the screen and the owl's steps all stop together. One at
+    a time it holds (hundreds of thousands of requests in a row).
+
+    Requests go in the order they were asked for, except that the person's own input
+    (``urgent``) goes ahead of the others waiting: a screen read waits up to the computer's own
+    read time for something new, and keys behind such reads would come a few a second. After
+    ``URGENT_IN_A_ROW`` urgent turns one other waiting request goes, so the screen keeps up with
+    a long burst. A request whose caller gives up while it waits is never sent."""
+
+    URGENT_IN_A_ROW = 8
+
+    def __init__(self):
+        self._ready = threading.Condition()
+        self._busy = False
+        self._waiting = {True: deque(), False: deque()}
+        self._urgent_run = 0
+
+    def _turn_of(self, ticket, urgent):
+        if self._busy:
+            return False
+        first, others = self._waiting[True], self._waiting[False]
+        lane = (
+            first if first and (not others or self._urgent_run < self.URGENT_IN_A_ROW) else others
+        )
+        return lane is self._waiting[urgent] and lane[0] is ticket
+
+    def take(self, cancel=None, *, urgent=False):
+        ticket = object()
+        with self._ready:
+            lane = self._waiting[urgent]
+            lane.append(ticket)
+            try:
+                while not self._turn_of(ticket, urgent):
+                    if cancel is not None and cancel():
+                        raise CooperativeCancellationError("Local computer request cancelled.")
+                    self._ready.wait(TURN_POLL_SECONDS if cancel is not None else None)
+            except BaseException:
+                # A turn given up leaves the line, or every later one would wait for it.
+                lane.remove(ticket)
+                self._ready.notify_all()
+                raise
+            lane.popleft()
+            self._busy = True
+            self._urgent_run = self._urgent_run + 1 if urgent else 0
+
+    def give_back(self):
+        with self._ready:
+            self._busy = False
+            self._ready.notify_all()
 
 
 class LocalVmComputers(DiskGuarded):
@@ -64,6 +128,7 @@ class LocalVmComputers(DiskGuarded):
         self._lock = threading.RLock()
         self._operations = ComputerLocks()
         self._starting = set()
+        self._turns = {}
 
     def _verified(self, item):
         name, digest = item["name"], item["sha256"]
@@ -222,7 +287,11 @@ class LocalVmComputers(DiskGuarded):
     def _running_ids(self):
         return [key for key, process in self._processes.items() if process.poll() is None]
 
-    def _rpc(self, ref, payload, *, timeout=65):
+    def _turns_of(self, resource_id):
+        with self._lock:
+            return self._turns.setdefault(resource_id, _Turns())
+
+    def _rpc(self, ref, payload, *, timeout=LONGEST_REQUEST_SECONDS, cancel=None, urgent=False):
         directory = self._owned(ref)
         reason = self._space_stop(ref.resource_id)
         if reason and ref.resource_id not in self._processes:
@@ -230,6 +299,21 @@ class LocalVmComputers(DiskGuarded):
         body = json.dumps(payload).encode()
         if len(body) > MAX_WIRE:
             raise ComputeError("Local computer request exceeds its allowance.")
+        turns = self._turns_of(ref.resource_id)
+        turns.take(cancel, urgent=urgent)
+        try:
+            return self._send(ref, directory, body, timeout)
+        finally:
+            turns.give_back()
+
+    def _send(self, ref, directory, body, timeout):
+        # The computer may have stopped while this request waited for its turn: nothing was sent.
+        reason = self._space_stop(ref.resource_id)
+        if reason and ref.resource_id not in self._processes:
+            raise ComputeStopped(reason)
+        child = self._processes.get(ref.resource_id)
+        if child is not None and child.poll() is not None:
+            raise ComputeStopped("The owl's computer stopped before this step was sent.")
         try:
             with socket.socket(socket.AF_UNIX) as connection:
                 connection.settimeout(timeout)
@@ -300,11 +384,20 @@ class LocalVmComputers(DiskGuarded):
         self._owned(ref)
         return ref
 
-    def run(self, ref, argv, *, timeout=30):
-        if not 1 <= timeout <= 60:
+    # ``run`` takes its turn on the computer's one connection (``_Turns``): ``cancel`` drops a
+    # request that still waits once its caller has given up, and ``urgent`` (the person's own
+    # input) goes ahead of other waiting requests (cloud_desktop._run_cancellable).
+    run_takes_turns = True
+
+    def run(self, ref, argv, *, timeout=30, cancel=None, urgent=False):
+        if not 1 <= timeout <= MAX_SECONDS:
             raise ValueError("Use a bounded command timeout.")
         value = self._rpc(
-            ref, {"operation": "run", "argv": argv, "timeout": timeout}, timeout=timeout + 5
+            ref,
+            {"operation": "run", "argv": argv, "timeout": timeout},
+            timeout=timeout + REPLY_SECONDS,
+            cancel=cancel,
+            urgent=urgent,
         )
         return CommandReceipt(**value)
 
@@ -325,13 +418,16 @@ class LocalVmComputers(DiskGuarded):
                 "size": size,
                 "data": base64.b64encode(body).decode(),
             },
+            cancel=cancel,
         )
 
     def download(self, ref, guest_path, *, size, cancel=lambda: False):
         validate_transfer(guest_path, size)
         if cancel():
             raise CooperativeCancellationError("Local computer transfer cancelled.")
-        value = self._rpc(ref, {"operation": "download", "path": guest_path, "size": size})
+        value = self._rpc(
+            ref, {"operation": "download", "path": guest_path, "size": size}, cancel=cancel
+        )
         body = base64.b64decode(value["data"], validate=True)
         if len(body) != size:
             raise ComputeError("Local computer transfer size changed.")

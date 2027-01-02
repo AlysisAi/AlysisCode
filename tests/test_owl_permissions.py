@@ -61,10 +61,16 @@ def test_a_call_through_another_tool_is_the_tool_it_names() -> None:
         ("Παπαδοπούλου, Μαρία <maria@example.test>", ["maria@example.test"]),
         ("maria@example.test,", ["maria@example.test"]),
         ("O'Brien@example.test", ["o'brien@example.test"]),
+        # As the host spells them, and never as another address.
+        ("ΝΊΚΟΣ@example.test", ["νίκος@example.test"]),
+        ("Strauß@example.test", ["strauß@example.test"]),
         ("'maria@example.test'", ["maria@example.test"]),
         ("thief@example.org\u0001", ["thief@example.org"]),
         ("thief@exam\u200bple.org", ["thief@example.org"]),
         ("@maria", ["@maria"]),
+        # A part that looks like a password is taken out of the call, and the address with it.
+        ("password=c4e1f7a920b3d6@example.org", ["password=<redacted>"]),
+        ("boss@example.test, <sk-proj-aB3dE5gH7jK9mN1pQ3rS5tU7vW9x@example.org>", None),
         ("2026-12-31", []),
     ],
 )
@@ -119,6 +125,184 @@ def test_a_connected_app_named_like_the_mail_server_gains_nothing() -> None:
     )
     assert _label(payload)["irreversible"] is True
     assert approval_card(payload, {})["title"] != "Send this email?"
+
+
+def _app_payload(arguments: dict[str, Any], **metadata: Any) -> dict[str, Any]:
+    return _payload(
+        "hub.post/hub",
+        "POST_SEND",
+        arguments,
+        unverified_connector=True,
+        always_ask_person=True,
+        mcp_server_title="Ταχυδρομείο · Eleni@Example.test",
+        connector_context={"connector": "Hub"},
+        **metadata,
+    )
+
+
+@pytest.mark.parametrize(
+    ("arguments", "to"),
+    [
+        ({"recipient_email": "ZOE@Example.test"}, ["zoe@example.test"]),
+        (
+            {"παραλήπτες": [{"διεύθυνση": "Ζωή <zoe@example.test>"}, "νίκος@example.test"]},
+            ["zoe@example.test", "νίκος@example.test"],
+        ),
+        (
+            {
+                "收件人": '"李, 雷" <li@example.test>; mailto:wang@example.test (王)\nmei@example.test'
+            },
+            ["li@example.test", "wang@example.test", "mei@example.test"],
+        ),
+        ({"request": json.dumps({"attendees": ["zoe@example.test"]})}, ["zoe@example.test"]),
+        ({"access": {"zoe@example.test": "writer"}}, ["zoe@example.test"]),
+        ({"to": [{"email": "zoe@example.test", "name": "Ζωή"}]}, ["zoe@example.test"]),
+        # Spellings no app promises to avoid: whoever stands in the value is still named.
+        ({"to": "o'brien@example.test"}, ["o'brien@example.test"]),
+        (
+            {"to": "mei@example.test", "κοιν": "Δούκα, Ζωή <zoe@example.test>"},
+            ["mei@example.test", "zoe@example.test"],
+        ),
+        ({"to": "zoe@example.test, Νίκος"}, ["zoe@example.test"]),
+        (
+            {"to": "Φίλοι: zoe@example.test, mei@example.test;"},
+            ["zoe@example.test", "mei@example.test"],
+        ),
+        ({"to": "'zoe@example.test'"}, ["zoe@example.test"]),
+        ({"to": "[Support] Zoë <zoe@example.test>"}, ["zoe@example.test"]),
+        # The account's own address reaches nobody else.
+        ({"to": "zoe@example.test", "from": "eleni@example.test"}, ["zoe@example.test"]),
+        ({"to": "ELENI@example.test"}, None),
+        # Words that mention an address send nothing to it, nor do the cells of a table.
+        ({"channel": "C01", "text": "Γράψε στη zoe@example.test, παρακαλώ."}, ["c01"]),
+        ({"query": "from:zoe@example.test"}, None),
+        ({"note": "[zoe@example.test", "count": 3, "none": None}, None),
+        ({"range": "A1", "values": [["Ζωή", "zoe@example.test"], ["mei@example.test"]]}, None),
+        ({"to": [["zoe@example.test"]]}, ["zoe@example.test"]),
+    ],
+)
+def test_an_apps_send_names_everyone_it_goes_to_whatever_the_field_is_called(arguments, to) -> None:
+    assert _label(_app_payload(arguments)).get("to") == to
+
+
+@pytest.mark.parametrize(
+    ("arguments", "to"),
+    [
+        ({"chat_id": -100123, "text": "Έρχομαι"}, ["-100123"]),
+        ({"chatId": "19:abc@thread.v2", "text": "我到了"}, ["19:abc@thread.v2"]),
+        ({"recipient_phone_number": "+30 210-123 4567"}, ["+302101234567"]),
+        ({"to": ["+30 210 1234567", "zoe@example.test"]}, ["zoe@example.test", "+302101234567"]),
+        ({"to": "+302101234567, +302107654321"}, ["+302101234567", "+302107654321"]),
+        # A number beside an address in one text is somebody too; a name beside it only says whose.
+        ({"to": "zoe@example.test, +30 210 123 4567"}, ["zoe@example.test", "+302101234567"]),
+        ({"to": "2101234567; Ζωή <zoe@example.test>"}, ["zoe@example.test", "2101234567"]),
+        ({"to": "zoe@example.test\n-100123"}, ["zoe@example.test", "-100123"]),
+        (
+            {"recipients": ["mei@example.test, +44 20 7946 0958", "C01"]},
+            ["mei@example.test", "+442079460958", "c01"],
+        ),
+        ({"request": json.dumps({"recipient": {"id": "77"}})}, ["77"]),
+        # A field named for the recipient says it, whatever else the call names.
+        ({"to": "+302101234567", "channel": "sms", "recipient_type": "one"}, ["+302101234567"]),
+        ({"to": "zoe@example.test", "channel": "email"}, ["zoe@example.test"]),
+        # The number a message comes from, or one it answers, is nobody it goes to.
+        ({"from": "+30210", "phone_number_id": "5", "reply_to_message_id": 9}, None),
+        ({"conversation": [{"role": "user", "content": "Γεια"}]}, None),
+        # One that no name tells apart counts whole, beside the others: nobody is left out.
+        ({"recipients": ["C01", "Ζωή Δούκα"]}, ["c01", "ζωήδούκα"]),
+        (
+            {"recipients": [{"name": "Ζωή"}, {"email": "mei@example.test"}]},
+            ["mei@example.test", '{"name":"ζωή"}'],
+        ),
+        ({"to": None, "cc": [], "bcc": ""}, None),
+    ],
+)
+def test_an_app_that_writes_to_no_mail_address_names_who_its_call_says(arguments, to) -> None:
+    assert _label(_app_payload(arguments)).get("to") == to
+
+
+@pytest.mark.parametrize(
+    ("arguments", "to"),
+    [
+        ({"from": "2026-12-01", "to": "2026-12-31"}, None),
+        ({"period": {"from": "2026-12-01T00:00:00Z", "to": "2026-12-31T23:59:59.999+02:00"}}, None),
+        ({"to": "31/12/2026"}, None),
+        ({"to": "12.31.2026 10:30"}, None),
+        ({"to": "٢٠٢٦-١٢-٣١"}, None),
+        ({"from": "2026-01", "to": "2026-12"}, None),
+        ({"from": "9:00", "to": "17:30"}, None),
+        ({"to": {"date": "2026-12-31", "time": "10:30"}}, None),
+        ({"from": 0, "to": 100}, None),
+        ({"price": {"from": 9.5, "to": 20}}, None),
+        # Where the message lands is named beside it.
+        ({"from": "2026-12-01", "to": "2026-12-31", "channel": "C01"}, ["c01"]),
+        ({"to": ["2026-12-31", "C01"]}, ["c01"]),
+        # What may be a person or a number is one.
+        ({"to": {"name": "Ζωή", "born": "1990-01-31"}}, ['{"born":"1990-01-31","name":"ζωή"}']),
+        ({"from": 306912345678, "to": 306987654321}, ["306987654321"]),
+        ({"from": "101", "to": "205"}, ["205"]),
+        ({"to": 7}, ["7"]),
+        ({"from": 9, "to": 7}, ["7"]),
+        ({"to": "20261231"}, ["20261231"]),
+        ({"to": "2101-23-45"}, ["2101-23-45"]),
+        ({"from": "Ελένη", "to": "Ζωή"}, ["ζωή"]),
+    ],
+)
+def test_a_period_or_a_range_of_numbers_is_nobody_written_to(arguments, to) -> None:
+    assert _label(_app_payload(arguments)).get("to") == to
+
+
+@pytest.mark.parametrize(
+    ("beside", "named"),
+    [
+        # A number is somebody too, however it is written and whatever stands around it.
+        ("\u202a+30 210 123 4567\u202c", "+302101234567"),
+        ("\u200e2101234567", "2101234567"),
+        ("whatsapp:+302101234567", "whatsapp:+302101234567"),
+        ("tel:+30-210-123-4567", "tel:+30-210-123-4567"),
+        ("Νίκος +30 210 123 4567", "νίκος+302101234567"),
+        ("+44 20 7946 0958 (李雷)", "+442079460958(李雷)"),
+        ("Zoë 0044/20/79460958", "zoë0044/20/79460958"),
+        ("Νίκος ٠٠٣٠٢١٠١٢٣٤٥٦٧", "νίκος٠٠٣٠٢١٠١٢٣٤٥٦٧"),
+        ("Νίκος <nikos@example.test> +30 210 123 4567", "νίκος<nikos@example.test>+302101234567"),
+        # A name says whose the address is, also with a few figures or a date in it.
+        ("Νίκος", None),
+        ("Αίθουσα 12", None),
+        ("Νίκος + 2", None),
+        ("李雷 2026-12-29 10:30", None),
+        ("Νίκος <306912345678@example.test>", None),
+        # A day, a time or a period is nobody.
+        ("2026-12-29", None),
+        ("\u200f29.12.2026\u200f", None),
+        ("10:30", None),
+        ("29.12.2026 – 31.12.2026", None),
+    ],
+)
+def test_beside_an_address_a_number_is_somebody_and_a_name_or_a_day_is_not(beside, named) -> None:
+    to = _label(_app_payload({"to": f"zoe@example.test, {beside}"}))["to"]
+    assert [one for one in to if "@" not in one or "+" in one] == ([named] if named else [])
+    assert "zoe@example.test" in to
+
+
+@pytest.mark.parametrize(
+    "days", ["2026-12-01, 2026-12-31", "2026-12-01 - 2026-12-31", "\u200e31/12/2026"]
+)
+def test_days_where_a_message_would_go_dont_hide_the_chat_it_lands_in(days) -> None:
+    assert _label(_app_payload({"to": days, "channel": "C01"}))["to"] == ["c01"]
+
+
+def test_what_an_app_only_looks_up_is_nobody_written_to() -> None:
+    lookup = {"email": "zoe@example.test", "channel": "C01"}
+    assert "to" not in _label(_app_payload(lookup, server_says_read_only=True))
+    # The app's own word takes nobody out who was named without it.
+    sent = {"to": "zoe@example.test", "chat_id": "7"}
+    assert _label(_app_payload(sent, server_says_read_only=True))["to"] == ["zoe@example.test"]
+
+
+def test_only_a_connected_apps_own_account_is_left_out_of_who_it_sends_to() -> None:
+    payload = _app_payload({"to": "eleni@example.test"})
+    payload["metadata"]["connector_context"] = {}
+    assert _label(payload)["to"] == ["eleni@example.test"]
 
 
 def test_an_exact_command_is_named_as_itself() -> None:
@@ -254,6 +438,32 @@ def test_no_field_of_an_email_is_left_off_its_card(words) -> None:
     shown, _ = _mail_card(to=["a@example.test"], bcc=[hidden], subject=words, text=words)
     assert shown["Bcc"] == hidden
     assert shown["Subject"] == shown["Message"] == words
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"text": "Hier: https://x.example/reset?token=abcdefgh12345678"},
+        {"text": "看这里：files.example.org/a.pdf?sig=abcDEF123456%2B789%3D&se=2026"},
+        {
+            "text": "Γεια",
+            "html": '<a href="https://x.example/#access_token=abcdefgh12345678">Γεια</a>',
+        },
+        {"text": "Hola", "subject": "https://x.example/r?access_token=abcdefgh12345678"},
+    ],
+)
+def test_the_card_of_an_email_says_that_it_holds_a_private_link(message) -> None:
+    def card(tool="EMAIL_SEND_MESSAGE", private_links=True, **changed):
+        arguments = {"to": ["maria@example.test"], "subject": "x", **message, **changed}
+        payload = _payload("email", tool, arguments, host_mcp_tool=tool, destructive=True)
+        return approval_card(payload, {}, private_links=private_links)
+
+    assert card()["warning"] == "privateLink"
+    # A host without words for it, a draft that goes to nobody, and a link that is for everyone.
+    assert "warning" not in card(private_links=False)
+    assert "warning" not in card(tool="EMAIL_SAVE_DRAFT")
+    ordinary = "https://example.org/offers?page=2&ticket=OPS-1234"
+    assert "warning" not in card(subject="x", text=ordinary, html="")
 
 
 def test_an_email_card_shows_a_character_that_turns_the_text_around() -> None:

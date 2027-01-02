@@ -39,6 +39,12 @@ def signature_size_and_time(signature: str) -> tuple[int, int]:
     return int(size), max(int(mtime_ns), int(ctime_ns))
 
 
+def kept_by_a_move(signature: str) -> tuple[str, ...]:
+    """What of a ``command_file_signature`` a file still has under another name: its size and the
+    time of its last change. Two that share it can be one file that was moved."""
+    return tuple(signature.split(":")[1:3])
+
+
 @dataclass(frozen=True)
 class InstructionCreation:
     relative_path: str

@@ -1207,6 +1207,18 @@ test("AlysisBridgeClient starts and parses generic structured code reviews", asy
   });
 
   assert.equal((await result).summary?.verdict, "approve");
+  assert.equal("reviewer" in (await result), false, "older engines name no reviewer");
+
+  for (const [index, reviewer, expected] of [
+    [2, { name: "strong", reason: "Εδώ κινούνται χρήματα." }, { name: "strong", reason: "Εδώ κινούνται χρήματα." }],
+    [3, { name: "cheap" }, { name: "cheap", reason: "" }],
+    [4, "strong", undefined]
+  ] as const) {
+    const named = client.codeReviewResult("job-review");
+    await fake.waitForRequests(index + 1);
+    fake.respond(index, { session_id: "session-1", job_id: "job-review", status: "completed", reviewer });
+    assert.deepEqual((await named).reviewer, expected);
+  }
 });
 
 test("AlysisBridgeClient round-trips durable structured tasks and questions", async () => {

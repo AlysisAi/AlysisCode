@@ -10,7 +10,8 @@ from typing import Any
 from .branding import env_get
 from .config import AppConfig, ConfigError
 
-_VALID_MODES = {"off", "warn", "strict"}
+_MODES_BY_STRICTNESS = ("off", "warn", "strict")
+_VALID_MODES = set(_MODES_BY_STRICTNESS)
 _VALID_BACKENDS = {"auto", "bwrap", "seatbelt", "windows-native", "windows-mxc"}
 # What happens when the mode asks for a sandbox and no backend is usable on this machine:
 # "refuse" (no command runs), or "ask" (each command runs on the host only after the user
@@ -100,24 +101,40 @@ def sandbox_for_permission_mode(
     return policy
 
 
-def cfg_for_permission_mode(cfg: AppConfig, permission_mode: str) -> AppConfig:
+def cfg_for_permission_mode(
+    cfg: AppConfig, permission_mode: str, *, over_environment: bool | None = None
+) -> AppConfig:
     """Return ``cfg`` with its sandbox decided by ``permission_mode``.
 
     For sessions where a person picks the mode and can answer approvals. A saved
     ``shell_sandbox.mode`` then no longer decides; an environment variable set for this
     process still does. Configurations that never go through here (one-shot runs, the IDE
     bridge, servers) resolve exactly as their config and environment say.
+
+    ``over_environment`` is for a mode chosen while the process runs, where its environment was
+    set for an earlier one: the stricter of the two then holds. ``None`` keeps what ``cfg`` has.
     """
     if permission_mode not in _PERMISSION_MODE_SANDBOXES:
         raise ConfigError(f"Unknown permission mode: {permission_mode!r}")
     bound = cfg.model_copy()
     bound._sandbox_permission_mode = permission_mode
+    if over_environment is not None:
+        bound._sandbox_mode_over_environment = over_environment
     return bound
 
 
 def permission_mode_of(cfg: object) -> str | None:
     """The permission mode that decides this configuration's sandbox, if one does."""
     return cfg._sandbox_permission_mode if isinstance(cfg, AppConfig) else None
+
+
+def sandbox_mode_over_environment(cfg: object) -> bool:
+    """Whether the permission mode of ``cfg`` bounds what the environment allows."""
+    return isinstance(cfg, AppConfig) and cfg._sandbox_mode_over_environment
+
+
+def stricter_sandbox_mode(one: str, other: str) -> str:
+    return max(one, other, key=_MODES_BY_STRICTNESS.index)
 
 
 def permission_mode_sandbox(cfg: AppConfig) -> PermissionModeSandbox | None:
@@ -138,6 +155,21 @@ HOST_SANDBOX_ENV = "ALYSIS_HOST_SANDBOX"
 def host_sandbox_holds_engine() -> bool:
     """Explicit launcher authority: only what started this process knows how it is confined."""
     return env_get(HOST_SANDBOX_ENV) == "1"
+
+
+# Set by a launcher whose machine has a network that nothing can be sent through, such as one
+# that only passes downloads from package sites on, and no service of its own to protect.
+NETWORK_ENDS_HERE_ENV = "ALYSIS_SHELL_SANDBOX_NETWORK_ENDS_HERE"
+
+
+def network_leads_out(network: str) -> bool:
+    """Whether a command with this network setting could change something somewhere else.
+
+    Explicit launcher authority, as in ``host_sandbox_holds_engine``: the engine can't see
+    from inside where a network ends. The launcher also answers for what listens in the machine
+    itself, which commands with a network can reach.
+    """
+    return network != "off" and env_get(NETWORK_ENDS_HERE_ENV) != "1"
 
 
 def additional_workspace_roots_from_environment() -> tuple[str, ...]:
@@ -437,6 +469,17 @@ def resolve_shell_sandbox_settings(cfg: AppConfig) -> ShellSandboxSettings:
         allowed=_VALID_UNAVAILABLE_FALLBACKS,
         default=unavailable_fallback,
     )
+    if policy is not None and sandbox_mode_over_environment(cfg):
+        # The environment is that of the mode this process started in. Its "refuse" is too: a
+        # command without a sandbox was then not to be asked about.
+        mode = stricter_sandbox_mode(mode, policy.mode)
+        if policy.filesystem_access == "read-only":
+            filesystem_access = "read-only"
+        unavailable_fallback = (
+            "refuse"
+            if cfg_map.get("unavailable_fallback") == "refuse"
+            else policy.unavailable_fallback
+        )
 
     # Resolve once for all consumers, including file tools and durable services.
     # Never probe availability here: a broken Windows bundle must not select host

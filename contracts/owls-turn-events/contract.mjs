@@ -72,14 +72,29 @@ function conforms(value, shape) {
 const toolReference = /(?:^|[^\p{L}\p{N}_])(?:mcp__|tool_call_)[\p{L}\p{N}_-]+(?=$|[^\p{L}\p{N}_])/iu;
 const diagnostic =
   /(?:^|\n)\s*(?:Traceback \(most recent call last\):|File "[^"\n]+", line \d+, in |at [^\n]+\([^\n]+:\d+:\d+\)\s*(?:\n|$))/u;
-const privateText = [
+// Private wherever it stands, also inside a link.
+const keys = [
   /-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----/u,
-  /\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)[\w_]{16,}|xox[baprs]-[\w-]{12,}|AKIA[A-Z0-9]{16})\b/u,
+  /\b(?:sk-[\w-]{16,}|(?:gh[pousr]_|github_pat_)[\w_]{16,}|xox[baprs]-[\w-]{12,})\b/u,
   /\bBearer\s+[A-Za-z0-9._~+/-]{12,}/iu,
-  /\b(?:api[_ -]?key|access[_ -]?token|password)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{12,}/iu,
+  /\b(?:api[_ -]?key|password)\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{12,}/iu,
   // The password of an address, unless it is already hidden.
   /:\/\/[^/\s:@]+:(?!(?:[•*]+|<redacted>)@)[^/\s@]+@/u,
 ];
+// In a link these let its reader in, which may be what the link is sent for.
+const waysIn = [
+  /\bAKIA[A-Z0-9]{16}\b/u,
+  /\baccess[_ -]?token\s*[:=]\s*["']?[A-Za-z0-9._~+/-]{12,}/iu,
+];
+const link =
+  /(?:[a-z][a-z0-9+.-]{1,31}:\/\/|www\.)[^\s"'<>\\^`{|}，。、；！？「」]+|(?:(?:[\p{L}\p{N}][\p{L}\p{N}_-]{0,62}\.){1,8}\p{L}{2,24}|localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?[/?#][^\s"'<>\\^`{|}，。、；！？「」]*/giu;
+const wayIn =
+  /([?&#;][\w.-]{0,40}(?:tokens?|jwt|sig|signatures?|auth|authorization|credentials?|tickets?|access[_-]?key[_-]?id)=)[^&#;]{12,}/giu;
+
+function holdsPrivateText(value, privateLinks) {
+  const rest = privateLinks ? value.replace(link, (found) => found.replace(wayIn, "$1")) : value;
+  return keys.some((pattern) => pattern.test(value)) || waysIn.some((pattern) => pattern.test(rest));
+}
 
 function isStructuredText(value) {
   const text = value.trim();
@@ -96,7 +111,7 @@ function isStructuredText(value) {
 function safeFields(value, shape) {
   if (shape.$ref) return safeFields(value, definition(shape.$ref));
   if (shape.type === "string") {
-    return !privateText.some((pattern) => pattern.test(value)) &&
+    return !holdsPrivateText(value, shape["x-owl-private-links"]) &&
       (!shape["x-owl-plain"] ||
         (!toolReference.test(value) && !diagnostic.test(value) && !isStructuredText(value)));
   }

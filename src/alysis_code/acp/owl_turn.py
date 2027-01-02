@@ -232,6 +232,9 @@ class OwlTurnStream:
     asked: str | None = None
     # This turn runs at Full access (_meta.alysis.approvalLevel), or the person chose it on a card.
     full_access: bool = False
+    # The person's own request in the owl's chat, as the host vouches for it (personRequest): not a
+    # routine's run, a run an outside event started, work another owl handed over, or a review.
+    persons_own: bool = False
     # The host keeps the person's standing choices and answers their cards (owlTurn.permissions 1).
     permissions: bool = False
     guarded: bool = False
@@ -240,6 +243,7 @@ class OwlTurnStream:
     chat_messages: bool = False
     page_failure: bool = False
     approval_copy: bool = False
+    private_links: bool = False
     milestone: str = ""
     opening_note: str = ""
     link_notice: threading.Event | None = None
@@ -297,12 +301,19 @@ class OwlTurnStream:
     answered_alone: bool = False
     work_needs_verification: bool = False
     unverified_other_tools: dict[str, str] = field(default_factory=dict)
+    # Work the host said was still running, by its id: the steps that wait for its end, and
+    # whether each only looked at it.
+    running_jobs: dict[str, dict[str, bool]] = field(default_factory=dict)
     unseen: UnseenSteps = field(default_factory=UnseenSteps)
     # Steps that may have changed something though they failed (their outcome unknown), even
     # once a look showed what they did: a retry of the whole request could do them again.
     uncertain_actions: int = 0
     # Inputs on the owl's own computer that went through this turn, seen or not.
     own_computer_acted: int = 0
+    # Steps that may have changed something and that only their own answer speaks for: a connected
+    # app's, a tool server's, or a command's on the person's computer. The person reads of it in
+    # the owl's reply alone.
+    answered_steps: int = 0
     reply_checked: bool = False
     last_answer: str = ""
     pending: str = ""
@@ -538,7 +549,9 @@ class OwlTurnStream:
         receipt = self.host_receipts.pop(raw_id, None)
         finished = _CONFIRMED_STEPS.get((receipt or {}).get("kind"), step.finished)
         decision = self.approved_calls.pop(raw_id, None)
-        if decision and not ok and cause is not None and not uncertain:
+        # A look at files that found nothing did go through: the owl's answer says what it found.
+        looked = step.activity.operation in {"read_file", "list_directory", "search_workspace"}
+        if decision and not ok and cause is not None and not uncertain and not looked:
             self.resolve(decision, "failed", "Didn't go through")
         if ok:
             self.steps_succeeded += 1
@@ -560,7 +573,10 @@ class OwlTurnStream:
                 self.named_handoffs.discard(step_id)
                 self.unverified_other_tools.pop(step_id, None)
                 self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
-                if receipt is not None and receipt.get("kind") == FILE_UNCHANGED_RECEIPT:
+                if receipt is not None and receipt.get("kind") in {
+                    FILE_UNCHANGED_RECEIPT,
+                    "ended",
+                }:
                     self.confirm_host_step(step, receipt)
             elif own_command:
                 self.confirm_host_step(step, receipt)
@@ -595,7 +611,9 @@ class OwlTurnStream:
                 self.unverified_other_tools.pop(step_id, None)
                 self.work_needs_verification = bool(self.unverified_other_tools) or self.making_file
                 self.host_proof.append({"kind": "verification", "ref": step_id})
-            if step.activity.kind in {"read", "search"} or step.activity.operation in {
+            if (receipt or {}).get("kind") == "running":
+                pass  # It showed that the work isn't over, and nothing of what that did.
+            elif step.activity.kind in {"read", "search"} or step.activity.operation in {
                 "search_web",
                 "fetch_web_page",
             }:
@@ -685,10 +703,34 @@ class OwlTurnStream:
             if step_id not in self.observed_reads:
                 self.observed_reads.append(step_id)
             self._seen_on_own_computer(self.unseen.follow(step_id, receipt))
+        elif kind == "running":
+            self.running_jobs.setdefault(receipt["job"], {})[step_id] = receipt["look"]
+            return
+        elif kind == "ended":
+            # Work that failed or was stopped: the owl saw its end, so the looks that waited for
+            # it, and a stop, leave nothing open. What the step that started it may have changed
+            # stays unconfirmed, as it does when the work fails at once.
+            waited = self.running_jobs.pop(receipt["job"], None)
+            for earlier, looked in (waited or {}).items():
+                if looked:
+                    self.unverified_other_tools.pop(earlier, None)
+            if waited is None and not receipt["look"]:
+                return
+            self.observed_reads.append(step_id)
         elif kind == "completed":
+            # The steps that started this work, or waited for it, end with it.
+            for earlier in self.running_jobs.pop(receipt.get("job"), ()):
+                self.unverified_other_tools.pop(earlier, None)
             # A server the host vouches for saw the step through to its end (a command that
             # exited 0). What it printed is what the owl saw, as a read is; it confirms no
             # outcome beyond that, so it is an observation, not a verification.
+            self.answered_steps += 1
+            if step_id not in self.observed_reads:
+                self.observed_reads.append(step_id)
+        elif kind == "answered":
+            # An app or tool server the person connected took the step and answered. That is what
+            # the owl saw, and its answer may say so. Asked again, the step would happen twice.
+            self.answered_steps += 1
             if step_id not in self.observed_reads:
                 self.observed_reads.append(step_id)
         elif kind == OWN_COMPUTER_COMMAND:
@@ -990,9 +1032,12 @@ class OwlTurnStream:
     @property
     def may_repeat_actions(self) -> bool:
         """Whether running the whole request again could repeat something this turn did: a
-        confirmed action, an input on the owl's own computer (seen or not), or a step whose
-        outcome is unknown. Reads, lists and looks are safe to repeat."""
-        return self.has_confirmed_actions or bool(self.own_computer_acted or self.uncertain_actions)
+        confirmed action, an input on the owl's own computer (seen or not), a step that only its
+        own answer speaks for, or one whose outcome is unknown. Reads, lists and looks are safe
+        to repeat."""
+        return self.has_confirmed_actions or bool(
+            self.own_computer_acted or self.answered_steps or self.uncertain_actions
+        )
 
     def fail(
         self,
@@ -1017,9 +1062,12 @@ class OwlTurnStream:
             reset_at=facts.get("resetAt"),
             weekly=facts.get("weekly") is True,
             request_limit=facts.get("requestLimit", ""),
+            code=facts.get("code"),
             higher_plan=self.higher_plan,
             completed=tuple(self.completed[-5:]),
+            # Without the owl's reply nobody tells the person what those steps answered.
             effects_uncertain=uncertain
+            or self.answered_steps > 0
             or any(failure.uncertain for failure in self.failed_steps.values()),
             operation=operation,
         )

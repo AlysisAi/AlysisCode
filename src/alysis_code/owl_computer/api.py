@@ -31,6 +31,7 @@ from ..bots.browser_tools import BrowserNotSent
 from ..bots.compute import ComputeCreationRefused, ComputeStopped
 from ..bots.desktop_linux import DesktopError, DesktopNotSent
 from ..bots.files import FILE_CHUNK_BYTES, MAX_FILE_BYTES
+from ..bots.human_input import paste_ignored
 from ..cancellation import CooperativeCancellationError
 from .host import Busy, ControlHeld, NotInControl, NoTurn, OwlComputers
 from .state import ShelfError
@@ -461,8 +462,8 @@ class _Handler(BaseHTTPRequestHandler):
         event = self._json().get("event")
         if not isinstance(event, dict):
             raise Refusal(HTTPStatus.BAD_REQUEST, "invalid", "An input event is required.")
-        self.server.computers.human_input(owl, event)
-        self._send_json(HTTPStatus.OK, {"done": True})
+        result = self.server.computers.human_input(owl, event)
+        self._send_json(HTTPStatus.OK, {"done": not paste_ignored(result)})
 
     def _export(self, caller, owl):
         self._host_only(caller)
@@ -491,7 +492,7 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
         try:
-            _owl, exchange, deliver = self.server.computers.viewer_stream(secret)
+            owl, exchange, deliver = self.server.computers.viewer_stream(secret)
         except NotInControl as exc:
             self._send_json(
                 HTTPStatus.NOT_FOUND, {"error": {"code": "not_found", "message": str(exc)}}
@@ -505,7 +506,12 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
         self.close_connection = True
         try:
-            bridge(WebSocket(self.rfile, self.connection), exchange, deliver)
+            bridge(
+                WebSocket(self.rfile, self.connection),
+                exchange,
+                deliver,
+                typing=lambda inputs: self.server.computers.typing(owl, inputs),
+            )
         except Exception as exc:
             print("alysis computer serve: a viewer ended with an error", file=sys.stderr)
             traceback.print_exception(exc, file=sys.stderr)

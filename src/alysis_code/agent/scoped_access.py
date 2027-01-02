@@ -11,9 +11,11 @@ user turn, for file-tool reads only. It is not a turn grant: commands inherit
 nothing from it and it never admits a write.
 
 In "Ask first" a new file outside the project is one question: the folder access and
-the file's text are the same call, so one card shows both. Deleting files there is one
-question too: the access card names each of them and says that it goes. Reading back
-exactly the file such a write left, unchanged, asks nothing: its text came from this chat.
+the file's text are the same call, so one card shows both, unless they are too long for one
+message. Deleting files there is one question too: the access card names each of them and
+says that it goes. An owl asks the same way, and its card for deleting still goes to a
+person every time. Reading back exactly the file such a write left, unchanged, asks
+nothing: its text came from this chat.
 
 With Full access and no sandbox nothing is asked for or granted: a file tool works on an
 outside file as a command there does. Alysis's own data, credential folders, agent and
@@ -35,8 +37,9 @@ from typing import Any
 from uuid import uuid4
 
 from ..command_deletes import MAX_LISTED
+from ..command_redaction import CHANGED_LINES
 from ..config import ConfigError, split_verify_command_parts
-from ..host_file_policy import HostFilePolicy, SecondPlaceError
+from ..host_file_policy import HostFilePolicy, HostFilePolicyError, SecondPlaceError
 from ..macos_access import FileIdentity, environment_identity, environment_names, file_identity
 from ..macos_network import (
     SocketIdentity,
@@ -48,7 +51,19 @@ from ..project_folders import allowed_roots
 from ..sandbox_settings import ShellSandboxSettings
 from ..sensitive_paths import in_key_folder
 from ..surface import ApprovalRequest
-from ..tools.fs import FilePrecondition, FsError, capture_file_precondition, classify_sensitive_path
+from ..surface.types import StandingApproval
+from ..text_file_encoding import UNKNOWN_ENCODING
+from ..tools.fs import (
+    FilePrecondition,
+    FsError,
+    PreparedFsEdit,
+    PreparedFsWrite,
+    capture_file_precondition,
+    classify_sensitive_path,
+    prepare_fs_edit,
+    prepare_fs_write,
+    text_to_replace,
+)
 from .errors import ApprovalDeclinedError
 from .sandbox_access_store import SandboxAccessStore
 
@@ -97,6 +112,76 @@ class NewFile:
 
         diff = _unified_diff("", content, path.relative_to(folder).as_posix())
         return cls(path, folder, content, diff)
+
+
+@dataclass(frozen=True, slots=True)
+class ChangedFile:
+    """What one fs_write or fs_edit call would make of a file whose reading is already allowed.
+
+    The card shows lines that are in the file now, so nothing is proposed for any other file.
+    ``prepared`` holds the state of that file too: a call that prepares the same makes the same.
+    """
+
+    folder: Path
+    kind: str
+    prepared: PreparedFsEdit | PreparedFsWrite
+    diff: str
+    in_owl_chat: bool = False
+
+    @property
+    def path(self) -> Path:
+        return self.prepared.path_obj
+
+    def as_request(self) -> ApprovalRequest:
+        """The question this change would ask by itself."""
+        name = self.path.relative_to(self.folder).as_posix()
+        return ApprovalRequest(kind=self.kind, reason="", preview=self.diff, files=[name])
+
+    @classmethod
+    def proposed(
+        cls, kind: str, named: Path, folder: Path, args: dict[str, Any], *, in_owl_chat: bool
+    ) -> ChangedFile | None:
+        path = named.resolve()
+        if (
+            named.is_symlink()
+            or not path.is_relative_to(folder)
+            or classify_sensitive_path(str(path)).sensitive
+        ):
+            return None
+        name = path.relative_to(folder).as_posix()
+        prepared: PreparedFsEdit | PreparedFsWrite
+        try:
+            if kind == "fs_edit":
+                prepared = prepare_fs_edit(root=folder, path=name, edits=args.get("edits") or [])
+                before = prepared.original_text
+            else:
+                if not isinstance(args.get("content"), str):
+                    return None
+                prepared = prepare_fs_write(
+                    root=folder, path=name, content=args["content"], encoding=args.get("encoding")
+                )
+                before = text_to_replace(prepared)
+        except (FsError, OSError, ValueError):
+            return None  # The tool itself says what is wrong, as it always did.
+        if prepared.encoding == UNKNOWN_ENCODING or not prepared.precondition.exists:
+            return None
+        from .tools_assembly import _MAX_CHANGE_PREVIEW_CHARS, _unified_diff
+
+        diff = _unified_diff(before, prepared.new_text, name)
+        if not 0 < len(diff) <= _MAX_CHANGE_PREVIEW_CHARS:
+            return None
+        return cls(folder, kind, prepared, diff, in_owl_chat)
+
+
+# The longest line that the app takes from the engine (its ideBridgeProtocol.ts), without the room
+# for the paths and the rest of a question. It stops an engine that sends a longer one.
+_LONGEST_MESSAGE = 1024 * 1024 - 64 * 1024
+
+
+def _fits_one_message(*texts: str) -> bool:
+    """Whether one question can hold these texts: the message about it (ide/stdio_bridge.py) has
+    each of them twice, and escapes every sign beyond ASCII."""
+    return 2 * sum(len(json.dumps(text)) for text in texts) <= _LONGEST_MESSAGE
 
 
 def _state_on_disk(path: Path) -> tuple[int, ...] | None:
@@ -178,6 +263,55 @@ _FILE_TOOL_PATHS = {
     "asset_view": ("path",),
     "artifact_check": ("path",),
 }
+FILE_TOOLS = frozenset(_FILE_TOOL_PATHS)
+# What is made from a document always goes into the workspace; its source is only read.
+READING_TOOLS = frozenset(
+    {
+        "fs_read",
+        "fs_list",
+        "search_rg",
+        "symbol_search",
+        "document_operation",
+        "asset_view",
+        "artifact_check",
+    }
+)
+
+
+def asks_for_folders() -> bool:
+    """Whether a step can be given one more folder here, once a person or a rule allows it."""
+    return os.name == "nt" or sys.platform == "darwin"
+
+
+def _folder_read(name: str, target: Path) -> Path:
+    """The folder a file tool's call is about: the one it goes through, or the one of its file."""
+    whole = name in {"fs_list", "search_rg", "symbol_search"} or (
+        name == "document_operation" and target.is_dir()
+    )
+    return target if whole else target.parent
+
+
+def _each_named_path(
+    name: str, args: dict[str, Any], change: Callable[[str], str]
+) -> dict[str, Any]:
+    """The arguments of a file tool call with ``change`` applied to every path they name."""
+    changed = dict(args)
+    for key in _FILE_TOOL_PATHS.get(name, ()):
+        if isinstance(args.get(key), str) and args[key]:
+            changed[key] = change(args[key])
+    if name == "fs_delete" and isinstance(args.get("paths"), list):
+        changed["paths"] = [
+            change(value) if isinstance(value, str) else value for value in args["paths"]
+        ]
+    if name == "document_operation" and isinstance(args.get("sources"), list):
+        changed["sources"] = [
+            {**part, "path": change(part["path"])}
+            if isinstance(part, dict) and isinstance(part.get("path"), str) and part["path"]
+            else part
+            for part in args["sources"]
+        ]
+    return changed
+
 
 PERMISSIONS_SCHEMA = {
     "type": "object",
@@ -297,6 +431,14 @@ _GIT_METADATA_DESCRIPTIONS = {
         "other protected app state stays protected. Operation scope only."
     ),
 }
+
+
+# permissions.read_files as Windows' tools describe it, for the same reason.
+WINDOWS_READ_FILES_DESCRIPTION = (
+    "Exact files, such as an SSH key, known_hosts or a tool's credential configuration, named "
+    "by their full path in the command too. The only way to a key folder such as .ssh, which "
+    "read_folders never opens. A person approves it for one operation."
+)
 
 
 def git_metadata_description(platform: str) -> str:
@@ -461,8 +603,13 @@ class ScopedAccess:
         events_since: Callable | None = None,
         access_store: SandboxAccessStore | None = None,
         validate_reuse: Callable[[ApprovalRequest], None] | None = None,
-        asks_once_for: Callable[[ApprovalRequest, NewFile | DeletedFiles], bool] | None = None,
+        reads_unasked: Callable[[ApprovalRequest, bool], str | None] | None = None,
+        asks_once_for: (
+            Callable[[ApprovalRequest, NewFile | ChangedFile | DeletedFiles], dict[str, Any] | None]
+            | None
+        ) = None,
         full_access: bool = False,
+        reads_freely: Callable[[ApprovalRequest], StandingApproval | None] | None = None,
     ):
         self.root = root.resolve()
         self.settings = settings
@@ -471,13 +618,18 @@ class ScopedAccess:
         # Full access without a sandbox: commands already reach the whole computer without
         # asking, so the file tools need no grant either. Nothing is granted or remembered.
         self.full_access = full_access
+        # Where no folder can be asked for (Linux): says which reads need nobody's answer, a
+        # routine's in its owl's own chats (free_read_folder). Nothing else opens there.
+        self.reads_freely = reads_freely
         self.policy = policy
         self.record = record
         self.events_since = events_since
         self.access_store = access_store
         self.validate_reuse = validate_reuse
-        # Whether one card may ask for the folder access and what the call does there together.
+        # What a card that asks for the folder access and what the call does there together must
+        # carry, or None where these stay two questions.
         self.asks_once_for = asks_once_for
+        self.reads_unasked = reads_unasked
         self._cursor = 0
         self._generation = 0
         self._turn_grant: AccessGrant | None = None
@@ -491,7 +643,8 @@ class ScopedAccess:
         # they only say where a check without access of its own cannot work.
         self._reviewed_folders: set[Path] = set()
         # What the last approval showed the call would do, until that call takes it.
-        self._approved_change: NewFile | DeletedFiles | None = None
+        self._approved_change: NewFile | ChangedFile | DeletedFiles | None = None
+        self._decided_by_rule = False
 
     @staticmethod
     def _profile_fingerprint(payload: dict) -> str:
@@ -766,7 +919,7 @@ class ScopedAccess:
         files: tuple[str, ...] = (),
         cwd: str | None = None,
         file_reads_for_turn: bool = False,
-        change: NewFile | DeletedFiles | None = None,
+        change: NewFile | ChangedFile | DeletedFiles | None = None,
         for_file_tool: bool = False,
     ) -> AccessGrant:
         # file_reads_for_turn is set by external_file_root only, never from model
@@ -1180,26 +1333,49 @@ class ScopedAccess:
                 ),
             },
         )
-        asks_once = (
-            change is not None
-            and self.asks_once_for is not None
-            and self.asks_once_for(request, change)
-        )
-        if asks_once:
-            request = replace(
-                request, metadata={**request.metadata, "allow_for_session_disabled": True}
+        with_change = preview
+        if isinstance(change, (NewFile, ChangedFile)):
+            # Each line by itself in a field of its own: it is text, so whoever hides secrets in
+            # this request, which stands for commands, never reads it as a shell would.
+            lines = change.diff.removesuffix("\n").split("\n")
+            with_change = json.dumps(
+                {CHANGED_LINES: lines, **details}, ensure_ascii=False, indent=2
             )
-        if asks_once and isinstance(change, NewFile):
+            if not _fits_one_message(command, with_change):
+                change = None
+        both = (
+            self.asks_once_for(request, change)
+            if change is not None and self.asks_once_for is not None
+            else None
+        )
+        asks_once = both is not None
+        if both is not None and change is not None:
             request = replace(
                 request,
-                reason=f"Create a new file outside this task's folder: {change.path}; "
-                + request.reason,
-                # Plain text, so that the lines read as lines on every card.
-                preview=f"{change.diff}\n{json.dumps(details, ensure_ascii=False, indent=2)}",
+                metadata={
+                    **request.metadata,
+                    **both,
+                    "allow_for_session_disabled": True,
+                    # Whoever answers must know that a yes also does this.
+                    "includes_change": change.as_request().kind,
+                    **(
+                        {"changes_file": "own_chat" if change.in_owl_chat else "outside"}
+                        if isinstance(change, ChangedFile)
+                        else {}
+                    ),
+                },
+            )
+        if asks_once and isinstance(change, (NewFile, ChangedFile)):
+            what = "Create a new" if isinstance(change, NewFile) else "Change a"
+            request = replace(
+                request,
+                reason=f"{what} file outside this task's folder: {change.path}; " + request.reason,
+                preview=with_change,
             )
         decision = self.approve(request)
         if not decision.allow:
             raise ApprovalDeclinedError("sandbox_access")
+        self._decided_by_rule = decision.status == "allowed_by_policy"
         latest = self._current()
         if generation != self._generation or latest != current:
             raise ConfigError("The conversation changed during approval. Request access again.")
@@ -1311,23 +1487,101 @@ class ScopedAccess:
 
     def file_paths(self, name: str, args: dict[str, Any]) -> list[Path]:
         """The paths a file tool call names."""
-        values = [
-            args[key]
-            for key in _FILE_TOOL_PATHS.get(name, ())
-            if isinstance(args.get(key), str) and args[key]
+        paths: list[Path] = []
+
+        def note(value: str) -> str:
+            paths.append(Path(value) if Path(value).is_absolute() else self.root / value)
+            return value
+
+        _each_named_path(name, args, note)
+        return paths
+
+    def without_parent_steps(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        """The same call with the real folder in place of a ``..`` that leads outside.
+
+        The place that is judged and shown to a person is then the one the tool opens.
+        """
+        roots = allowed_roots(self.root)
+
+        def real(value: str) -> str:
+            path = Path(value) if Path(value).is_absolute() else self.root / value
+            if ".." not in path.parts or any(path.resolve().is_relative_to(r) for r in roots):
+                return value
+            # The last name stays as it is: a link there is not what it points to.
+            return str(path.resolve() if path.name == ".." else path.parent.resolve() / path.name)
+
+        return _each_named_path(name, args, real)
+
+    def free_read_folder(self, name: str, args: dict[str, Any]) -> DirectoryIdentity | None:
+        """The folder outside the workspace that this call may read with nobody's answer, or None.
+
+        Asks nobody, grants nothing and remembers nothing: the answer covers this one call.
+        """
+        if self.reads_freely is None or name not in READING_TOOLS:
+            return None
+        paths = self.file_paths(name, args)
+        resolved = [path.resolve() for path in paths]
+        roots = allowed_roots(self.root)
+        external = [
+            path
+            for path, real in zip(paths, resolved, strict=True)
+            if not any(real.is_relative_to(root) for root in roots)
         ]
-        if name == "fs_delete" and isinstance(args.get("paths"), list):
-            values.extend(value for value in args["paths"] if isinstance(value, str))
-        if name == "document_operation" and isinstance(args.get("sources"), list):
-            values.extend(
-                part["path"]
-                for part in args["sources"]
-                if isinstance(part, dict) and isinstance(part.get("path"), str) and part["path"]
+        if not external:
+            return None
+        folder = _folder_read(name, external[0].resolve())
+        try:
+            for path in external:
+                _reject_metadata_permission_root(path)
+                _reject_metadata_permission_root(path.resolve())
+                if self.policy is not None:
+                    self.policy.guard_read(self.root, str(path))
+        except (ConfigError, HostFilePolicyError, OSError):
+            return None
+        public = {
+            key: value
+            for key, value in args.items()
+            if isinstance(key, str) and not key.startswith("_")
+        }
+        answer = self.reads_freely(
+            SandboxAccessApproval(
+                kind="sandbox_access",
+                reason=f"Run {name} on the explicitly requested external path",
+                command=f"{name} {json.dumps(public, ensure_ascii=False)}",
+                files=list(dict.fromkeys((*map(str, paths), str(folder)))),
+                preview=json.dumps(
+                    {"tool": name, "read_folders": [str(folder)]}, ensure_ascii=False
+                ),
+                metadata={
+                    "access": "read",
+                    "tool": name,
+                    "cwd": str(self.root),
+                    "scope": "operation",
+                },
             )
-        return [Path(value) if Path(value).is_absolute() else self.root / value for value in values]
+        )
+        if answer is None or not answer.settled:
+            return None
+        if answer.outcome != "allow":
+            raise ConfigError(answer.reason)
+        try:
+            identity = directory_identity(str(folder))
+        except (ConfigError, OSError):
+            return None
+        # What the answer was about must still be there: a link put in its way leads elsewhere.
+        if Path(identity.path) != folder or [path.resolve() for path in paths] != resolved:
+            raise ConfigError("The requested path changed. No action ran; try again.")
+        if any(not path.is_relative_to(folder) for path in resolved):
+            raise ConfigError(
+                "Files outside the workspace can be used together only from one folder. "
+                "Copy the others into the workspace and use the copies."
+            )
+        identity.check()
+        return identity
 
     def external_file_root(self, name: str, args: dict[str, Any]) -> DirectoryIdentity | None:
         self._approved_change = None  # An answer counts for its own call only.
+        self._decided_by_rule = False
         paths = self.file_paths(name, args)
         # Host-selected project folders are already authorized for this tool call.
         # Read the live scope here so detached folders require a new approval.
@@ -1363,10 +1617,7 @@ class ScopedAccess:
         target = (
             external[0].resolve() if self.full_access or sys.platform == "darwin" else external[0]
         )
-        whole_folder = name in {"fs_list", "search_rg", "symbol_search"} or (
-            name == "document_operation" and target.is_dir()
-        )
-        candidate = target if whole_folder else target.parent
+        candidate = _folder_read(name, target)
         if self.full_access and len(paths) > 1:
             # A grant never widens to a common parent. Here none is made: the folder is only
             # where the tool counts its names from.
@@ -1389,16 +1640,7 @@ class ScopedAccess:
                 if self.full_access
                 else "Cross-folder copy/move needs shell_run with the exact read/write folders requested."
             )
-        # What is made from a document always goes into the workspace; its source is only read.
-        read_only = name in {
-            "fs_read",
-            "fs_list",
-            "search_rg",
-            "symbol_search",
-            "document_operation",
-            "asset_view",
-            "artifact_check",
-        }
+        read_only = name in READING_TOOLS
         if self.full_access:
             self._check_full_access(name, paths, identity, read_only=read_only)
             if [path.resolve() for path in paths] != resolved_paths:
@@ -1446,9 +1688,11 @@ class ScopedAccess:
                 raise ConfigError("Sandbox access changed during approval. Request access again.")
         elif not granted:
             remember = read_only and self.events_since is not None
-            change: NewFile | DeletedFiles | None = None
+            change: NewFile | ChangedFile | DeletedFiles | None = None
             if name == "fs_write" and not os.path.lexists(paths[0]):
                 change = NewFile.proposed(resolved_paths[0], candidate, args.get("content"))
+            elif name in {"fs_write", "fs_edit"}:
+                change = self._change_to_a_readable_file(name, paths[0], candidate, args)
             elif name == "fs_delete":
                 change = DeletedFiles.proposed(paths, resolved_paths, candidate)
             self.prepare(
@@ -1477,11 +1721,34 @@ class ScopedAccess:
             raise ConfigError(
                 "The requested path changed during approval. No action ran; request access again."
             )
-        if remember:
+        # A rule answers for each file itself. Only a yes to the folder counts for its other files.
+        if remember and not self._decided_by_rule:
             self._turn_file_reads = tuple(dict.fromkeys((*self._turn_file_reads, identity)))
         return identity
 
-    def take_approved_change(self) -> NewFile | DeletedFiles | None:
+    def _change_to_a_readable_file(
+        self, name: str, path: Path, folder: Path, args: dict[str, Any]
+    ) -> ChangedFile | None:
+        """The exact change, if reading this file would take no question now."""
+        if self.reads_unasked is None:
+            return None
+        path = path.parent.resolve() / path.name
+        may_read = self.reads_unasked(
+            SandboxAccessApproval(
+                kind="sandbox_access",
+                reason="Shows what a change replaces",
+                command=f"fs_read {json.dumps({'path': str(path)}, ensure_ascii=False)}",
+                files=[str(path), str(folder)],
+                preview=json.dumps({"tool": "fs_read", "read_folders": [str(folder)]}),
+                metadata={"access": "read", "tool": "fs_read"},
+            ),
+            self._remembered_file_read(folder),
+        )
+        if not may_read:
+            return None
+        return ChangedFile.proposed(name, path, folder, args, in_owl_chat=may_read == "own_chat")
+
+    def take_approved_change(self) -> NewFile | ChangedFile | DeletedFiles | None:
         """What the last approval showed; it answers for one call only."""
         approved, self._approved_change = self._approved_change, None
         return approved

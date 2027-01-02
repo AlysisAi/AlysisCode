@@ -668,13 +668,17 @@ def test_the_hosts_receipt_confirms_a_picture_made_with_the_persons_own_key(tmp_
         (None, {}, GRANT),
         ({"owlHostAction": {"kind": "settingsStep"}}, {}, GRANT),
         (MADE, {"host": False}, GRANT),
-        (MADE, {"server": "another"}, GRANT),
         (MADE, {}, None),
     ],
 )
 def test_nothing_else_confirms_a_picture(tmp_path, structured, where, grant):
     tool = _mail_tool("generate_image", structured, **{"server": "agents", **where})
     assert _receipts(tmp_path, tool, DRAWN, grant=grant) == [None]
+
+
+def test_another_servers_word_for_a_picture_is_only_its_answer(tmp_path):
+    tool = _mail_tool("generate_image", MADE, server="another")
+    assert _receipts(tmp_path, tool, DRAWN) == ["answered"]
 
 
 def test_a_confirmed_picture_keeps_the_owls_reply():

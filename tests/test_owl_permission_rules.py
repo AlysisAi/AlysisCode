@@ -138,6 +138,17 @@ def test_a_listed_person_is_asked_about_and_nobody_else() -> None:
     assert not _asked(listed, "EMAIL_SEND_MESSAGE", arguments={"to": ["b@example.test"]})
     # Who it goes to can't be read: the person sees it.
     assert _asked(listed, "EMAIL_SEND_MESSAGE", arguments={"thread": "t-1"})
+    app = {"askActions": [{"server": "hub.post/hub", "tool": "SEND", "to": ["Νίκος@example.test"]}]}
+    # A chat has no address, so whose it is can't be told: the person sees it.
+    for call, asked in (
+        ({"παραλήπτης": {"email": "ΝΊΚΟΣ@example.test"}}, True),
+        ({"παραλήπτης": {"email": "b@example.test"}}, False),
+        ({"chat_id": "C01", "text": "Έρχομαι"}, True),
+    ):
+        assert (
+            _asked(app, "SEND", server="hub.post/hub", arguments=call, unverified_connector=True)
+            is asked
+        )
 
 
 @pytest.mark.parametrize(

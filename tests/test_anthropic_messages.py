@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
+from alysis_code.agent.session import create_session
+from alysis_code.config import AppConfig
 from alysis_code.llm.anthropic_messages import (
     AnthropicMessagesClient,
     _anthropic_messages_from_messages,
@@ -15,6 +19,8 @@ from alysis_code.llm.anthropic_messages import (
 from alysis_code.llm.base import require_omitted_reasoning_display
 from alysis_code.llm.metadata import (
     PROVIDER_METADATA_KEY,
+    REQUEST_CONTEXT_MESSAGE_KEY,
+    REQUEST_ONLY_MESSAGE_KEY,
     assistant_message_from_response,
     attach_provider_metadata_to_assistant_message,
     stamp_provider_metadata_for_route,
@@ -27,6 +33,9 @@ from alysis_code.provider_telemetry import (
     last_provider_call_summary,
     reset_provider_telemetry_for_tests,
 )
+from alysis_code.runtime_kind import RuntimeKind
+from alysis_code.session_reopen import reopen_session
+from alysis_code.surface import NoopSurface
 
 
 def _client(transport: httpx.BaseTransport) -> AnthropicMessagesClient:
@@ -255,6 +264,7 @@ _DONE = {"content": [{"type": "text", "text": "Fertig."}], "role": "assistant"}
 @pytest.fixture
 def no_refusals_known(monkeypatch):
     monkeypatch.setattr("alysis_code.llm.anthropic_messages._NO_INSTRUCTIONS_IN_PLACE", set())
+    monkeypatch.setattr("alysis_code.llm.anthropic_messages._THINKING_IS_CHECKED", set())
 
 
 def test_an_instruction_in_the_middle_changes_nothing_that_was_sent_before(no_refusals_known):
@@ -3270,12 +3280,23 @@ def test_saved_effort_the_model_lacks_does_not_block_the_chat(
     assert ("thinking" in sent[0]) == (output_effort is not None)
 
 
-def _api_that_checks_thinking(refusals: list[str]) -> Callable[[httpx.Request], httpx.Response]:
+def _api_that_checks_thinking(
+    refusals: list[str],
+    *,
+    accepted: list[dict[str, Any]] | None = None,
+    steps: int | None = None,
+    takes_the_role: bool = True,
+) -> Callable[[httpx.Request], httpx.Response]:
     """Refuses replayed thinking the way Anthropic documents it for its newest models.
 
     A signature holds the system prompt, the tools and the messages before its block, and the
-    block of thinking before it. Cache markers don't count.
+    block of thinking before it. Cache markers don't count. With ``steps``, every reply of that
+    number ends the turn. ``accepted`` gets the requests that were answered.
     """
+    accepted = [] if accepted is None else accepted
+
+    def sign(value: Any) -> str:
+        return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
     def plain(value: Any) -> Any:
         if isinstance(value, dict):
@@ -3284,6 +3305,15 @@ def _api_that_checks_thinking(refusals: list[str]) -> Callable[[httpx.Request], 
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content)
+        roles = [message["role"] for message in body["messages"]]
+        if "system" in roles and not takes_the_role:
+            refusals.append("Invalid Messages role.")
+            return httpx.Response(400, json={"error": {"message": refusals[-1]}})
+        for index in (index for index, role in enumerate(roles) if role == "system"):
+            assert roles[index - 1] == "user" and roles[index + 1 : index + 2] in (
+                [],
+                ["assistant"],
+            )
         before = [plain(body.get("system")), plain(body.get("tools"))]
         previous = None
         for index, message in enumerate(body["messages"]):
@@ -3293,7 +3323,7 @@ def _api_that_checks_thinking(refusals: list[str]) -> Callable[[httpx.Request], 
                 if block["type"] != "thinking":
                     kept.append(plain(block))
                     continue
-                if block["signature"] != json.dumps([before, previous and hash(previous)]):
+                if block["signature"] != sign([before, previous]):
                     refusals.append(
                         f"messages.{index}.content.{place}: Invalid `signature` in `thinking` "
                         "block. The block is bound to a different conversation. Remove the block, "
@@ -3305,11 +3335,14 @@ def _api_that_checks_thinking(refusals: list[str]) -> Callable[[httpx.Request], 
         if request.url.path.endswith("/count_tokens"):
             return httpx.Response(200, json={"input_tokens": 60})
         before.append(["assistant", []])
-        signature = json.dumps([before, previous and hash(previous)])
-        number = len(body["messages"])
+        signature = sign([before, previous])
+        accepted.append(body)
+        number = len(accepted)
+        use = {"type": "tool_use", "id": f"toolu_{number}", "name": "fs_read", "input": {}}
+        ends = steps and not number % steps
         content = [
             {"type": "thinking", "thinking": "", "signature": signature},
-            {"type": "tool_use", "id": f"toolu_{number}", "name": "fs_read", "input": {}},
+            {"type": "text", "text": "Έτοιμο."} if ends else use,
         ]
         if not body.get("stream"):
             return httpx.Response(200, json={"role": "assistant", "content": content})
@@ -3374,6 +3407,195 @@ def test_a_chat_goes_on_when_its_earlier_thinking_is_refused(change: str, stream
     chat[0] = {"role": "system", "content": "Startup, neu."}
     step()
     assert len(refusals) == 2
+
+
+def _thoughts(request: dict[str, Any]) -> int:
+    return json.dumps(request["messages"]).count('"type": "thinking"')
+
+
+def _cache_markers_are_settled(request: dict[str, Any]) -> bool:
+    """Not more than the API takes, and none on what the app adds for one request."""
+    marked = [
+        (message["role"], block["type"])
+        for message in request["messages"]
+        for block in message["content"]
+        if "cache_control" in block
+    ]
+    return json.dumps(request).count('"cache_control"') <= 4 and not (
+        {("system", "text"), ("user", "text")} & set(marked)
+    )
+
+
+def _chat_session(tmp_path: Path, client: AnthropicMessagesClient, *, stream: bool = False):
+    project = tmp_path / "project"
+    project.mkdir(exist_ok=True)
+    (project / "σημειώσεις.txt").write_text("42\n", encoding="utf-8")
+    return create_session(
+        cfg=AppConfig(model=client.model, routing_mode="code_only", stream=stream),
+        root=project,
+        mode="review",
+        yes=True,
+        max_steps=20,
+        no_log=False,
+        surface=NoopSurface(),
+        runtime_kind=RuntimeKind.INTERACTIVE_CHAT,
+        hooks_enabled=False,
+        client_override=client,
+        compactor_client_override=client,
+        session_log_dir_override=tmp_path / "sessions",
+        session_id_override="chat",
+    )
+
+
+@pytest.mark.parametrize("takes_the_role", [True, False], ids=["api", "role-refused"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_turns_and_a_reopened_chat_keep_all_thinking_without_a_refusal(
+    tmp_path: Path, no_refusals_known, stream: bool, takes_the_role: bool
+) -> None:
+    refusals: list[str] = []
+    accepted: list[dict[str, Any]] = []
+    client = _official(
+        _api_that_checks_thinking(
+            refusals, accepted=accepted, steps=4, takes_the_role=takes_the_role
+        )
+    )
+
+    first = _chat_session(tmp_path, client, stream=stream)
+    try:
+        for text in ("Διάβασε τις σημειώσεις.", "Und jetzt noch einmal."):
+            assert first.run_turn(text) == 0
+    finally:
+        first.close()
+    # The app's instructions for the turn are sent, and none of its marks.
+    assert "Persistent memory is available." in json.dumps(accepted[-1])
+    assert "_alysis" not in json.dumps(accepted)
+    assert len(accepted) == 8
+    second = _chat_session(tmp_path, client, stream=stream)
+    try:
+        reopen_session(second)
+        assert second.run_turn("もう一度お願いします。") == 0
+    finally:
+        second.close()
+    assert refusals == ([] if takes_the_role else ["Invalid Messages role."])
+    assert [_thoughts(request) for request in accepted] == list(range(12))
+    assert all(_cache_markers_are_settled(request) for request in accepted)
+
+
+def test_context_of_one_message_costs_no_refusal_after_the_first(
+    tmp_path: Path, no_refusals_known
+) -> None:
+    refusals: list[str] = []
+    accepted: list[dict[str, Any]] = []
+    client = _official(_api_that_checks_thinking(refusals, accepted=accepted, steps=3))
+    session = _chat_session(tmp_path, client)
+    try:
+        for number in range(3):
+            shown = f"Έξοδος τερματικού {number}"
+            assert session.run_turn("Τι λέει;", ephemeral_user_messages=[shown]) == 0
+            assert shown in json.dumps(accepted[-1], ensure_ascii=False)
+    finally:
+        session.close()
+    # The next message no longer has it, so what was thought under it is not valid any more.
+    assert [_thoughts(request) for request in accepted] == [0, 1, 2] * 3
+    assert len(refusals) == 1
+
+
+def _step_with_notes(client: AnthropicMessagesClient, chat: list, notes: list) -> None:
+    """One step as a turn does it: what is for this request only follows the conversation."""
+    before = json.dumps(chat)
+    reply = client.chat(messages=[*chat, *notes])
+    assert json.dumps(chat) == before
+    chat.append(assistant_message_from_response(reply))
+    for call in reply.tool_calls:
+        chat.append({"role": "tool", "tool_call_id": call.id, "content": "結果"})
+
+
+def _note(text: str, role: str = "system") -> dict[str, Any]:
+    return {"role": role, "content": text, REQUEST_ONLY_MESSAGE_KEY: True}
+
+
+def test_a_note_for_one_step_costs_the_thinking_of_that_step_only(no_refusals_known) -> None:
+    refusals: list[str] = []
+    accepted: list[dict[str, Any]] = []
+    client = _official(_api_that_checks_thinking(refusals, accepted=accepted))
+    chat: list[dict[str, Any]] = [
+        {"role": "system", "content": "Startup."},
+        {"role": "user", "content": "Διόρθωσε τον υπολογισμό."},
+    ]
+    turn = _note("Prüfe zuerst die Tests.")
+    for _ in range(2):
+        _step_with_notes(client, chat, [turn])
+    _step_with_notes(client, chat, [turn, _note("Μόνο ένα βήμα ακόμη.")])
+    assert accepted[-1]["messages"][-1]["content"][0]["text"].endswith("Μόνο ένα βήμα ακόμη.")
+    for _ in range(2):
+        _step_with_notes(client, chat, [turn])
+    # The API says once that it checks. A later note, in any chat of this process, costs nothing.
+    assert len(refusals) == 1
+    assert [_thoughts(request) for request in accepted] == [0, 1, 2, 2, 3]
+    _step_with_notes(client, chat, [turn, _note("最後の一歩です。")])
+    _step_with_notes(client, chat, [turn])
+    assert len(refusals) == 1
+    assert [_thoughts(request) for request in accepted[-2:]] == [4, 4]
+    last = json.dumps(accepted[-1], ensure_ascii=False)
+    assert last.count("Prüfe zuerst die Tests.") == 1
+    assert "Μόνο ένα βήμα ακόμη." not in last and "最後の一歩です。" not in last
+    # What was thought is left out of the requests, never of the chat.
+    assert json.dumps(chat).count('"type": "thinking"') == len(accepted)
+
+
+def test_a_note_that_changes_is_sent_once_and_as_it_is_now(no_refusals_known) -> None:
+    refusals: list[str] = []
+    accepted: list[dict[str, Any]] = []
+    client = _official(_api_that_checks_thinking(refusals, accepted=accepted))
+    chat: list[dict[str, Any]] = [{"role": "user", "content": "Τι ξέρεις για μένα;"}]
+    rules = _note("Regeln der Runde.")
+    _step_with_notes(client, chat, [])
+    for memory in (
+        "Μένει στην Πάτρα.",
+        "Μένει στην Πάτρα.",
+        "Μένει στον Βόλο.",
+        "Μένει στον Βόλο.",
+    ):
+        _step_with_notes(client, chat, [rules, _note(memory)])
+    last = json.dumps(accepted[-1], ensure_ascii=False)
+    assert "Πάτρα" not in last  # What a person changed or deleted doesn't come back.
+    assert last.count("Βόλο") == last.count("Regeln der Runde.") == 1
+    # The thinking from before the first note and under the current ones is still there.
+    assert _thoughts(accepted[-1]) == 2
+    assert len(refusals) == 1
+
+
+@pytest.mark.parametrize("context_key", [REQUEST_ONLY_MESSAGE_KEY, REQUEST_CONTEXT_MESSAGE_KEY])
+def test_context_for_a_turn_stays_where_the_turn_got_it(no_refusals_known, context_key) -> None:
+    refusals: list[str] = []
+    accepted: list[dict[str, Any]] = []
+    client = _official(_api_that_checks_thinking(refusals, accepted=accepted))
+    chat: list[dict[str, Any]] = []
+    for turn, question in enumerate(("Τι ώρα είναι;", "Und in Tokio?")):
+        chat.append({"role": "user", "content": question})
+        context = {"role": "user", "content": f"Ώρα: 06:1{turn}", context_key: True}
+        for _ in range(3):
+            _step_with_notes(client, chat, [context])
+    assert [_thoughts(request) for request in accepted] == [0, 1, 2, 0, 1, 2]
+    assert len(refusals) == 1  # When the first turn's context left; known from then on.
+    assert "06:10" not in json.dumps(accepted[-1])
+    assert "_alysis" not in json.dumps(accepted)
+
+
+def test_where_thinking_is_not_checked_none_is_left_out(no_refusals_known) -> None:
+    requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        thought = {"type": "thinking", "thinking": "", "signature": f"s{len(requests)}"}
+        return httpx.Response(200, json={**_DONE, "content": [thought, *_DONE["content"]]})
+
+    client = _official(handler)
+    chat: list[dict[str, Any]] = []
+    for number in range(4):
+        chat.append({"role": "user", "content": "Συνέχισε."})
+        _step_with_notes(client, chat, [_note(f"Schritt {number}")])
+    assert [_thoughts(request) for request in requests] == [0, 1, 2, 3]
 
 
 @pytest.mark.parametrize(

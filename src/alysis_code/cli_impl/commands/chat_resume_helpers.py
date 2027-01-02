@@ -6,6 +6,7 @@ import copy
 import tempfile
 
 from ...agent.plan_context import HOST_CONTEXT_KEY
+from ...agent.ended_programs import is_ended_programs_note
 from ...agent.prompt_context import attached_files
 from ...agent.steering import build_steer_messages
 from ...compaction.spans import ATTACHED_FILES_KEY, MISSING_IMAGES_KEY
@@ -975,6 +976,7 @@ def _load_chat_resume_messages(
                     # Background of an earlier resume. Every resume writes its own from the
                     # whole log, so a kept one would only be sent beside it, once per resume.
                     and not _is_chat_resume_context_message(message)
+                    and not is_ended_programs_note(message)
                 ]
                 if restored:
                     # The compaction event is an authoritative snapshot of the
@@ -1150,7 +1152,11 @@ def _chat_resume_model_window(
     return head, start
 
 
-_CHAT_RESUME_SYNTHETIC_TOOL_RESULT_CONTENT = "[tool result unavailable after session resume]"
+# The call was open when the session ended: a message may have gone out, a file may be written.
+_CHAT_RESUME_SYNTHETIC_TOOL_RESULT_CONTENT = (
+    "[tool result unavailable after session resume: the call was cut off and may or may not have "
+    "run; check before repeating it]"
+)
 
 
 def _restored_snapshot_pending_tool_state(

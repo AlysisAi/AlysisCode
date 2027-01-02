@@ -6,9 +6,7 @@ import csv
 import hashlib
 import json
 import math
-import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -24,13 +22,56 @@ from .config import AppConfig
 from .execution_deadline import DeadlineExhausted
 from .process_reaping import ProcessGroupRegistry, reap_tracked_groups
 from .sandbox_runner import _SENSITIVE_ENV_KEYS
+from .shell_command_lexer import ShellDialect
 from .tools.fs import classify_sensitive_path
-from .verify_gate import resolve_verify_sandbox_mode, run_task_verification
+from .verify_gate import (
+    resolve_verify_sandbox_mode,
+    run_task_verification,
+    verification_dialect,
+)
+from .windows_sandbox import powershell_literal
+from .windows_verification_command import join_command
 
 PROFILES = frozenset({"library", "cli", "service", "distributed", "data", "optimization"})
+_BLOCKED_ENV = sorted(
+    set(_SENSITIVE_ENV_KEYS) | {"PYTHONPATH", "PYTHONHOME", "NODE_PATH", "CLASSPATH"}
+)
 _MAX_FILES = 2000
 _MAX_BYTES = 64 * 1024 * 1024
 _MAX_RESULT_BYTES = 4 * 1024 * 1024
+
+
+# What the launcher does before the command, for the Windows sandbox. The command runs there in
+# PowerShell, as every other command does: that is the shell the agent writes for and the approval
+# rules read. So it needs no Python either.
+# PowerShell reads the whole text before it starts, so the sign that is left first tells whether it
+# could read it: its exit code for a text it can't read is the 1 that a check may be waiting for.
+# By itself it also ends with 1 for a program that ended with 2, as most do that refuse an option, so
+# the last line hands on the program's own exit code.
+def _in_powershell(command: str, *, cache: Path, started: str, rank: int, workers: int) -> str:
+    settings = dict.fromkeys(_BLOCKED_ENV) | {
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PIP_NO_CACHE_DIR": "1",
+        "PIP_CONFIG_FILE": "nul",
+        "XDG_CACHE_HOME": str(cache),
+        "npm_config_cache": str(cache / "npm"),
+        "ALYSIS_CONSUMER_RANK": str(rank),
+        "ALYSIS_CONSUMER_WORLD_SIZE": str(workers),
+    }
+    prepared = (
+        f"$env:{name}={'$null' if value is None else chr(39) + powershell_literal(value) + chr(39)}"
+        for name, value in settings.items()
+    )
+    sign = f"Set-Content -LiteralPath '{powershell_literal(started)}' -Value ''"
+    exit_code = "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
+    return "\n".join(["; ".join([sign, *prepared]), command, exit_code])
+
+
+def _program_call(parts: list[str], dialect: ShellDialect) -> str:
+    # A Python in a folder with such a character in its name is started as it always was.
+    return join_command(parts, dialect=dialect) or subprocess.list2cmdline(parts)
+
 
 _LAUNCHER = """import json, os, sys, subprocess
 from pathlib import Path
@@ -167,8 +208,9 @@ def validate_consumer_profile(raw: object) -> dict[str, Any]:
     spec["checks"] = normalized
     module = spec.get("python_module")
     if module is not None:
-        if spec["profile"] != "library" or not re.fullmatch(
-            r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", str(module)
+        # Python takes letters of every language in a name.
+        if spec["profile"] != "library" or not all(
+            part.isidentifier() for part in str(module).split(".")
         ):
             raise ValueError("python_module must be a module name for the library profile")
     roots = spec.get("import_roots", [])
@@ -420,12 +462,13 @@ def run_consumer_profile(
             _check_deadline(deadline)
         (stage / ".consumer-launch.py").write_text(_LAUNCHER, encoding="utf-8")
         runtime_hashes = {".consumer-launch.py": _digest(stage / ".consumer-launch.py", deadline)}
-        python = sys.executable if resolve_verify_sandbox_mode(cfg) == "off" else "python3"
-        quote = (
-            subprocess.list2cmdline
-            if os.name == "nt" and resolve_verify_sandbox_mode(cfg) == "off"
-            else shlex.join
-        )
+        dialect = verification_dialect(cfg)
+        if dialect == "powershell":
+            python = "python"
+        elif dialect == "cmd" or resolve_verify_sandbox_mode(cfg) == "off":
+            python = sys.executable
+        else:
+            python = "python3"
         checks = list(spec["checks"])
         if spec.get("python_module"):
             import_code = (
@@ -447,7 +490,7 @@ def run_consumer_profile(
                 {
                     "name": "fresh-library-import",
                     "kind": "import",
-                    "command": quote([python, ".consumer-import.py"]),
+                    "command": _program_call([python, ".consumer-import.py"], dialect),
                     "expected_exit": 0,
                     "stdout_contains": ["consumer import completed"],
                 }
@@ -483,26 +526,38 @@ def run_consumer_profile(
                     "executed": False,
                     "detail": "consumer launcher was modified",
                 }
-            payload_name = f".consumer-check-{index}-{rank}.json"
-            (stage / payload_name).write_text(
-                json.dumps(
-                    {
-                        "command": check["command"],
-                        "rank": rank,
-                        "workers": workers,
-                        "blocked_env": sorted(
-                            set(_SENSITIVE_ENV_KEYS)
-                            | {"PYTHONPATH", "PYTHONHOME", "NODE_PATH", "CLASSPATH"}
-                        ),
-                    }
-                ),
-                encoding="utf-8",
-            )
-            runtime_hashes[payload_name] = _digest(stage / payload_name, deadline)
+            started = None
+            if dialect == "powershell":
+                cache = stage / ".consumer-cache" / str(rank)
+                cache.mkdir(parents=True, exist_ok=True)
+                started = cache / f"started-{index}"
+                command = _in_powershell(
+                    check["command"],
+                    cache=cache,
+                    started=started.relative_to(stage).as_posix(),
+                    rank=rank,
+                    workers=workers,
+                )
+            else:
+                payload_name = f".consumer-check-{index}-{rank}.json"
+                (stage / payload_name).write_text(
+                    json.dumps(
+                        {
+                            "command": check["command"],
+                            "rank": rank,
+                            "workers": workers,
+                            "blocked_env": _BLOCKED_ENV,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                runtime_hashes[payload_name] = _digest(stage / payload_name, deadline)
+                command = _program_call([python, ".consumer-launch.py", payload_name], dialect)
             _check_deadline(deadline)
             result = run_task_verification(
                 root=stage,
-                commands=[quote([python, ".consumer-launch.py", payload_name])],
+                commands=[command],
+                as_written=True,
                 artifact_path=(
                     stage / f".consumer-output-{index}-{rank}.txt"
                     if sensitive_artifacts
@@ -521,7 +576,9 @@ def run_consumer_profile(
                     "detail": "consumer command was not run",
                 }
             observed = result.command_results[0]
-            executed = observed.real_execution is not False
+            executed = observed.real_execution is not False and (
+                started is None or started.is_file()
+            )
             passed = (
                 executed
                 and observed.exit_code == check["expected_exit"]

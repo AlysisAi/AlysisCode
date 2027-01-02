@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -79,8 +81,38 @@ def test_wsl_browser_commands_keep_url_as_one_argument(monkeypatch) -> None:
     commands = host_browser._wsl_browser_commands(url)
 
     assert commands[0] == ("/bin/wslview", url)
-    assert commands[1][-1] == url
+    assert _powershell_code(commands[1]) == f"Start-Process -FilePath '{url}'"
     assert commands[2] == ("/bin/rundll32.exe", "url.dll,FileProtocolHandler", url)
+
+
+def _powershell_code(command: tuple[str, ...]) -> str:
+    assert command[-2] == "-EncodedCommand"
+    return base64.b64decode(command[-1]).decode("utf-16-le")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "a;b",
+        "$(a)",
+        "a&b",
+        "a|b",
+        "'a'",
+        "\u2019;a;\u2018",
+        "ελιά'",
+    ],
+)
+def test_an_address_from_wsl_arrives_whole(monkeypatch, path: str) -> None:
+    monkeypatch.setattr(host_browser.shutil, "which", lambda name: f"/bin/{name}")
+    url = f"https://example.test/{path}"
+    command = host_browser._wsl_browser_commands(url)[1]
+    code = _powershell_code(command)
+    text = code.removeprefix("Start-Process -FilePath '").removesuffix("'")
+    quotes = "['\u2018\u2019\u201a\u201b]"
+    # Nothing ends the quoted text before its end, and PowerShell reads the address back whole.
+    assert re.search(quotes, re.sub(rf"({quotes})\1", "", text)) is None
+    assert re.sub(rf"({quotes})\1", r"\1", text) == url
+    assert not any(path in part for part in command)
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])

@@ -14,7 +14,7 @@ from alysis_code.llm.metadata import (
     PROVIDER_METADATA_KEY,
     attach_provider_metadata_to_assistant_message,
 )
-from alysis_code.llm.output_limit import bind_request_context
+from alysis_code.llm.output_limit import bind_request_context, measured_request_input
 from alysis_code.llm.types import LLMError
 from alysis_code.profiles import ProfileSpec, add_profile, set_active_profile
 from alysis_code.request_estimation import estimate_provider_payload_tokens
@@ -94,6 +94,32 @@ def test_default_and_explicit_replies_fit_only_this_request(monkeypatch, protoco
     remaining = 8192 - estimate_provider_payload_tokens(prompt)
     assert 300 < remaining < 6200
     assert [_output(body) for body in sent] == [remaining, remaining, 300, 6200]
+
+
+@pytest.mark.parametrize("protocol", PROTOCOLS)
+def test_a_request_the_provider_counts_lower_keeps_its_whole_reply(monkeypatch, protocol):
+    client, sent = _client(monkeypatch, protocol)
+    large, over = "Δοκιμή " * 800, "Δοκιμή " * 4000
+    for text in (large, over):
+        with measured_request_input(client, lambda: 1900):
+            _send(client, text)
+    assert [_output(body) for body in sent] == [6200, 6200]
+    # A size that is not known, or above our own, leaves it at our own.
+    _send(client, large)
+    for size in (None, 8000):
+        with measured_request_input(client, lambda size=size: size):
+            _send(client, large)
+    assert _output(sent[2]) == _output(sent[3]) == _output(sent[4]) < 6200
+    # The count of another chat, by another model, says nothing here. Nor does one that is over.
+    client.model = "other"
+    with measured_request_input(client, lambda: 1900):
+        client.model = "fixture"
+        with pytest.raises(LLMError):
+            client.chat(messages=[{"role": "user", "content": over}])
+    with measured_request_input(client, lambda: 8192), pytest.raises(LLMError) as error:
+        client.chat(messages=[{"role": "user", "content": over}])
+    assert error.value.provider_response_code == "context_length_exceeded"
+    assert len(sent) == 5
 
 
 @pytest.mark.parametrize("protocol", PROTOCOLS)

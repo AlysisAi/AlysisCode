@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import io
 import json
+from dataclasses import replace
 
 import pytest
 from test_acp_session_load import _Engine
@@ -25,7 +26,7 @@ from alysis_code.agent.plan_context import PLAN_BLOCK_TAG
 from alysis_code.agent.plan_state import PLAN_UPDATED_EVENT
 from alysis_code.agent.plan_tool import PLAN_TOOL_ENV, PLAN_TOOL_NAME
 from alysis_code.ide.stdio_bridge import StdioBridge
-from alysis_code.llm.types import LLMResponse, ToolCall
+from alysis_code.llm.types import LLMResponse, LLMUsage, ToolCall
 
 workspace = _workspace_fixture
 
@@ -184,6 +185,51 @@ def test_lc02_a_bounded_desktop_resume_brings_the_plan_back(workspace, monkeypat
     # The host was shown the plan it resumed.
     assert [e["payload"]["source"] for e in sent] == ["resumed"]
     assert replayed == sent
+
+
+class _CountingModel(_Model):
+    """Its provider says how large each request was."""
+
+    def chat(self, **kwargs):
+        usage = LLMUsage(9_000, 5, 9_005, input_tokens_scope="request")
+        return replace(super().chat(**kwargs), usage=usage)
+
+
+@pytest.mark.parametrize("asked", [ASK, NEXT], ids=["with-a-plan", "without"])
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_desktop_chat_opened_again_and_again_keeps_the_providers_count(
+    workspace, monkeypatch, asked, cut
+):
+    bridge = _Bridge(workspace, monkeypatch, _CountingModel())
+    try:
+        bridge.send(bridge.create(plan=True, session_id="retained"), asked)
+        # The next message was still unanswered when the app closed.
+        bridge.bridge._sessions["retained"].agent_session.store.append(
+            "user_message", {"content": "Μια μεγάλη ερώτηση."}
+        )
+    finally:
+        bridge.close()
+    for _time in range(3):
+        bridge = _Bridge(workspace, monkeypatch, _CountingModel())
+        try:
+            session_id = bridge.create(plan=True, session_id="retained")
+            limit = {"max_messages": 2} if cut else {}
+            bridge.call(
+                "session.resume", session_id=session_id, target_session_id="retained", **limit
+            )
+            session = bridge.bridge._sessions[session_id].agent_session
+            measured, messages = session.request_context_measurement, list(session.messages)
+        finally:
+            bridge.close()
+        if cut:
+            # The provider counted messages this chat no longer has.
+            assert measured is None
+            continue
+        assert measured.input_tokens == 9_000
+        since = messages[len(measured.persistent_message_signatures) :]
+        blocks = _blocks(messages)
+        assert [message["content"] for message in since] == ["Μια μεγάλη ερώτηση.", *blocks]
+        assert len(blocks) == (asked == ASK)
 
 
 def test_lc12_acp_shows_the_plan_on_change_and_after_load(workspace, monkeypatch):

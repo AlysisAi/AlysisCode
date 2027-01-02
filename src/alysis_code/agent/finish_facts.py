@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..shell_command_lexer import host_dialect
+
 _MAX_ITEMS = 5
 _MAX_PARSED_BYTES = 1_000_000
 #: What the model answers when the facts change nothing about the reply it already gave.
@@ -139,6 +141,17 @@ class FinishFacts:
 _OPERATORS = frozenset({"&&", "||", ";", "|", "&", "(", ")", "{", "}"})
 # One interpreter under several names is still the command the user wrote.
 _SAME_PROGRAM = ({"python", "python3", "py"}, {"pip", "pip3"})
+# Windows starts a program with or without these: npm and npm.cmd are one command.
+_WINDOWS_ENDINGS = (".exe", ".cmd", ".bat")
+
+
+def _lexer(text: str, *, operators: bool) -> shlex.shlex:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=operators)
+    lexer.whitespace_split = True
+    lexer.commenters = "#" if operators else ""
+    if host_dialect() == "cmd":
+        lexer.escape = ""  # In a command on Windows a backslash separates folders.
+    return lexer
 
 
 def _segments(command: str) -> list[list[str]]:
@@ -149,9 +162,7 @@ def _segments(command: str) -> list[list[str]]:
     command line (`bash -lc "pytest -q"`) is looked into once.
     """
     try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        tokens = list(lexer)
+        tokens = list(_lexer(command, operators=True))
     except ValueError:
         tokens = command.split()
     segments: list[list[str]] = [[]]
@@ -165,10 +176,8 @@ def _segments(command: str) -> list[list[str]]:
             nested.append(token)
     for token in nested:
         try:
-            inner = shlex.shlex(token, posix=True, punctuation_chars=True)
-            inner.whitespace_split = True
             words: list[str] = []
-            for word in inner:
+            for word in _lexer(token, operators=True):
                 if word in _OPERATORS or (word and set(word) <= set("&|;()")):
                     segments.append(words)
                     words = []
@@ -180,14 +189,20 @@ def _segments(command: str) -> list[list[str]]:
     return [segment for segment in segments if segment]
 
 
+def _program_name(word: str) -> str:
+    name = PurePosixPath(word.replace("\\", "/")).name
+    plain = name.casefold()
+    return next((plain[: -len(end)] for end in _WINDOWS_ENDINGS if plain.endswith(end)), name)
+
+
 def _same_program(written: str, observed: str) -> bool:
     if written == observed:
         return True
     if "/" in written or "\\" in written:
         return False
     # A program the user wrote by name may be run through its full path.
-    name = PurePosixPath(observed.replace("\\", "/")).name
-    return name == written or any(written in group and name in group for group in _SAME_PROGRAM)
+    names = {_program_name(written), _program_name(observed)}
+    return len(names) == 1 or any(names <= group for group in _SAME_PROGRAM)
 
 
 def command_was_run_as(written: str, observed: str) -> bool:
@@ -199,7 +214,7 @@ def command_was_run_as(written: str, observed: str) -> bool:
     `pytest tests/` or in two unrelated commands that share its words.
     """
     try:
-        wanted = shlex.split(written)
+        wanted = list(_lexer(written, operators=False))
     except ValueError:
         wanted = written.split()
     while len(wanted) > 1 and "=" in wanted[0] and not wanted[0].startswith("="):

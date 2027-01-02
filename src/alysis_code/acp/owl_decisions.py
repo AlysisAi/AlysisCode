@@ -19,12 +19,13 @@ from ..bots.reply_style import REPLY_LANGUAGE, without_routing
 from ..ide.approval_binding import approval_file_names
 from ..ide.protocol import redact_secrets
 from ..owls_failures import display_name
-from ..person_request import schedule_target_matches
-from ..private_text import holds_private_text
+from ..person_request import called_through, schedule_target_matches
+from ..private_text import holds_key, holds_private_link
 from ..user_questions import MAX_ANSWER_CHARS, UserQuestionBroker
 from .owl_files import UPLOAD_FOLDER
 from .owl_first_run import OwlFirstRun
 from .owl_schedule_words import schedule_words
+from .owl_step_words import step_words
 from .owl_text import screened_prose
 from .owl_turn import _PRIVATE_ENVELOPE, _public_text
 
@@ -55,6 +56,12 @@ DECISION_GUIDANCE = (
 # Told only the answer, an owl often took it for the end of its work, or asked for the same yes again.
 ANSWERED_QUESTION = (
     "That is their decision. Do now what it settles, in this same turn, and don't ask for it again."
+)
+# The same card asked twice since the person's last message is not shown again.
+ASKED_ALREADY = (
+    "No card was shown: you already asked this since the person's last message. If they chose "
+    "then, that choice stands. If they didn't, no choice was made: do not assume one. Go on with "
+    "what doesn't depend on it, then leave the question in your reply."
 )
 # The person is away. They read the reply when they are back and answer it in the chat.
 UNANSWERED_QUESTION = (
@@ -229,10 +236,14 @@ def approval_card(
     owl_names: dict[str, str] | None = None,
     workspace: Path | None = None,
     copy: bool = False,
+    private_links: bool = False,
 ) -> dict[str, Any]:
     """The card for one approval, in English. With `copy` (the host asked for it this turn), its
-    fixed words also carry the keys the host shows them by in the person's language."""
+    fixed words also carry the keys the host shows them by in the person's language. With
+    `private_links` the host has words for the warning that a message holds a private link."""
     card = _approval_card(payload, call, owl_names or {}, workspace)
+    if card.get("warning") == "privateLink" and not private_links:
+        del card["warning"]
     return card if copy else _without_copy(card)
 
 
@@ -245,6 +256,11 @@ def _approval_card(
     metadata = payload.get("metadata") or {}
     unverified = metadata.get("unverified_connector") is True
     arguments = approval_arguments(payload, call)
+    host_tool = metadata.get("host_mcp_tool")
+    through = called_through(metadata.get("mcp_server_id"), str(host_tool or ""), arguments)
+    if through and not unverified:
+        # The card is about the step the call-through tool runs, never about the door itself.
+        host_tool, arguments = through, _through_arguments(arguments)
     app = display_name(str(metadata.get("mcp_server_title") or ""), "", structured=True)
     operation = _public_text(str(metadata.get("mcp_tool_title") or "")).strip()
     # The Engine bound the risk to this approval. A display name or tool ID
@@ -292,9 +308,8 @@ def _approval_card(
         app = app or _public_text(str(metadata.get("mcp_server_id") or "")).strip()
     elif not operation:
         # A tool that declares no title still says what it does through its name.
-        operation = _spoken_name(metadata.get("mcp_tool_id"))
+        operation = _spoken_name(through or metadata.get("mcp_tool_id"))
     if not unverified and metadata.get("mcp_server_id") == "agents":
-        host_tool = metadata.get("host_mcp_tool")
         if host_tool == "delete_trigger":
             if card := _routine_card({**arguments, "action": "delete"}, owl_names or {}):
                 return {**card, **_severity(destructive, risk)}
@@ -312,6 +327,9 @@ def _approval_card(
                 return card
             if host_tool == "select_computer":
                 return _computer_card(arguments, risk)
+    if not unverified and isinstance(host_tool, str):
+        if words := step_words(str(metadata.get("mcp_server_id")), host_tool, arguments):
+            return _step_card(words, arguments, owl_names, destructive=destructive, risk=risk)
     if not unverified and metadata.get("mcp_server_id") == "email":
         if card := _email_card(metadata.get("host_mcp_tool"), arguments):
             return card
@@ -401,11 +419,7 @@ def _approval_card(
         ],
         **_card_copy(title_copy, action),
         **_severity(destructive, risk),
-        **(
-            {"raw": {"request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000]}}
-            if arguments
-            else {}
-        ),
+        **({"raw": {"request": _whole_request(arguments)}} if arguments else {}),
     }
 
 
@@ -473,6 +487,11 @@ _FILE_CHANGE = (
     ("Allow this file change?", "change this file", "fileChange"),
     ("Allow these file changes?", "change these files", "filesChange"),
 )
+#: The same steps where none of the files is there yet.
+_FILE_CREATE = (
+    ("Create this file?", "create this file", "fileCreate"),
+    ("Create these files?", "create these files", "filesCreate"),
+)
 #: Only a sensitive file asks before it is read.
 _FILE_OPEN = (("Open this file?", "open this file", "fileOpen"),) * 2
 _FILE_STEPS = {
@@ -501,6 +520,11 @@ _FILE_AND_PAGE_PICTURES = (
     "change this file and save pictures of its pages",
     "fileChangePictures",
 )
+_NEW_FILE_AND_PAGE_PICTURES = (
+    "Create this file, and save pictures of its pages to look at them?",
+    "create this file and save pictures of its pages",
+    "fileCreatePictures",
+)
 #: The names a card lists; the request under them has the rest.
 _FILES_SHOWN = 20
 
@@ -524,13 +548,16 @@ def _file_card(
     names = [_shown_file(file) or "…" for file in files]
     if steps is None or not names or metadata.get("owl_file_replace") is True:
         return None
+    new = metadata.get("new_files") is True
+    if new and steps is _FILE_CHANGE:
+        steps = _FILE_CREATE
     title, action, operation = steps[len(names) > 1]
     if metadata.get("purpose") == "verification_files" and metadata.get("source_artifact"):
         # They go to a folder with a random name, which tells nobody whose pages they show.
         title, action, operation = _PAGE_PICTURES
         names = [_shown_file(str(metadata["source_artifact"])) or "…"]
     elif metadata.get("purpose") == "document_with_verification_files":
-        title, action, operation = _FILE_AND_PAGE_PICTURES
+        title, action, operation = _NEW_FILE_AND_PAGE_PICTURES if new else _FILE_AND_PAGE_PICTURES
         names = names[:1]  # The other is the folder for its pictures.
     if kind in ("fs_move", "fs_copy") and len(names) == 2:
         details = [{"label": "From", "value": names[0]}, {"label": "To", "value": names[1]}]
@@ -545,11 +572,7 @@ def _file_card(
         **_severity(destructive, risk),
         "raw": {
             "operationId": operation,
-            **(
-                {"request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000]}
-                if arguments
-                else {}
-            ),
+            **({"request": _whole_request(arguments)} if arguments else {}),
         },
     }
 
@@ -580,6 +603,23 @@ _OUTSIDE_CHANGE = (
         "Change this file outside the owl's folder?",
         "change this file outside the owl's folder",
         "fileChangeOutside",
+    ),
+) * 2
+#: One card for the place and the new file in it (agent/scoped_access.py).
+_OUTSIDE_CREATE = (
+    (
+        "Create this file outside the owl's folder?",
+        "create this file outside the owl's folder",
+        "fileCreateOutside",
+    ),
+) * 2
+#: One card for the place and the change of a file one of the owl's own chats holds. Its folder is
+#: Alysis's own and has a long name that says nothing to a person.
+_CHAT_FILE_CHANGE = (
+    (
+        "Change this file from the owl's chat?",
+        "change this file from the owl's chat",
+        "fileChangeChat",
     ),
 ) * 2
 _OUTSIDE_STEPS = {
@@ -642,6 +682,12 @@ def _outside_card(
     metadata = payload.get("metadata") or {}
     tool, access = metadata.get("tool"), metadata.get("access")
     steps = _OUTSIDE_STEPS.get(tool) if isinstance(tool, str) else None
+    own_chat = metadata.get("changes_file") == "own_chat"
+    if own_chat:
+        steps = _CHAT_FILE_CHANGE
+    elif tool == "fs_write" and metadata.get("includes_change") == tool:
+        # The same tool also replaces a file that is there, which is no new file.
+        steps = _OUTSIDE_CHANGE if metadata.get("changes_file") else _OUTSIDE_CREATE
     files = _files(payload)
     if payload.get("approval_kind") != "sandbox_access" or not files:
         return None
@@ -668,7 +714,7 @@ def _outside_card(
         label = "Folder" if tool == "fs_mkdir" else "Files" if len(names) > 1 else "File"
         rows = [
             (label, "\n".join([*names[:_FILES_SHOWN], *more])),
-            ("In" if tool == "fs_mkdir" else "Folder", _shown_file(folder)),
+            ("In" if tool == "fs_mkdir" else "Folder", "" if own_chat else _shown_file(folder)),
         ]
     # Only the approval's reason says that it holds beyond this one step (agent/scoped_access.py).
     if reads and "until your next message" in str(payload.get("reason") or ""):
@@ -686,7 +732,7 @@ def _outside_card(
         **_severity(destructive, risk),
         "raw": {
             "operationId": operation,
-            "request": json.dumps(request, ensure_ascii=False, indent=2)[:8000],
+            "request": _whole_request(request),
         },
     }
 
@@ -727,7 +773,7 @@ def _command_reads_outside(
         **_severity(destructive, risk),
         "raw": {
             "operationId": "commandReadOutside",
-            "request": json.dumps(request, ensure_ascii=False, indent=2)[:8000],
+            "request": _whole_request(request),
         },
     }
 
@@ -737,6 +783,98 @@ def _name_in(folder: str, file: str) -> str:
     start = folder.rstrip("\\/")
     inside = file.startswith(start) and file[len(start) : len(start) + 1] in ("/", "\\")
     return file[len(start) + 1 :] if inside else file
+
+
+def _through_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
+    """What a call through the call-through tool hands to the tool it names."""
+    inner = arguments.get("arguments")
+    if isinstance(inner, str):
+        try:
+            inner = json.loads(inner)
+        except ValueError:
+            inner = None
+    if isinstance(inner, dict):
+        return inner
+    # Another shape stays as it was sent, so nothing in it is left off the card.
+    return {key: value for key, value in arguments.items() if key != "name"}
+
+
+#: What a field is called on a card, where its own name says little to a person.
+_STEP_LABELS = {
+    "args": "Arguments",
+    "credential_id": "For",
+    "cwd": "Folder",
+    "env": "Environment",
+    "html": "Content",
+    "jsx": "Content",
+    "new_string": "New text",
+    "old_string": "Old text",
+    "old_text": "Old text",
+    "repo": "Repository",
+    "skill_md": "Text",
+    "skill_name": "Skill",
+    "soul": "Instructions",
+    "sql": "Query",
+    "url": "Address",
+    "widget": "Content",
+}
+#: The person answers for these words, or for what they do, so the card never cuts them.
+_SHOWN_WHOLE = frozenset({"message", "text", "command", "args", "url", "source"})
+
+
+def _step_card(
+    words: tuple[str, str],
+    arguments: dict[str, Any],
+    owl_names: dict[str, str],
+    *,
+    destructive: bool,
+    risk: Any,
+) -> dict[str, Any]:
+    """A step of the host's own: what it does, and everything it was given.
+
+    An id of something other than an owl says nothing to a person, so it is only in the request.
+    """
+    title, operation = words
+    details = []
+    for key, value in arguments.items():
+        if key == "action" or value is None or value == [] or value == {}:
+            continue
+        if key.endswith(("bot_id", "bot_ids")):
+            owls = value if isinstance(value, list) else [value]
+            shown = ", ".join(
+                owl_names.get(owl_target(owl, owl_names) or "") or "another owl" for owl in owls
+            )
+            label = "Owls" if len(owls) > 1 else "Owl"
+        elif key != "credential_id" and (key == "id" or key.endswith(("_id", "_ids"))):
+            continue
+        else:
+            shown = _sent(value)
+            label = _STEP_LABELS.get(key) or _field_name(key) or "…"
+        if key not in _SHOWN_WHOLE and len(shown) > 600:
+            shown = shown[:599] + "…"
+        # A field sent blank takes something away.
+        details.append({"label": " ".join(label.split()), "value": shown or "—"})
+    return {
+        "title": title,
+        "action": title[:1].lower() + title[1:].rstrip("?"),
+        "details": details,
+        **_severity(destructive, risk),
+        "raw": {
+            "operationId": operation,
+            "request": _whole_request(arguments),
+        },
+    }
+
+
+def _sent(value: Any) -> str:
+    """A field's value as it was sent, in words a person reads."""
+    if isinstance(value, bool):
+        return "yes" if value else "no"
+    if isinstance(value, dict):
+        return ", ".join(f"{_as_sent(str(key))}: {_sent(item)}" for key, item in value.items())
+    if isinstance(value, list):
+        return ", ".join(map(_sent, value))
+    return "" if value is None else _as_sent(str(value))
 
 
 #: The places an owl can choose for a chat: title, what it allows, the step's own id, which a client
@@ -803,7 +941,7 @@ def _computer_card(arguments: dict[str, Any], risk: Any) -> dict[str, Any]:
         **_severity(False, risk),
         "raw": {
             "operationId": operation,
-            "request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000],
+            "request": _whole_request(arguments),
         },
     }
 
@@ -845,6 +983,7 @@ def _email_card(tool: Any, arguments: dict[str, Any]) -> dict[str, Any] | None:
             ("Attachments", _attached(arguments)),
         )
     title, action, operation = step
+    leaves = tool == "EMAIL_SEND_MESSAGE"
     return {
         "title": title,
         "action": action,
@@ -854,6 +993,11 @@ def _email_card(tool: Any, arguments: dict[str, Any]) -> dict[str, Any] | None:
             if isinstance(raw, str) and (value := _as_sent(raw))
         ],
         "intent": "warning",
+        **(
+            {"warning": "privateLink"}
+            if leaves and any(isinstance(raw, str) and holds_private_link(raw) for _, raw in fields)
+            else {}
+        ),
         "raw": {"operationId": operation, "request": _email_request(arguments)},
     }
 
@@ -890,7 +1034,7 @@ def _picture_card(tool: Any, arguments: dict[str, Any], risk: Any) -> dict[str, 
         **_severity(False, risk),
         "raw": {
             "operationId": operation,
-            "request": redact_secrets(json.dumps(arguments, ensure_ascii=False, indent=2))[:8000],
+            "request": _whole_request(arguments, redact_secrets),
         },
     }
 
@@ -907,6 +1051,21 @@ def _with_hidden_signs(value: str) -> str:
         else char
         for char in value
     )
+
+
+_REQUEST_SHOWN = 8000
+
+
+def _whole_request(values: dict[str, Any], shown: Callable[[str], str] = lambda text: text) -> str:
+    """What a step was called with. One too long for a card has its short values first, such as the
+    file it is about, and ends with a mark that it goes on."""
+    text = shown(json.dumps(values, ensure_ascii=False, indent=2))
+    if len(text) <= _REQUEST_SHOWN:
+        return text
+    by_length = sorted(values, key=lambda key: len(json.dumps(values[key], ensure_ascii=False)))
+    ordered = {key: values[key] for key in by_length}
+    text = shown(json.dumps(ordered, ensure_ascii=False, indent=2))
+    return f"{text[: _REQUEST_SHOWN - 1]}…"
 
 
 def _as_sent(value: str) -> str:
@@ -1185,7 +1344,7 @@ def _routine_card(arguments: dict[str, Any], owl_names: dict[str, str]) -> dict[
         "intent": "warning",
         "raw": {
             "operationId": operation,
-            "request": json.dumps(arguments, ensure_ascii=False, indent=2)[:8000],
+            "request": _whole_request(arguments),
         },
     }
 
@@ -1332,6 +1491,11 @@ class OwlQuestions:
                 ]
             }
         )
+        if pending.get("status") == "duplicate_questions":
+            # The broker's own words here are a coding agent's ("use ... stated assumptions ... or
+            # continue the task"). This result stands outside the owl-source fence, so to an owl
+            # they would read as a go-ahead for a card nobody answered.
+            return {"status": "already_asked", "guidance": ASKED_ALREADY}
         if pending.get("status") != "pending":
             return pending
         identifier = pending["request_id"]
@@ -1414,15 +1578,11 @@ class OwlQuestions:
     @staticmethod
     def _typed(value: Any) -> str:
         """The person's own words, whatever they name: a folder, a tool, a link, a piece of JSON.
-        Only what may never enter the conversation is refused: a secret, by the rule for every
+        Only what may never enter the conversation is refused: a key, by the rule for every
         message a person types, or the host's own markers."""
         if not isinstance(value, str) or len(value) > MAX_ANSWER_CHARS:
             return ""
-        if (
-            holds_private_text(value)
-            or without_routing(value) != value
-            or _PRIVATE_ENVELOPE.search(value)
-        ):
+        if holds_key(value) or without_routing(value) != value or _PRIVATE_ENVELOPE.search(value):
             return ""
         return value.strip()
 

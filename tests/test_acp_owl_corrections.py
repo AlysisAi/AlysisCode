@@ -219,10 +219,11 @@ def test_corrections_never_resolve_decisions_or_join_routines(field):
     [
         ("My wifi password: currently it is too easy, so leave it out.", True),
         ("Χρησιμοποίησε αυτό: https://files.example.com/a.pdf?token=abcdefgh12345", True),
-        ("The password: Kalokairi2026! is the one to use.", False),
+        ("The password: Kalokairi2026! is the one to use.", True),
+        ("The key: sk-" + "proj-abcdefghijklmnop1234567890 is the one to use.", False),
     ],
 )
-def test_a_correction_can_speak_of_a_password_and_never_holds_one(text, taken):
+def test_a_correction_can_hold_a_password_and_never_a_key(text, taken):
     from alysis_code.acp.owl_turn import OwlTurnStream
 
     owl = OwlTurnStream(("planets", "juniper"), lambda _: None)

@@ -43,6 +43,8 @@ PROMPT_IMAGE_TYPES = {
 class PromptImage:
     mime_type: str
     data: bytes
+    # From an earlier message, sent again with a rebuilt history.
+    earlier: bool = False
 
 
 # In a chat with other tables before it, a bare list of paths was passed over, and "add a total" was
@@ -221,6 +223,12 @@ def _part(block: Mapping[str, Any], *, index: int) -> str:
     return ""
 
 
+def _is_earlier(block: Mapping[str, Any]) -> bool:
+    meta = block.get("_meta")
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    return isinstance(alysis, Mapping) and alysis.get("earlier") is True
+
+
 def _images(
     blocks: list[tuple[int, Mapping[str, Any]]], *, owl: bool
 ) -> tuple[tuple[PromptImage, ...], str]:
@@ -240,10 +248,11 @@ def _images(
             if not owl:
                 raise invalid_params(f"prompt[{index}] is not the {mime_type} image it says it is.")
             if actual is None:
-                unreadable += 1
+                # The person was told of an earlier one when they sent it.
+                unreadable += not _is_earlier(block)
                 continue
             mime_type = actual
-        images.append(PromptImage(mime_type=mime_type, data=raw))
+        images.append(PromptImage(mime_type=mime_type, data=raw, earlier=_is_earlier(block)))
     note = (
         f"[{unreadable} attached image(s) could not be opened: the file is damaged or is not a PNG, "
         "JPEG, GIF or WebP picture. Say so in your reply, and never describe it.]"

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 
 import alysis_code.agent_loop as agent_loop_mod
 from alysis_code.agent.blast_radius import (
@@ -1258,6 +1259,7 @@ def test_state_payload_carries_the_scope_and_assessment(repo: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+@reads_answers()
 class _ScriptedClient:
     model = "test-model"
     temperature = 0.2

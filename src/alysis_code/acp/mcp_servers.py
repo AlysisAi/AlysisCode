@@ -4,6 +4,10 @@ ACP sends each server as ``{name, command, args, env: [{name, value}]}`` (stdio,
 agent supports) or ``{type: "http", name, url, headers: [{name, value}]}`` when the agent
 advertises ``mcpCapabilities.http``. They become session-only servers: they are not saved to the
 person's MCP settings, and their environment values and headers never leave this process.
+
+A host may say how long one call to a server's tools can take, in whole seconds:
+``_meta.alysis.toolCallTimeoutSeconds``. ACP has no field for it, and only the host knows that its
+own tools end a long step themselves.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ from .errors import invalid_params
 
 # The same default a server in the person's own MCP settings gets.
 _CALL_TIMEOUT_S = 60.0
+MAX_TOOL_CALL_TIMEOUT_S = 3600
 MAX_SERVERS = 64
 
 
@@ -71,6 +76,20 @@ def _reviewed_plugin(entry: Mapping[str, Any]) -> str | None:
     return plugin
 
 
+def _tool_call_timeout(entry: Mapping[str, Any], *, name: str) -> float | None:
+    meta = entry.get("_meta")
+    alysis = meta.get("alysis") if isinstance(meta, Mapping) else None
+    seconds = alysis.get("toolCallTimeoutSeconds") if isinstance(alysis, Mapping) else None
+    if seconds is None:
+        return None
+    if type(seconds) is not int or not 1 <= seconds <= MAX_TOOL_CALL_TIMEOUT_S:
+        raise invalid_params(
+            f"The toolCallTimeoutSeconds of MCP server {name!r} must be a whole number from 1 to "
+            f"{MAX_TOOL_CALL_TIMEOUT_S}."
+        )
+    return float(seconds)
+
+
 def _server(entry: Mapping[str, Any], *, index: int, http: bool) -> ResolvedMcpServer:
     name = entry.get("name")
     if not isinstance(name, str) or not name.strip():
@@ -85,6 +104,7 @@ def _server(entry: Mapping[str, Any], *, index: int, http: bool) -> ResolvedMcpS
         "denied_tools": (),
         "startup_timeout_s": DEFAULT_STARTUP_TIMEOUT_S,
         "call_timeout_s": _CALL_TIMEOUT_S,
+        "tool_call_timeout_s": _tool_call_timeout(entry, name=name),
         "tool_prefix": None,
         "owl_plugin_id": _reviewed_plugin(entry),
     }

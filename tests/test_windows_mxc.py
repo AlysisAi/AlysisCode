@@ -770,6 +770,33 @@ def test_native_task_in_the_applications_data_can_delete_move_and_rename(
     assert found == left
 
 
+def test_native_task_in_the_applications_data_is_told_real_paths(installed, monkeypatch):
+    """ "$PWD" and Resolve-Path gave "Alysis:\\...", which .NET and every program refuse."""
+    root, settings, _ = installed
+    data = root.parent / "Alysis data"
+    task = data / "work-tasks" / "task"
+    (task / "sub").mkdir(parents=True)
+    (task / "größe γ.txt").write_text("x")
+    monkeypatch.setenv("ALYSIS_DESKTOP_USER_DATA", str(data))
+    done = build_shell_runner_from_settings(settings, task).run(
+        root=task,
+        cwd=task,
+        cmd=(
+            '"$PWD"; (Get-Location).Path; (Resolve-Path *.txt).Path; '
+            "[IO.File]::ReadAllText((Resolve-Path *.txt).Path); "
+            'Get-Content "$PWD\\*.txt"; $old = $PWD; cd "$old\\sub"; "$PWD"; cmd /c cd; '
+            "[IO.File]::WriteAllText((Join-Path $PWD 'made.txt'), 'y'); cd $old; cmd /c cd; "
+            "Get-Content sub\\made.txt"
+        ),
+        timeout_s=_AMPLE_S,
+    )
+    here = str(task)
+    assert done.stdout.splitlines() == [
+        *(here, here, here + "\\größe γ.txt", "x", "x"),
+        *(here + "\\sub", here + "\\sub", here, "y"),
+    ], (done.stdout, done.stderr)
+
+
 def _link(target, link):
     import _winapi
 

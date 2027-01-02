@@ -317,6 +317,20 @@ def invocation_reasoning_effort(
     return normalized
 
 
+def run_reasoning_effort(cfg: Any) -> str | None:
+    """The effort chosen for this run, "auto" included; None when the saved settings decide.
+
+    A host names it per session (session.create's reasoning_effort) or, for everything one
+    process does, as ALYSIS_RUN_REASONING_EFFORT. The session's own choice wins.
+    """
+    from .branding import env_get
+
+    chosen = getattr(cfg, "_run_reasoning_effort", None)
+    if chosen is None:
+        return env_get("ALYSIS_RUN_REASONING_EFFORT")
+    return chosen or None
+
+
 def invocation_reasoning_settings(
     cfg: Any, value: str, *, transport: httpx.BaseTransport | None = None
 ) -> tuple[str | None, bool | None]:
@@ -348,11 +362,10 @@ def client_reasoning_settings(
     transport: httpx.BaseTransport | None = None,
 ) -> tuple[str | None, bool | None]:
     """Resolve settings for a client without leaking a chat choice to other models."""
-    from .branding import env_get
     from .config import resolve_llm_enable_thinking, resolve_llm_reasoning_effort
     from .profiles import get_active_profile
 
-    invocation = env_get("ALYSIS_RUN_REASONING_EFFORT")
+    invocation = run_reasoning_effort(cfg)
     if invocation is not None:
         selected_profile = get_active_profile(cfg)
         selected_model = str(cfg.model or selected_profile.default_model or "").strip()

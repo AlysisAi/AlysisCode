@@ -19,13 +19,12 @@ from __future__ import annotations
 
 import json
 import time
-import unicodedata
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .owl_decisions import approval_arguments
-from .owl_permissions import ENGINE_STEPS, addresses
+from .owl_permissions import ENGINE_STEPS, addresses, is_address, same_recipient
 
 MAX_ACTIONS = 1_000
 MAX_RULES = 100
@@ -79,8 +78,9 @@ class PermissionRules:
             if metadata.get("mcp_call_through") is True:
                 inner = arguments.get("arguments")
                 arguments = inner if isinstance(inner, dict) else {}
-            written_to = addresses(arguments)
-            if not written_to or not people.isdisjoint(written_to):
+            written_to = addresses(arguments, metadata)
+            # A chat or a number may be one of these people's, and nothing here can tell.
+            if not people.isdisjoint(written_to) or not all(map(is_address, written_to or [""])):
                 return True
         return False
 
@@ -170,10 +170,7 @@ def read_rules(value: Any) -> PermissionRules:
             (
                 _text(item.get("server"), _MAX_NAME_CHARS),
                 _text(item.get("tool"), _MAX_NAME_CHARS),
-                frozenset(
-                    unicodedata.normalize("NFC", _text(one, _MAX_NAME_CHARS)).casefold()
-                    for one in people
-                ),
+                frozenset(same_recipient(_text(one, _MAX_NAME_CHARS)) for one in people),
             )
         )
     return PermissionRules(tuple(listed), tuple(_rule(item) for item in rules))
@@ -219,11 +216,15 @@ def step_of(
 ) -> dict[str, Any]:
     """An open request as a rule is held against it: the action, its app and its exact inputs."""
     step: dict[str, Any] = {"kind": payload.get("approval_kind")}
+    metadata = payload.get("metadata") or {}
+    if change := metadata.get("includes_change"):
+        # One card for a folder and what is done in it: a rule is read against both.
+        step["includes"] = change
     if permission:
         named = ("app", "name") if permission["server"] == ENGINE_STEPS else _STEP_NAMES
         step.update({key: permission[key] for key in named if permission.get(key)})
     if not arguments:
         return {**step, "details": str(payload.get("preview") or "")}
     inner = arguments.get("arguments")
-    through = (payload.get("metadata") or {}).get("mcp_call_through") is True
+    through = metadata.get("mcp_call_through") is True
     return {**step, "inputs": inner if through and isinstance(inner, dict) else dict(arguments)}

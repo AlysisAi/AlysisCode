@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _check_claims import reads_answers
 
 from alysis_code.agent_loop import create_session
 from alysis_code.config import AppConfig
@@ -52,6 +53,7 @@ def _run(tmp_path: Path, answers: list[str], *, streamed: bool) -> list[tuple[st
         ]
     )
 
+    @reads_answers()
     class Client:
         model = "test-model"
         temperature = 0.2

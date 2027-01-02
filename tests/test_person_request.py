@@ -1193,6 +1193,8 @@ def test_a_command_with_no_computer_to_run_on_is_told_so_without_a_card(
         assert surface.requests == []
         assert client.calls == ([tool] if runs else [])
         assert is_tool_unavailable_result(result) is not runs
+        # The person hears what would make it possible, not only that it failed.
+        assert ("tell the person" in str(result)) is not runs
 
 
 @pytest.mark.parametrize("mode", ["review", "auto", "fullaccess"])
@@ -1338,6 +1340,118 @@ def test_an_owls_draft_follows_the_approval_level(
         tools[binding.tool_alias].run({"command": "Σχέδιο"})
     assert len(surface.requests) == cards
     assert all("always_ask_person" not in request.metadata for request in surface.requests)
+
+
+def _phone_tool(
+    monkeypatch: pytest.MonkeyPatch, client: _Client, tool: str, **fields: Any
+) -> McpToolBinding:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "device", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    return replace(_binding(client, server="device", tool=tool, stays_inside=False), **fields)
+
+
+PHONE_EVERY_TURN = every_turn_grant(None, ["agents", "data", "email", "device"])
+
+
+@pytest.mark.parametrize("mode", ["review", "fullaccess"])
+def test_an_owl_reads_the_persons_phone_without_asking_on_any_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _phone_tool(monkeypatch, client, "PHONE_LIST_EVENTS", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(PHONE_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Σήμερα"})
+    assert surface.requests == []
+    assert client.calls == ["PHONE_LIST_EVENTS"]
+
+
+@pytest.mark.parametrize(("mode", "cards"), [("review", 1), ("fullaccess", 0)])
+def test_a_change_on_the_persons_phone_follows_the_approval_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, cards: int
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _phone_tool(monkeypatch, client, "PHONE_CREATE_REMINDER")
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(PHONE_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Rappelle-moi à 18 h"})
+    assert len(surface.requests) == cards
+    for request in surface.requests:
+        assert "always_ask_person" not in request.metadata
+        assert "unverified_connector" not in request.metadata
+    assert client.calls == ["PHONE_CREATE_REMINDER"]
+
+
+def test_without_the_hosts_word_the_persons_phone_asks_before_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _phone_tool(monkeypatch, client, "PHONE_LIST_EVENTS", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(MAIL_EVERY_TURN):
+        tools[binding.tool_alias].run({"command": "Today"})
+    [request] = surface.requests
+    assert request.metadata["unverified_connector"] is True
+
+
+def _cloud_computer_tool(
+    monkeypatch: pytest.MonkeyPatch, client: _Client, tool: str, **fields: Any
+) -> McpToolBinding:
+    from alysis_code.acp.mcp_servers import resolve_acp_mcp_servers
+
+    servers = resolve_acp_mcp_servers([{"name": "computer", "command": "fixture"}], http=False)
+    monkeypatch.setattr(_Manager, "active_servers", servers)
+    return replace(_binding(client, server="computer", tool=tool, stays_inside=False), **fields)
+
+
+def _cloud_computer_every_turn() -> OwnComputerGrant | None:
+    return every_turn_grant(None, ["agents", "data", "email", "device", "computer"])
+
+
+@pytest.mark.parametrize("mode", ["review", "fullaccess"])
+@pytest.mark.parametrize("tool", ["screenshot", "get_screen_size", "exec_status"])
+def test_an_owl_looks_at_its_cloud_computer_without_asking_on_any_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, tool: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _cloud_computer_tool(monkeypatch, client, tool, read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(_cloud_computer_every_turn()):
+        tools[binding.tool_alias].run({})
+    assert surface.requests == []
+    assert client.calls == [tool]
+
+
+@pytest.mark.parametrize(("mode", "cards"), [("review", 1), ("fullaccess", 0)])
+@pytest.mark.parametrize("tool", ["click", "type_text", "exec", "copy_to_computer"])
+def test_a_change_on_the_owls_cloud_computer_follows_the_approval_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, cards: int, tool: str
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _cloud_computer_tool(monkeypatch, client, tool)
+    tools = _tools(tmp_path, binding, mode=mode, surface=surface)
+    with grant_scope(_cloud_computer_every_turn()):
+        tools[binding.tool_alias].run({"text": "Γειά"})
+    assert len(surface.requests) == cards
+    for request in surface.requests:
+        assert "always_ask_person" not in request.metadata
+        assert "unverified_connector" not in request.metadata
+    assert client.calls == [tool]
+
+
+def test_without_the_hosts_word_a_cloud_computer_asks_before_every_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, surface = _Client(), _Surface(owl=True)
+    binding = _cloud_computer_tool(monkeypatch, client, "screenshot", read_only_hint=True)
+    tools = _tools(tmp_path, binding, mode="fullaccess", surface=surface)
+    with grant_scope(PHONE_EVERY_TURN):
+        tools[binding.tool_alias].run({})
+    [request] = surface.requests
+    assert request.metadata["unverified_connector"] is True
+    assert request.metadata["always_ask_person"] is True
 
 
 def test_without_the_hosts_word_an_owls_mail_asks_before_every_call(

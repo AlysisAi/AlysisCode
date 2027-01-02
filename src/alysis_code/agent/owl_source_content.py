@@ -22,10 +22,14 @@ _FENCE = re.compile(r"[`~]{3,}")
 _SOURCE = re.compile(r"[^\w./ -]")
 
 
+def inside_fence(text: str) -> str:
+    """``text`` as it stands inside an owl-source fence, where nothing in it can end the fence."""
+    return _FENCE.sub(lambda match: "\\".join(match.group()), text).replace("<", "&lt;")
+
+
 def owl_source(source: str, text: str) -> str:
     safe_source = _SOURCE.sub("", source)[:160].strip() or "Observation"
-    body = _FENCE.sub(lambda match: "\\".join(match.group()), text).replace("<", "&lt;")
-    return f"```owl-source {safe_source}\n{body}\n```"
+    return f"```owl-source {safe_source}\n{inside_fence(text)}\n```"
 
 
 LOOP_NOTE = (
@@ -114,39 +118,79 @@ def owl_failed_note() -> dict[str, Any]:
     }
 
 
+# Why background work ended by itself before it was finished, in words for the owl that asked.
+STOPPED_UNFINISHED = {
+    "incomplete": "stopped before it finished everything it was asked",
+    "blocked": "was blocked and could not go on",
+    "deadline_exceeded": "ran out of time",
+}
+
+
+def bounded_report(report: str) -> str:
+    """Hide keys and passwords before the cut: half of one would not be known as one."""
+    from ..ide.protocol import redact_secrets
+
+    return redact_secrets(report)[:40_000]
+
+
+def host_gives_report(profile: Any, kind: Any) -> bool:
+    """Whether the host itself gives the owl this kind of report. The Engine then doesn't, so that
+    the owl never has it twice, and the host's corrections and withdrawals count."""
+    stopped = kind == "worker.failed"
+    return getattr(profile, "host_partial_reports" if stopped else "host_worker_reports", False)
+
+
 def worker_report_text(payload: dict[str, Any], session_id: str, owl_id: str) -> str:
     """Only the reply delivered in this conversation. Never the brief or private receipt."""
     worker = payload.get("worker")
-    report = payload.get("text")
+    kind = payload.get("kind")
+    stopped = STOPPED_UNFINISHED.get(payload.get("reason")) if kind == "worker.failed" else None
+    report = payload.get("partial" if stopped else "text")
     if (
-        payload.get("kind") != "worker.done"
+        (kind != "worker.done" and not stopped)
         or not isinstance(worker, dict)
         or worker.get("conversation_id") != session_id
         or worker.get("owl_id") != owl_id
-        or worker.get("state") != "done"
+        or worker.get("state") != ("failed" if stopped else "done")
         or not isinstance(worker.get("id"), str)
         or not worker["id"].strip()
         or worker["id"] != payload.get("message_id")
         or not isinstance(report, str)
-        or not report.strip()
+        or not (stopped or report.strip())
     ):
         return ""
-    from ..ide.protocol import redact_secrets
-
-    return owl_source("Earlier background reply", redact_secrets(report)[:40_000])
+    report = bounded_report(report)
+    if not stopped:
+        return owl_source("Earlier background reply", report)
+    written = (
+        f"What it wrote before it stopped:\n{report}"
+        if report.strip()
+        else "It wrote nothing before it stopped."
+    )
+    return owl_source(
+        "Earlier background work, stopped unfinished",
+        f"The background work {stopped}, so its result is not complete. "
+        f"Steps it took before stopping may already have taken effect.\n{written}",
+    )
 
 
 def fence_owl_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Every tool result as reference material, except the person's answer to a question card."""
-    tool_names: dict[str, str] = {}
+    # The tools a reply called under each id, in the order it called them: a model may give every
+    # call of one reply the same id, and each result then belongs to the next call not yet answered.
+    tool_names: dict[str, list[str]] = {}
     fenced = []
     for message in messages:
         if message.get("role") == "assistant":
+            called: dict[str, list[str]] = {}
             for call in message.get("tool_calls") or ():
                 if isinstance(call, dict) and isinstance(call.get("id"), str):
-                    tool_names[call["id"]] = str((call.get("function") or {}).get("name") or "")
+                    name = str((call.get("function") or {}).get("name") or "")
+                    called.setdefault(call["id"], []).append(name)
+            tool_names.update(called)
         if message.get("role") == "tool":
-            source = tool_names.get(message.get("tool_call_id"), "") or "Tool result"
+            names = tool_names.get(message.get("tool_call_id")) or [""]
+            source = (names.pop(0) if len(names) > 1 else names[0]) or "Tool result"
             content = message.get("content")
             if source in _PERSON_ANSWERS:
                 pass

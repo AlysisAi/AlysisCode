@@ -74,9 +74,7 @@ class Service:
             }
             return self.answer(allocation)
         if allocation not in self.computers:
-            return httpx.Response(
-                404, json={"error": {"code": "missing", "message": "No such computer."}}
-            )
+            return httpx.Response(404, json={"error": {"code": "not_found"}})
         if rest == ["files"]:
             path = parse_qs(request.url.query.decode())["path"][0]
             if request.method == "PUT":
@@ -119,6 +117,35 @@ def test_a_computer_is_made_found_put_to_sleep_woken_and_deleted_through_the_ser
     assert b"".join(provider.download(ref, "/tmp/a", size=6)) == b"onetwo"
     assert provider.delete(ref).state == "missing"
     assert provider.status(ref).state == "missing"
+
+
+def test_waking_a_computer_the_service_does_not_know_says_it_is_gone():
+    service = Service()
+    provider = service.provider()
+    owl = identity()
+    ref = provider.create(owl, cloud_spec())
+    provider.stop(ref)
+    del service.computers[owl.allocation_id]
+    assert provider.start(ref).state == "missing"
+    # Only the service's own word counts: a 404 from something on the way to it says nothing.
+    service.refuse = (404, {"code": "elsewhere"})
+    with pytest.raises(ComputeUncertain):
+        provider.start(ref)
+    # And nothing else it is asked to do turns into an answer.
+    service.refuse = (404, {"code": "not_found"})
+    with pytest.raises(ComputeUncertain):
+        provider.run(ref, ["true"])
+
+
+def test_a_start_answered_for_another_computer_is_not_taken_for_this_one():
+    service = Service()
+    provider = service.provider()
+    owl = identity()
+    ref = provider.create(owl, cloud_spec())
+    provider.stop(ref)
+    service.computers[owl.allocation_id]["id"] = "computer-2"
+    with pytest.raises(ComputeUncertain, match="different computer"):
+        provider.start(ref)
 
 
 def test_a_refusal_before_anything_ran_is_told_apart_from_a_lost_answer():
@@ -369,6 +396,80 @@ def test_a_stopped_computer_sleeps_and_the_same_one_wakes(tmp_path):
     assert guest.states() == ["stopped"]
 
 
+class Waits(Sleeper):
+    """A computer that waits for long commands, and says so with each reply once its desktop runs,
+    as the image's worker does. ``says`` None: an older image, which says nothing."""
+
+    says = ("long_commands", "process_output")
+
+    def __init__(self):
+        super().__init__()
+        self.desktop_runs = False
+        self.operations = []
+
+    def run(self, ref, argv, *, timeout):
+        if argv[4] != "request":
+            return super().run(ref, argv, timeout=timeout)
+        request = json.loads(base64.b64decode(argv[-1]))
+        operation, arguments = request["operation"], request["arguments"]
+        if not operation.startswith("browser_"):
+            self.operations.append(operation)
+        if operation in {"observe", "run", "command_start"}:
+            self.desktop_runs = True
+        if operation == "command_start":
+            self.commands.append((ref.identity.bot_id, arguments["command"]))
+            result = {"running": False, "exit_code": 0, "stdout": "έτοιμο", "stderr": ""}
+            reply = {"id": request["id"], "session": argv[5], "result": result}
+        else:
+            reply = json.loads(super().run(ref, argv, timeout=timeout).stdout)
+        if self.desktop_runs and self.says is not None:
+            reply["desktop_features"] = list(self.says)
+        return CommandReceipt(0, json.dumps(reply), "")
+
+
+def test_a_long_command_runs_as_the_first_thing_on_a_new_and_on_a_woken_computer(tmp_path):
+    """The first command after each sleep was refused as an older computer's."""
+    guest = Waits()
+    computers = open_host(guest, tmp_path / "host")
+
+    def long(computers):
+        guest.operations.clear()
+        return computers.run("owl", "render film.mp4", 240)
+
+    assert long(computers)["stdout"] == "έτοιμο"
+    assert guest.operations == ["observe", "command_start"]
+    assert long(computers)["exit_code"] == 0 and guest.operations == ["command_start"]
+    computers.stop("owl")
+    # The answer that wakes it says what it can do: nothing more is asked.
+    assert long(computers)["exit_code"] == 0
+    assert guest.operations == ["resume_memory", "command_start"]
+    computers.stop("owl")
+    computers.close()
+    reopened = open_host(guest, tmp_path / "host")
+    assert long(reopened)["exit_code"] == 0
+    assert guest.operations == ["resume_memory", "command_start"]
+    reopened.close()
+
+
+def test_a_short_command_never_asks_a_computer_what_it_can_do(tmp_path):
+    guest = Waits()
+    computers = open_host(guest, tmp_path / "host")
+    run(computers, "ls")
+    assert guest.operations == ["run"]
+    computers.close()
+
+
+def test_an_older_computer_still_says_how_long_it_waits(tmp_path):
+    guest = Waits()
+    guest.says = None
+    computers = open_host(guest, tmp_path / "host")
+    for _ in range(2):
+        with pytest.raises(DesktopError, match="waits at most 30 seconds"):
+            computers.run("owl", "render film.mp4", 240)
+    assert guest.commands == []
+    computers.close()
+
+
 def test_its_screen_is_asleep_only_once_it_has_run_and_stays_so_when_its_host_moves(tmp_path):
     guest = Sleeper()
     computers = open_host(guest, tmp_path / "host")
@@ -479,6 +580,9 @@ def test_a_link_never_keeps_the_newest_files_on_a_computer_that_is_deleted(older
         prelude = (
             f"import os, sys\nsys.path.insert(0, {str(SOURCE)!r})\nos.geteuid = lambda: 1000\n"
             "from alysis_code.bots import workspace_archive as archive\n"
+            # A Mac's /tmp is a link, which an archive never follows. The owl's computer has none.
+            "from alysis_code.bots import cloud_desktop_worker as worker\n"
+            f"worker.root_for = lambda session: worker.Path({str(root.resolve())!r})\n"
             + ("del archive.save_workspace\n" if older_image else "")
         )
         done = subprocess.run(

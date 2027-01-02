@@ -279,7 +279,10 @@ def test_direct_app_followup(workspace, monkeypatch, app, state, check, status, 
     assert "private-call" not in repr(events) and "ca_work" not in repr(events)
     terminal = events[-1]
     _turn_event_validator().validate(terminal)
-    if run_app and state not in {"accepted", "standard"}:
+    # What the app answered is what the owl saw: to an allowed read also when its reply was cut
+    # short or its media left out, and to an allowed change. An error, an unsent or unreported
+    # outcome, or another account's reply is not.
+    if state in {"legacy", "untied", "error", "unsent", "refused"}:
         assert terminal["type"] in {"turn.blocked", "turn.failed"}, terminal
         assert not terminal.get("proof") and answer not in repr(events)
         return
@@ -303,9 +306,9 @@ def test_direct_app_followup(workspace, monkeypatch, app, state, check, status, 
         (("partial", "standard", "standard"), True),
         (("legacy_cut", "standard", "standard"), True),
         (("partial", "partial", "standard"), True),
-        (("standard", "partial"), False),
+        (("standard", "partial"), True),
         (("partial", "error"), False),
-        (("partial", "omitted"), False),
+        (("partial", "omitted"), True),
         (("partial", "legacy"), False),
     ],
 )
@@ -397,7 +400,9 @@ def test_approved_read_after_shortened_reply(workspace, monkeypatch, pages, deli
         assert terminal["type"] == "turn.done", terminal
         assert terminal["summary"] == answer
         assert len(previewed) == int(pages[0] == "legacy_cut")
-        expected = pages.count("standard") + len(previewed)
+        # Each allowed read is what the owl saw, whole or cut short, and so is each look at a
+        # cut reply's cached page.
+        expected = len(pages) + len(previewed)
         assert [p["kind"] for p in terminal["proof"]] == ["observedRead"] * expected
     else:
         assert terminal["type"] in {"turn.blocked", "turn.failed"}

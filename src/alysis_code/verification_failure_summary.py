@@ -10,27 +10,41 @@ _PYTEST_FAILED_RE = re.compile(
 _PYTHON_FILE_RE = re.compile(
     r'File "(?P<path>[^"]+\.py)", line (?P<line>\d+), in (?P<symbol>[^\s]+)'
 )
+# Letters of any language, with the marks that some scripts and a Mac's file names put after them.
+# ``\w`` has no marks, so every stretch of them is named here (a test compares it with Unicode).
+_LETTERS = (
+    r"\w\u0300-\u036f\u0483-\u0489"
+    # Hebrew, Arabic, Syriac, Thaana, N'Ko and their neighbours, without their punctuation
+    r"\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670"
+    r"\u06d6-\u06dc\u06df-\u06e8\u06ea-\u06ed\u0711-\u07f3\u07fd\u0816-\u082d\u0859-\u085b"
+    r"\u0898-\u08e1\u08e3-\u08ff"
+    # India to Tibet, Burma, Ethiopia, the Philippines, Khmer, Mongolia and South-East Asia
+    r"\u0900-\u0fff\u102b-\u1049\u1050-\u109d\u135d-\u135f\u1712-\u1734\u1752-\u17d3\u17dd\u180b-\u180f"
+    r"\u1885-\u193b\u1a17-\u1a1b\u1a55-\u1a7f\u1ab0-\u1b44\u1b6b-\u1b73\u1b80-\u1bf3"
+    r"\u1c24-\u1c37\u1cd0-\u1dff\u20d0-\u20f0\u2cef-\u2cf1\u2d7f\u2de0-\u2dff"
+    # Japanese and Korean marks, and the ones of further scripts
+    r"\u302a-\u302f\u3099\u309a\ua66f-\ua672\ua674-\ua67d\ua69e-\ua6f1\ua802-\ua827\ua82c"
+    r"\ua880-\ua8c5\ua8e0-\ua8f1\ua8ff-\ua92d\ua947-\ua953\ua980-\ua9c0\ua9e5-\uaa4d"
+    r"\uaa7b-\uaac1\uaaeb-\uaaef\uaaf5\uaaf6\uabe3-\uabea\uabec\uabed\ufb1e"
+    r"\ufe00-\ufe0f\ufe20-\ufe2f"
+)
+_PATH = rf"[{_LETTERS}./\\-]+"
 # Where a path can begin. Without it, a long run of letters or dots in a test's output is looked
 # through again from every character.
-_PATH_START = r"(?<![A-Za-z0-9_./\\-])"
+_PATH_START = rf"(?<![{_LETTERS}./\\-])"
 _JS_FRAME_RE = re.compile(
-    r"(?:at\s+(?P<symbol>[^\s(]+)\s+\()?"
-    + _PATH_START
-    + r"(?P<path>[A-Za-z0-9_./\\-]+(?:\.[cm]?[jt]sx?)):(?P<line>\d+):(?P<column>\d+)\)?"
+    rf"(?:at\s+(?P<symbol>[^\s(]+)\s+\()?{_PATH_START}"
+    rf"(?P<path>{_PATH}(?:\.[cm]?[jt]sx?)):(?P<line>\d+):(?P<column>\d+)\)?"
 )
-_GO_FAIL_RE = re.compile(r"---\s+FAIL:\s+(?P<name>[A-Za-z0-9_/.-]+)")
-_GO_FILE_RE = re.compile(
-    _PATH_START + r"(?P<path>[A-Za-z0-9_./\\-]+\.go):(?P<line>\d+):\s*(?P<msg>.+)"
-)
+_GO_FAIL_RE = re.compile(rf"---\s+FAIL:\s+(?P<name>[{_LETTERS}/.-]+)")
+_GO_FILE_RE = re.compile(rf"{_PATH_START}(?P<path>{_PATH}\.go):(?P<line>\d+):\s*(?P<msg>.+)")
 _RUST_FAIL_RE = re.compile(r"----\s+(?P<name>[^-\n]+?)\s+stdout\s+----")
-_RUST_PANIC_RE = re.compile(
-    r"panicked at (?P<path>[A-Za-z0-9_./\\-]+\.rs):(?P<line>\d+):(?P<column>\d+)"
-)
+_RUST_PANIC_RE = re.compile(rf"panicked at (?P<path>{_PATH}\.rs):(?P<line>\d+):(?P<column>\d+)")
 _JAVA_FRAME_RE = re.compile(
-    r"at\s+(?P<symbol>[A-Za-z0-9_.$<>]+)\((?P<path>[A-Za-z0-9_.$/-]+\.java):(?P<line>\d+)\)"
+    rf"at\s+(?P<symbol>[{_LETTERS}.$<>]+)\((?P<path>[{_LETTERS}.$/-]+\.java):(?P<line>\d+)\)"
 )
 _PATH_LINE_RE = re.compile(
-    _PATH_START + r"(?P<path>[A-Za-z0-9_./\\-]+\.(?:py|js|jsx|ts|tsx|go|rs|java)):(?P<line>\d+)"
+    rf"{_PATH_START}(?P<path>{_PATH}\.(?:py|js|jsx|ts|tsx|go|rs|java)):(?P<line>\d+)"
 )
 _EXCEPTION_SUMMARY_RE = re.compile(
     r"^(?:[A-Za-z_][\w.]*\.)?[A-Za-z_]\w*(?:Error|Exception|Warning|Interrupt|Exit):(?:\s+.+)?$"

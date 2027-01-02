@@ -50,6 +50,23 @@ def _events(*items: tuple[str, dict[str, Any]]) -> list[dict[str, Any]]:
 # The receipts --------------------------------------------------------------------------------
 
 
+def test_a_receipt_says_that_its_pictures_were_shown() -> None:
+    """A reader of the steps saw "visualReview: not_performed" and nothing of the pictures."""
+    result = '{"visualReview":"not_performed"}'
+    receipts = turn_receipts(
+        _events(
+            ("tool_call", {"name": "artifact_check", "arguments": {}, "tool_call_id": "1"}),
+            ("tool_result", {"name": "artifact_check", "content": result, "tool_call_id": "1"}),
+            ("tool_call", {"name": "artifact_check", "arguments": {}, "tool_call_id": "2"}),
+            ("tool_result", {"name": "artifact_check", "content": result, "tool_call_id": "2"}),
+            ("asset_visual_delivered", {"tool_call_id": "2"}),
+        )
+    )
+    for budget in (90_000, 10):
+        shown = [item.get("pictures_shown") for item in receipts_payload(receipts, budget)]
+        assert shown == [None, True]
+
+
 def test_receipts_pair_each_call_with_its_result_in_order() -> None:
     receipts = turn_receipts(
         _events(

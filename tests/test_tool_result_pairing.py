@@ -15,6 +15,7 @@ from alysis_code.agent.llm_calls import (
     _request_messages_with_volatile_suffix,
     _with_tool_results_after_tool_calls,
 )
+from alysis_code.llm.metadata import REQUEST_ONLY_MESSAGE_KEY
 
 
 def _call(call_id: str, name: str = "fs_read") -> dict:
@@ -112,5 +113,6 @@ def test_the_request_builder_sends_paired_results() -> None:
         step_system_prompts=["step prompt"],
     )
     _assert_provider_valid(request)
-    assert request[-1] == {"role": "system", "content": "step prompt"}
+    prompt = {"role": "system", "content": "step prompt", REQUEST_ONLY_MESSAGE_KEY: True}
+    assert request[-1] == prompt
     assert {"role": "system", "content": "note"} in request

@@ -26,7 +26,7 @@ import shlex
 import threading
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -37,7 +37,8 @@ from ..bots.cloud_desktop import CloudDesktopFactory, CloudDesktopFiles
 from ..bots.compute import ComputerSpec
 from ..bots.computer import ComputerControlPause, ComputerViews
 from ..bots.desktop import DEFINITIONS, DesktopComputers
-from ..bots.desktop_linux import DesktopError, DesktopNotSent
+from ..bots.desktop_linux import ComputerRefused, DesktopError, DesktopNotSent
+from ..bots.human_input import paste_ignored
 from ..bots.local_resources import CPU_PER_COMPUTER, MEMORY_PER_COMPUTER
 from ..cancellation import CooperativeCancellationError, EventCancellationToken
 from .browser_storage import OwlBrowserStorage
@@ -49,6 +50,9 @@ from .state import HostState, owl_key
 DEFAULT_IDLE_SECONDS = 300
 WORKSPACE = "/workspace"
 IDLE_CHECK_SECONDS = 5
+# How long giving control back waits for what the person typed to reach the computer: well
+# inside the owl host's own wait for the answer (owl-computer/host.ts, two minutes).
+TYPING_DRAIN_SECONDS = 60
 TOOL_NAMES = (*DEFINITIONS, *BROWSER_DEFINITIONS)
 # Said of each tool of the owl's own computer (person_request.py), and of the ones among them that
 # give no input a website could receive.
@@ -393,6 +397,8 @@ class OwlComputers:
             else None
         )
         self._guard = threading.Lock()
+        # Each owl's viewers' input still on its way to the computer (``typing``).
+        self._typing: dict[str, set] = {}
         self._owls: dict[str, _Owl] = {}
         self._turns: dict[str, Turn] = {}
         # Viewer credentials: secret -> (owl, the computer's view generation, issued at).
@@ -803,17 +809,47 @@ class OwlComputers:
         self.views.let_look(self.owner, owl, allowed)
         return self.status(owl)
 
+    @contextmanager
+    def typing(self, owl: str, inputs):
+        """While a viewer lasts, its input (``InputQueue``) that giving control back waits for."""
+        with self._guard:
+            self._typing.setdefault(owl, set()).add(inputs)
+        try:
+            yield
+        finally:
+            with self._guard:
+                waiting = self._typing.get(owl, set())
+                waiting.discard(inputs)
+                if not waiting:
+                    self._typing.pop(owl, None)
+
     def give_back(self, owl: str) -> dict:
-        """The owl's hands again; anything the person still pressed is let go first."""
+        """The owl's hands again; what the person typed before lands first, in order, and
+        anything they still pressed is let go."""
         owl_key(owl)
         if self.views.fenced(self.owner, owl):
-            view, _, _ = self.views.current(self.owner, owl)
-            if view is not None and view.human_input is not None and view.alive():
-                try:
-                    view.human_input({"kind": "release"})
-                except Exception:
-                    pass  # the computer lets go of input itself when its viewer ends
-            self.views.fence(self.owner, owl, False)
+            with self._guard:
+                viewers = tuple(self._typing.get(owl, ()))
+            # What comes from now on came after the person gave the computer back. Moving the
+            # mouse on, for one, does not keep the owl waiting.
+            for inputs in viewers:
+                inputs.takes(False)
+            try:
+                for inputs in viewers:
+                    if not inputs.drain(TYPING_DRAIN_SECONDS):
+                        # Not taken in time: that viewer shows it is disconnected, and what
+                        # still waits is not typed under the owl's hands.
+                        inputs.abandon()
+                view, _, _ = self.views.current(self.owner, owl)
+                if view is not None and view.human_input is not None and view.alive():
+                    try:
+                        view.human_input({"kind": "release"})
+                    except Exception:
+                        pass  # the computer lets go of input itself when its viewer ends
+                self.views.fence(self.owner, owl, False)
+            finally:
+                for inputs in viewers:
+                    inputs.takes(True)
         return self.status(owl)
 
     def human_input(self, owl: str, event: dict):
@@ -877,13 +913,23 @@ class OwlComputers:
         def exchange(arguments: dict) -> dict:
             return self.views.live_display(self.owner, owl, generation, arguments)
 
-        def deliver(event: dict) -> None:
+        def deliver(event: dict) -> bool:
+            """Whether it went through; False for a pasted text that nothing took."""
             if not self.views.fenced(self.owner, owl):
-                return
+                return True
             try:
-                self.human_input(owl, event)
-            except (NotInControl, DesktopError, ValueError):
-                pass  # one gesture the computer did not take; the next one may land
+                return not paste_ignored(self.human_input(owl, event))
+            except (NotInControl, ValueError):
+                return True  # hands of someone not in control, or a gesture no computer takes
+            except ComputerRefused:
+                # No text field had the keyboard, as an older image answers it: nothing landed, so
+                # the person sees it did not and goes on, as on any computer.
+                if event["kind"] == "text":
+                    return False
+                raise
+            # Any other gesture the computer did not take, or one it never answered (DesktopError),
+            # ends this viewer's input: keys that went on landing after a lost one would type
+            # something the person did not.
 
         return owl, exchange, deliver
 

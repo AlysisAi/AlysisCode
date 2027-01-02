@@ -277,15 +277,16 @@ def test_git_path_protocol_round_trips_raw_bytes_without_newline_conversion(
     wire_names = [b"nested/name-\xff\r.txt", b"nested/name-\xfe\r\n.txt"]
     names = [os.fsdecode(name) for name in wire_names]
     wire = b"\0".join(wire_names) + b"\0"
+    asked = b"".join(b"./" + name + b"\0" for name in wire_names)
 
     def git_response(
         _root: Path, args: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[bytes]:
         assert not kwargs.get("text")
         if "check-ignore" in args:
-            assert kwargs["input"] == wire
-        else:
-            assert args[-len(names) :] == names
+            assert kwargs["input"] == asked
+            return subprocess.CompletedProcess(args, 0, stdout=asked, stderr=b"")
+        assert args[-len(names) :] == names
         return subprocess.CompletedProcess(args, 0, stdout=wire, stderr=b"")
 
     monkeypatch.setattr(bounded_capture, "ask_git", git_response)

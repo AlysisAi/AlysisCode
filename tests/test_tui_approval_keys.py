@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,7 @@ from alysis_code.approval_scope import exact_command_scope
 from alysis_code.cli_impl.tui import app as app_module
 from alysis_code.cli_impl.tui.app import _render_approval_rows, _status_line_fragments
 from alysis_code.cli_impl.tui.state import TuiState
+from alysis_code.surface import NestedSubagentSurface
 from alysis_code.surface.types import ApprovalRequest
 
 # How close together two keys belong to one run of typing. Each test picks the value that puts
@@ -40,15 +42,18 @@ def _command_request(**changes) -> ApprovalRequest:
     return ApprovalRequest(**fields)
 
 
-def _card(monkeypatch, steps, *, pause: float, request: ApprovalRequest | None = None):
+def _card(
+    monkeypatch, steps, *, pause: float, request: ApprovalRequest | None = None, helpers: int = 0
+):
     """Open a card in the real TUI, play ``steps`` on the keyboard and report the outcome.
 
     A string is one burst of typing, a number a wait. ``decision`` is None when the steps left
-    the card open; ``sent`` is what Enter then sends from the message box.
+    the card open; ``sent`` is what Enter then sends from the message box. With ``helpers`` that
+    many of them ask, one after the other, and ``later`` holds the answers after the first.
     """
     monkeypatch.setattr(app_module, "_TYPING_PAUSE_SECONDS", pause)
     shown, answered, sent = threading.Event(), threading.Event(), threading.Event()
-    seen = SimpleNamespace(decision=None, sent=[])
+    seen = SimpleNamespace(decision=None, later=[], sent=[])
 
     class Session:
         def __init__(self, surface):
@@ -68,7 +73,24 @@ def _card(monkeypatch, steps, *, pause: float, request: ApprovalRequest | None =
                 return ask(asked)
 
             self.surface._approval_ui = ask_and_say_so
-            seen.decision = self.surface.request_approval(request or _command_request())
+            if not helpers:
+                seen.decision = self.surface.request_approval(request or _command_request())
+                answered.set()
+                return 0
+            # A helper works in a thread of its own and hands its questions to the turn's surface.
+            nested = NestedSubagentSurface(
+                self.surface, subagent_name="explore", subagent_mode="readonly"
+            )
+            with ThreadPoolExecutor(max_workers=1) as helper:
+                asked = helper.submit(nested.request_approval, _command_request())
+                seen.decision = asked.result()
+                for _ in range(helpers - 1):
+                    # Answers a card that should not have opened, so that the test ends.
+                    say_no = threading.Timer(3, pipe.send_text, ["n"])
+                    say_no.start()
+                    asked = helper.submit(nested.request_approval, _command_request())
+                    seen.later.append(asked.result())
+                    say_no.cancel()
             answered.set()
             return 0
 
@@ -85,7 +107,7 @@ def _card(monkeypatch, steps, *, pause: float, request: ApprovalRequest | None =
                     else:
                         time.sleep(step)
                 # Esc counts once no Alt+letter or arrow key can follow from it.
-                if not answered.wait(15 if ESC in steps else 1.5):
+                if not answered.wait(15 if ESC in steps or helpers else 1.5):
                     # Stopping the turn closes the card whatever was typed.
                     pipe.send_text("\x03")
                     answered.wait(30)
@@ -182,6 +204,17 @@ def test_stopping_the_turn_right_after_a_key_wins(monkeypatch):
     seen = _card(monkeypatch, ["y\x03"], pause=QUICK)
 
     assert seen.decision.allow is False
+    # The turn was stopped, and nobody said no to the command.
+    assert seen.decision.status == "cancelled:cancelled_by_user"
+
+
+def test_stopping_the_turn_at_a_helpers_card_is_no_refusal(monkeypatch):
+    seen = _card(monkeypatch, ["\x03"], pause=QUICK, helpers=2)
+
+    # The second helper asked when the turn was already stopped: no card opened for it.
+    for decision in (seen.decision, *seen.later):
+        assert decision.allow is False
+        assert decision.status == "cancelled:cancelled_by_user"
 
 
 def test_always_is_offered_only_when_it_can_stick(monkeypatch):

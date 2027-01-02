@@ -148,6 +148,30 @@ def test_the_same_file_in_another_message_stays(workspace, monkeypatch):  # noqa
     assert TAKEN not in text
 
 
+def test_what_the_person_added_in_words_meanwhile_stays(workspace, monkeypatch):  # noqa: F811
+    _, with_file = _message("Und diese Datei", TAKEN)
+    added = "Μόνο τις τιμές, παρακαλώ"
+    for call_id in ("a", "b"):
+        call, tool_call, result, stopped = _reading(call_id)
+        steered = {"step": 1, "messages": [added, with_file["content"]]}
+        _write(
+            workspace,
+            [
+                _message("Compare them", KEPT, TAKEN),
+                *(call, tool_call, result),
+                ("steer_message_delivered", steered if call_id == "a" else {"step": 1}),
+                stopped,
+            ],
+        )
+    _write(workspace, [TAKEN_OUT])
+    for _ in range(2):
+        request = _next_request(workspace, monkeypatch)
+        _clean(request)
+        said = [str(message["content"]) for message in request if message["role"] == "user"]
+        assert sum(added in text for text in said) == 1
+        assert NEXT_MESSAGE in said[-1]
+
+
 def test_a_summary_made_during_such_a_try_goes_and_the_one_before_it_stays(workspace, monkeypatch):  # noqa: F811
     _seed(workspace, messages_after=4)
     chat = _session(workspace, SAVED_SESSION, _Model("Acknowledged."))

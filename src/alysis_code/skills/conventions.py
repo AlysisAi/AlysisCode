@@ -8,7 +8,7 @@ from ..text_file_encoding import UNKNOWN_ENCODING, decode_text_file
 from .discovery import project_skill_root_relative_paths
 from .models import ConventionDocument
 
-_CONVENTION_FILENAMES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", "CONVENTIONS.md")
+CONVENTION_FILENAMES: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md", "CONVENTIONS.md")
 
 
 _AGENT_FOLDERS = frozenset({".agents", ".claude", ".codex", ".sylliptor"})
@@ -32,7 +32,7 @@ def is_instruction_path(path: Path) -> bool:
     parts = _folded(path)
     if not parts:
         return False
-    if parts[-1] in {name.casefold() for name in _CONVENTION_FILENAMES}:
+    if parts[-1] in {name.casefold() for name in CONVENTION_FILENAMES}:
         return True
     if not _AGENT_FOLDERS.isdisjoint(parts):
         return True
@@ -78,7 +78,7 @@ def _linked_instructions(folder: Path) -> Iterator[Path]:
     """Where the instruction names in ``folder`` (a resolved path) lead that go through a link."""
     skill_roots = [folder.joinpath(*root) for root in project_skill_root_relative_paths()]
     places = [
-        *(folder / name for name in (*_CONVENTION_FILENAMES, *_AGENT_FOLDERS)),
+        *(folder / name for name in (*CONVENTION_FILENAMES, *_AGENT_FOLDERS)),
         *skill_roots,
     ]
     for skills in skill_roots:
@@ -113,7 +113,7 @@ def load_repo_conventions(
     seen: set[Path] = set()
     current = resolved_focus
     while True:
-        for filename in _CONVENTION_FILENAMES:
+        for filename in CONVENTION_FILENAMES:
             candidate = current / filename
             try:
                 resolved_candidate = candidate.resolve(strict=True)

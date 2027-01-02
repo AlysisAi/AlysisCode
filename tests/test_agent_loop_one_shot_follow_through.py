@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from _check_claims import reads_answers
 from acceptance_declared import declared_contract
 
 import alysis_code.agent_loop as agent_loop_mod
@@ -22,7 +23,7 @@ from alysis_code.agent_loop import (
     VerificationEvidenceCategory,
     _completion_gate_nudge_message,
     _completion_gate_problems,
-    _fresh_executed_evidence_for_claim,
+    _fresh_test_runs,
     _matching_effective_verification_commands,
     _record_tool_effect,
     _rewrite_final_summary_for_language,
@@ -48,6 +49,7 @@ from alysis_code.verify_gate import VerifyCommandResult, VerifyRunResult
 pytestmark = pytest.mark.usefixtures("approved_local_checks")
 
 
+@reads_answers()
 class _ScriptedClient:
     model = "test-model"
     temperature = 0.2
@@ -735,7 +737,7 @@ def test_claim_evidence_accepts_clean_cd_wrapper_but_rejects_masking_pipeline(
         known_verification_commands=[],
     )
 
-    assert _fresh_executed_evidence_for_claim(state, claim_kind="tests")
+    assert _fresh_test_runs(state)
 
     masked_command = f"{clean_command} | tail -10"
     masked_state = TurnExecutionState(execution_requested=True)
@@ -754,7 +756,7 @@ def test_claim_evidence_accepts_clean_cd_wrapper_but_rejects_masking_pipeline(
         },
         known_verification_commands=[],
     )
-    assert _fresh_executed_evidence_for_claim(masked_state, claim_kind="tests") == []
+    assert _fresh_test_runs(masked_state) == []
 
 
 def test_completion_gate_keeps_configured_pytest_no_tests_skip_incomplete(
@@ -3371,6 +3373,77 @@ def test_report_blocker_after_incomplete_edit_obeys_existing_completion_state_ga
     assert final_payload.get("termination_reason") == "blocked"
 
 
+# Double quotes, because cmd.exe knows no others, and the name Python has on Windows.
+_PYTHON = "python" if os.name == "nt" else "python3"
+_CHECK = ("shell_run", {"cmd": f'{_PYTHON} -B -c "from größe import wert; assert wert == 2"'})
+_FAILS = ("shell_run", {"cmd": f'{_PYTHON} -B -c "from größe import wert; assert wert == 3"'})
+_NOTHING = ("verify_run", {"commands": [f'{_PYTHON} -c "import größe; print(größe.wert)"']})
+_AGAIN = ("fs_write", {"path": "größe.py", "content": "wert = 2  # neu\n"})
+_BY_SHELL = ("shell_run", {"cmd": "echo 'wert = 3' > größe.py"})
+_OTHER = ("fs_write", {"path": "b.py", "content": "kaputt(\n"})
+_DOC = ("fs_write", {"path": "notiz.md", "content": "fertig\n"})
+
+
+@pytest.mark.parametrize(
+    ("steps", "attempts", "accepted"),
+    [
+        pytest.param([_NOTHING, _CHECK], 1, True, id="nothing, then a check"),
+        pytest.param([_CHECK, _NOTHING], 1, True, id="a check, then nothing"),
+        pytest.param([_CHECK, _DOC], 1, True, id="a check, then a text"),
+        pytest.param([_CHECK, _AGAIN, _CHECK], 2, True, id="each change checked"),
+        # Without a check of the newest change the reason is not enough.
+        pytest.param([_NOTHING], 0, False, id="nothing ran"),
+        pytest.param([_NOTHING, _FAILS], 1, False, id="a failed check"),
+        pytest.param([_CHECK, _FAILS], 2, False, id="passed, then failed"),
+        pytest.param([_CHECK, _AGAIN], 1, False, id="changed after the check"),
+        pytest.param([_CHECK, _AGAIN, _NOTHING], 1, False, id="changed, then nothing ran"),
+        pytest.param([_CHECK, _BY_SHELL], 1, False, id="changed by a command"),
+        pytest.param([_CHECK, _OTHER], 1, False, id="another file after the check"),
+    ],
+)
+def test_a_reason_for_stopping_needs_a_check_of_the_newest_change(
+    tmp_path: Path, steps: list[tuple[str, dict[str, Any]]], attempts: int, accepted: bool
+) -> None:
+    """And a check that was given nothing to run is no failed one."""
+    (tmp_path / "größe.py").write_text("wert = 1\n", encoding="utf-8")
+    session = create_session(
+        cfg=AppConfig(model="test-model", extra_fields={"shell_sandbox": {"mode": "off"}}),
+        root=tmp_path,
+        mode="fullaccess",
+        yes=True,
+        max_steps=10,
+        no_log=False,
+        api_key_override="override-key",
+        one_shot_execution=True,
+        session_log_dir_override=tmp_path.parent / "sessions",
+        session_id_override=tmp_path.name,
+    )
+    calls = [
+        ("fs_write", {"path": "größe.py", "content": "wert = 2\n"}),
+        *steps,
+        ("report_blocker", {"message": "Git kennt keinen Namen für den Commit."}),
+    ]
+    session.client = _ScriptedClient(  # type: ignore[assignment]
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[ToolCall(id=f"tc-{index}", name=name, arguments=arguments)],
+                raw={},
+            )
+            for index, (name, arguments) in enumerate(calls)
+        ]
+        + [LLMResponse(content="Fertig.", tool_calls=[], raw={}) for _ in range(6)]
+    )
+    try:
+        session.run_turn("Setze wert auf 2 und lege einen Commit an.")
+    finally:
+        session.close()
+    events = list(read_session_events(tmp_path.parent / "sessions" / f"{tmp_path.name}.jsonl"))
+    (reported,) = [event["payload"] for event in events if event["type"] == "blocker_reported"]
+    assert reported["accepted"] is accepted, reported["state"]
+    assert reported["state"]["verification_attempt_count"] == attempts
+
+
 def test_blocker_words_in_ordinary_prose_have_no_control_flow_effect(tmp_path: Path) -> None:
     _write_test_files(tmp_path, ["src/mini_notes/logic.py"])
     cfg = AppConfig(
@@ -4124,6 +4197,17 @@ def test_one_shot_empty_git_diff_logs_forced_after_last_step_tool_call(
     assert payload["steps_remaining"] == 0
 
 
+@reads_answers(
+    lambda evidence: (
+        ""
+        if any(step["tool"] == "verify_run" for step in evidence["steps"])
+        else "All tests passed."
+    )
+)
+class _ClaimReadingClient(_ScriptedClient):
+    pass
+
+
 def test_one_shot_success_claim_is_blocked_until_fresh_test_execution(
     tmp_path: Path,
 ) -> None:
@@ -4149,7 +4233,7 @@ def test_one_shot_success_claim_is_blocked_until_fresh_test_execution(
         session_id_override=session_id,
     )
     final_text = "Implemented the source fix. All tests passed."
-    session.client = _ScriptedClient(
+    session.client = _ClaimReadingClient(
         [
             LLMResponse(
                 content="",
@@ -4190,7 +4274,7 @@ def test_one_shot_success_claim_is_blocked_until_fresh_test_execution(
     ]
     assert exit_code == 0
     assert len(blocked) == 1
-    assert (blocked[0].get("payload") or {}).get("claim_kind") == "tests"
+    assert (blocked[0].get("payload") or {})["claim"] == "All tests passed."
     assert not any(event.get("type") == "execution_evidence_violation_forced" for event in events)
 
 

@@ -153,6 +153,21 @@ def resolve_helper() -> Path:
     return candidate
 
 
+def prepare_command_tools() -> None:
+    """Ask ahead of the first command what every command asks: the helper, the bundled tools,
+    the PowerShell policy. Each answer is kept by the check itself, under the same conditions as
+    after a command, and each command asks again."""
+    from .windows_sandbox import host_execution_policy
+    from .windows_toolchain import installed_tools
+
+    resolve_helper()
+    installed_tools()
+    system_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    host_execution_policy(
+        system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+
+
 def mxc_scope_bounds_command(scope: object, *, reviewed_access: bool = False) -> bool:
     """Whether the MXC sandbox, as ``scope`` configures it, is a command's boundary.
 

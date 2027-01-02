@@ -17,10 +17,17 @@ PROMPT_IMAGE_FOLDER = ".alysis_images"
 
 @dataclass(frozen=True)
 class SavedImages:
-    """Workspace-relative paths: every picture's file, and those that can't be opened."""
+    """Workspace-relative paths: every picture's file, those that can't be opened, and those from
+    earlier messages."""
 
     files: tuple[str, ...]
     unreadable: tuple[str, ...]
+    earlier: tuple[str, ...] = ()
+
+    @property
+    def new(self) -> tuple[str, ...]:
+        """The pictures the person just sent."""
+        return tuple(file for file in self.files if file not in self.earlier)
 
 
 def _opens(image: PromptImage) -> bool:
@@ -50,30 +57,43 @@ def save_prompt_images(workspace: Path, images: tuple[PromptImage, ...]) -> Save
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     files: list[str] = []
     unreadable: list[str] = []
+    earlier: list[str] = []
     for image in images:
         name = f"prompt_{stamp}_{uuid.uuid4().hex[:8]}{PROMPT_IMAGE_TYPES[image.mime_type]}"
         with open(folder / name, "xb") as file:
             file.write(image.data)
         files.append(f"{PROMPT_IMAGE_FOLDER}/{name}")
+        if image.earlier:
+            earlier.append(files[-1])
         if not _opens(image):
             unreadable.append(files[-1])
-    return SavedImages(tuple(files), tuple(unreadable))
+    return SavedImages(tuple(files), tuple(unreadable), tuple(earlier))
 
 
 def images_note(saved: SavedImages, reads_images: bool) -> str:
     """The model-facing line that names a prompt's images, so it can refer to the files."""
-    files = ", ".join(saved.files)
-    if reads_images:
-        note = f"[Attached images, also saved in this workspace: {files}]"
-    else:
-        note = (
+    notes: list[str] = []
+    if saved.earlier:
+        shown = (
+            "sent again so that you can still see them" if reads_images else "which you can't see"
+        )
+        notes.append(
+            f"[Images from earlier messages, {shown}, saved in this workspace: "
+            f"{', '.join(saved.earlier)}. They are not part of the message the person just sent: "
+            "leave them out unless it is about them.]"
+        )
+    files = ", ".join(saved.new)
+    if files and reads_images:
+        notes.append(f"[Attached images, also saved in this workspace: {files}]")
+    elif files:
+        notes.append(
             f"[The person attached images, saved in this workspace: {files}. The model for this "
             "conversation reads text only, so you can't see them: say so in your reply, and offer "
             "what you can do with the files themselves.]"
         )
     if saved.unreadable:
-        note += (
-            f"\n[Damaged, so you can't see them: {', '.join(saved.unreadable)}. If they matter to "
+        notes.append(
+            f"[Damaged, so you can't see them: {', '.join(saved.unreadable)}. If they matter to "
             "what the person asks now, say so and ask for them again.]"
         )
-    return note
+    return "\n".join(notes)

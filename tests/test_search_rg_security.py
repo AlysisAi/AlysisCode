@@ -12,8 +12,10 @@ from alysis_code.host_programs import host_program
 
 @pytest.fixture(autouse=True)
 def _known_ripgrep(monkeypatch):
-    """What this computer's ripgrep can do is asked by starting it, which the tests replace."""
+    """What this computer's ripgrep can do is asked by starting it, which the tests replace. So is
+    which files may hold secrets, for which tests/test_secret_files_left_out.py is there."""
     monkeypatch.setattr(search_mod, "_rg_runs_with", lambda *options: True)
+    monkeypatch.setattr(search_mod, "_secret_files", lambda *args, **options: [])
 
 
 class _FakeStream:

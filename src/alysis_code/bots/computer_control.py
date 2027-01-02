@@ -19,6 +19,7 @@ from uuid import uuid4
 from pydantic import Field, model_validator
 
 from .computer import ComputerControlPause, ComputerLocks
+from .human_input import paste_ignored
 from .models import Input
 from .store import Conflict, NotFound, encode
 
@@ -736,7 +737,8 @@ class ComputerControls:
             raise Conflict("The service is stopping. Computer control is unavailable.")
         grant.input_pending = True
         try:
-            view.human_input(data.event)
+            if paste_ignored(view.human_input(data.event)):
+                raise ValueError("Nothing on the screen took the text.")
             # Publish activity before allowing a concurrent snapshot to expire
             # the acknowledged gesture. Never renew an unconfirmed receipt.
             grant.seen = self.clock()

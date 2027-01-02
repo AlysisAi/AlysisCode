@@ -23,7 +23,10 @@ from .command_text import decode_command_output
 from .host_programs import host_program
 from .local_addresses import first_answering, local_addresses
 from .process_reaping import ProcessGroupRegistry, process_group_runs
+from .read_only_commands import git_shows_named_secret
 from .sandbox_settings import ShellSandboxSettings
+from .secret_changes import SecretChangesFilter
+from .shell_command_lexer import ShellDialect
 from .terminal_ownership import TerminalOwnershipHandle, TerminalOwnershipLedger
 
 _LOGGER = logging.getLogger("alysis_code.terminal_manager")
@@ -65,6 +68,8 @@ class ProcessOutputSnapshot:
     started_at_wall: float
     runtime_s: float
     total_bytes: int
+    # Files whose changes were left out of these lines, because they may hold secrets.
+    secret_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -116,7 +121,8 @@ class _OutputBuffer:
         self._dropped_lines = 0
         self._lock = threading.Lock()
 
-    def append_line(self, *, stream: OutputStream, text: str) -> None:
+    def append_line(self, *, stream: OutputStream, text: str) -> int:
+        """Keep ``text`` and give the number it got."""
         encoded_len = len(text.encode("utf-8", errors="replace"))
         with self._lock:
             if len(self._lines) >= self._max_lines:
@@ -131,8 +137,10 @@ class _OutputBuffer:
             self._lines.append(line)
             self._current_bytes += encoded_len
             self._total_bytes += encoded_len
+            seq = line.seq
             while self._current_bytes > self._max_bytes and self._lines:
                 self._drop_oldest_locked()
+        return seq
 
     def snapshot_since(self, since: int) -> tuple[tuple[OutputLine, ...], int, int, int]:
         with self._lock:
@@ -156,6 +164,7 @@ class BackgroundProcess:
         output_max_lines: int,
         output_max_bytes: int,
         ownership_ledger: TerminalOwnershipLedger | None = None,
+        dialect: ShellDialect | None = None,
     ) -> None:
         self.process_id = uuid.uuid4().hex[:12]
         self.cmd = cmd
@@ -172,6 +181,13 @@ class BackgroundProcess:
         self._process_tree = spawn.process_tree
         self._termination_mode: BackgroundTerminationMode = spawn.termination_mode
         self._output = _OutputBuffer(max_lines=output_max_lines, max_bytes=output_max_bytes)
+        # A person decided on a command that names such a file; its output stays whole.
+        self._filters: dict[OutputStream, SecretChangesFilter] = (
+            {}
+            if git_shows_named_secret(cmd, dialect=dialect)
+            else {"stdout": SecretChangesFilter(), "stderr": SecretChangesFilter()}
+        )
+        self._secret_files: list[tuple[int, str]] = []  # with the number of the line that says so
         # Kept apart from the output, whose oldest lines are dropped.
         self._addresses: tuple[str, ...] = ()
         self._condition = threading.Condition()
@@ -235,6 +251,7 @@ class BackgroundProcess:
             for stream in self._partials:
                 self._publish_partial_locked(stream)
             lines, next_seq, dropped_lines, total_bytes = self._output.snapshot_since(since)
+            secret_files = tuple(name for seq, name in self._secret_files if seq > since)
             status = self.status
             exit_code = self.exit_code
             failure_reason = self.failure_reason
@@ -250,6 +267,7 @@ class BackgroundProcess:
             started_at_wall=self.created_at_wall,
             runtime_s=runtime_s,
             total_bytes=total_bytes,
+            secret_files=secret_files,
         )
 
     def wait_for_output(
@@ -428,11 +446,23 @@ class BackgroundProcess:
 
     def _publish_text(self, stream: OutputStream, data: bytes | bytearray) -> None:
         text = decode_command_output(data)
-        self._output.append_line(stream=stream, text=text)
+        kept_back = self._filters.get(stream)
+        if kept_back is None:
+            self._publish_line(stream, text)
+            return
+        known = len(kept_back.names)
+        seq = 0
+        for shown in kept_back.pieces(text):
+            seq = self._publish_line(stream, shown)
+        self._secret_files.extend((seq, name) for name in kept_back.names[known:])
+
+    def _publish_line(self, stream: OutputStream, text: str) -> int:
+        seq = self._output.append_line(stream=stream, text=text)
         if len(self._addresses) < _MAX_ADDRESSES:
             self._addresses = tuple(dict.fromkeys((*self._addresses, *local_addresses(text))))[
                 :_MAX_ADDRESSES
             ]
+        return seq
 
     def _publish_piece_locked(self, stream: OutputStream, size: int) -> None:
         partial = self._partials[stream]
@@ -448,12 +478,17 @@ class BackgroundProcess:
         paused after it, or after a second, so a line still being written is rarely split.
         """
         partial = self._partials[stream]
+        if final:
+            if partial.data:
+                self._publish_text(stream, partial.data)
+                partial.data.clear()
+            if stream in self._filters:
+                for shown in self._filters[stream].end():
+                    self._publish_line(stream, shown)
+            return
         if not partial.data:
             return
-        if final:
-            self._publish_text(stream, partial.data)
-            partial.data.clear()
-        elif time.perf_counter() >= partial.due_at():
+        if time.perf_counter() >= partial.due_at():
             self._publish_piece_locked(stream, len(partial.data))
 
     def _next_partial_due_locked(self) -> float | None:
@@ -635,7 +670,9 @@ class TerminalManager:
         env_overrides: dict[str, str] | None = None,
         scoped_runner: BackgroundShellRunner | None = None,
         scoped_settings: ShellSandboxSettings | None = None,
+        dialect: ShellDialect | None = None,
     ) -> str:
+        """Start ``cmd``. ``dialect`` is that of its shell, by default the host's own."""
         if (scoped_runner is None) != (scoped_settings is None):
             raise ValueError("Scoped background execution requires both runner and settings")
         settings = scoped_settings or self._settings
@@ -681,6 +718,7 @@ class TerminalManager:
                     output_max_lines=self._settings.background_output_max_lines,
                     output_max_bytes=self._settings.background_output_max_bytes,
                     ownership_ledger=self._ownership_ledger,
+                    dialect=dialect,
                 )
             except BaseException:
                 with self._lock:
@@ -724,6 +762,12 @@ class TerminalManager:
         with self._lock:
             summaries = [process.summary() for process in self._processes.values()]
         return tuple(sorted(summaries, key=lambda summary: summary.started_at_wall))
+
+    def started_with(self, process_id: str) -> tuple[str, Path] | None:
+        """The command of a process and the folder it started in."""
+        with self._lock:
+            process = self._processes.get(process_id)
+        return (process.cmd, process.cwd) if process is not None else None
 
     def address(self, process_id: str) -> str | None:
         return self._get_process(process_id).address()

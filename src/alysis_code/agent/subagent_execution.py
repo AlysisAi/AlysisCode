@@ -81,6 +81,7 @@ from .prompt_context import (
     _extract_repo_relative_paths_from_text,
 )
 from .steering import SteerInbox, wait_signal_digest
+from .stricter_permissions import NOT_STARTED, has_looser_sandbox, is_stricter
 from .subagent_workspace import SubagentWorkspaceProvider
 from .turn.snapshot import (
     _detect_command_mutation_paths,
@@ -4012,6 +4013,10 @@ class SubagentCoordinator:
         self._batch_slots = BoundedSemaphore(self.batch_parallel_cap)
         self._lock = RLock()
         self._closed = False
+        # Whether the person has chosen stricter Permissions that the turn still has to take over.
+        # It is asked under the lock when a child is registered, and `stop_looser_than` runs after
+        # the choice is made: a child is either stopped there or not started here.
+        self.stricter_choice_waits: Callable[[], bool] = lambda: False
         self._workspace_cleanup_attempt_in_progress = False
         self._workspace_cleanup_attempted = False
         self._workspace_cleanup_succeeded = False
@@ -4308,6 +4313,10 @@ class SubagentCoordinator:
             if self._closed:
                 foreground_executor.shutdown(wait=False, cancel_futures=True)
                 return {"error": "Subagent coordinator is closed."}
+            if self.stricter_choice_waits():
+                foreground_executor.shutdown(wait=False, cancel_futures=True)
+                child.cancellation_token.close()
+                return dict(NOT_STARTED)
             if child.run_id in self._children:
                 foreground_executor.shutdown(wait=False, cancel_futures=True)
                 return {
@@ -4989,6 +4998,9 @@ class SubagentCoordinator:
         with self._lock:
             if self._closed:
                 return {"error": "Background subagent scheduler is closed."}
+            if self.stricter_choice_waits():
+                child.cancellation_token.close()
+                return dict(NOT_STARTED)
             self._record_registered_child(
                 run_id=run_id,
                 definition_name=preflight.definition.name,
@@ -5282,6 +5294,8 @@ class SubagentCoordinator:
         with self._lock:
             if self._closed:
                 return {"error": "Background subagent scheduler is closed."}
+            if self.stricter_choice_waits():
+                return dict(NOT_STARTED)
             # A continuation is linear, not a fork. Check again after preflight
             # so concurrent requests cannot transfer the same retained candidate
             # twice or silently restart from a fresh tree after it has moved.
@@ -5473,9 +5487,10 @@ class SubagentCoordinator:
         *,
         parent_cancellation_token: Any | None = None,
     ) -> list[str]:
+        """Start the calls together. No run IDs mean that none of them was started."""
         batch_started = perf_counter()
         with self._lock:
-            if self._closed:
+            if self._closed or self.stricter_choice_waits():
                 return []
             children = [
                 self._register_batch_child(
@@ -5921,6 +5936,41 @@ class SubagentCoordinator:
             "unknown_run_ids": unknown_run_ids,
             "children": states["children"],
         }
+
+    @staticmethod
+    def _may_do_more(child: _ScheduledChild, mode: str, cfg: AppConfig | None) -> bool:
+        """Whether ``child`` can be stopped and may do more than ``mode`` with ``cfg`` allows."""
+        if not isinstance(child.cancellation_token, _ChildCancellationToken):
+            # A child on the turn's own token can only be stopped with the turn.
+            return False
+        child_mode = str(
+            getattr(child.sub_session, "mode", None) or child.launcher.parent_mode_normalized
+        )
+        if is_stricter(mode, child_mode):
+            return True
+        # A child may work in a stricter mode than its parent, but where its commands run and
+        # whether they were answered in advance came from the parent. In read-only mode it runs none.
+        if not is_stricter("readonly", child_mode):
+            return False
+        if child.launcher.yes:
+            return True
+        if cfg is None or child.launcher.cfg is None:
+            return False
+        return has_looser_sandbox(child.launcher.cfg, cfg)
+
+    def stop_looser_than(self, mode: str, cfg: AppConfig | None = None) -> None:
+        """Stop the children that may do more than ``mode`` allows, without waiting for them.
+
+        ``cfg`` says where commands run from now on: a child without that sandbox is stopped too.
+        """
+        with self._lock:
+            looser = [
+                run_id
+                for run_id, child in self._children.items()
+                if not child.completion.done() and self._may_do_more(child, mode, cfg)
+            ]
+        if looser:
+            self.cancel(run_id=looser, wait_for_running=False)
 
     def cancel_parent_turn(
         self,

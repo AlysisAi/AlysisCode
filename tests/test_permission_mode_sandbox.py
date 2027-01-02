@@ -90,6 +90,30 @@ def test_the_environment_of_this_process_still_wins(monkeypatch: pytest.MonkeyPa
     assert resolve_shell_sandbox_settings(cfg).mode == "strict"
 
 
+@pytest.mark.parametrize("environment", MODES)
+@pytest.mark.parametrize("mode", MODES)
+def test_a_mode_chosen_while_the_process_runs_bounds_its_environment(
+    monkeypatch: pytest.MonkeyPatch, mode: str, environment: str
+) -> None:
+    """The app sets the environment for the mode a reply starts in."""
+    sandbox, access, fallback = APP_POLICY[environment]
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_MODE", sandbox)
+    monkeypatch.setenv("ALYSIS_VERIFY_SANDBOX_MODE", sandbox)
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_FILESYSTEM_ACCESS", access)
+    monkeypatch.setenv("ALYSIS_SHELL_SANDBOX_FALLBACK", fallback)
+    cfg = cfg_for_permission_mode(_cfg(), mode, over_environment=True)
+    chosen = APP_POLICY[mode]
+    assert _policy(cfg) == (
+        "strict" if "strict" in (sandbox, chosen[0]) else "off",
+        "read-only" if "read-only" in (access, chosen[1]) else "workspace-write",
+        chosen[2],
+    )
+    refuses = cfg_for_permission_mode(
+        _cfg(unavailable_fallback="refuse"), mode, over_environment=True
+    )
+    assert _policy(refuses)[2] == "refuse"
+
+
 def test_an_unknown_mode_is_refused() -> None:
     with pytest.raises(ConfigError):
         cfg_for_permission_mode(_cfg(), "everything")

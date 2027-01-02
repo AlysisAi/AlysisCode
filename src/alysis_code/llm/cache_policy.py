@@ -56,6 +56,7 @@ class ResolvedPromptCachePolicy:
     request_field_values: tuple[tuple[str, str], ...] = ()
     warnings: tuple[str, ...] = ()
     request_wide_system_notes_in_prefix: bool = False
+    supports_prompt_parts: bool = False
 
     @property
     def status(self) -> str:
@@ -277,6 +278,7 @@ def resolve_prompt_cache_policy(
             strategy == CACHE_STRATEGY_IMPLICIT_PROVIDER
             and effective_capability.request_wide_system_notes_in_prefix
         ),
+        supports_prompt_parts=effective_capability.supports_prompt_parts,
         mode=mode,
         strategy=strategy,
         capability_source=effective_capability.source,

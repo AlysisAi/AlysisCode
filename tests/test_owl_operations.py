@@ -10,6 +10,8 @@ import pytest
 
 from alysis_code.acp.owl_drafts import OwlDrafts
 from alysis_code.acp.owl_operations import parse_owl_operation
+from alysis_code.ide.protocol import redact_secrets
+from alysis_code.surface import ApprovalRequest
 from tests.test_acp_agent import _decision_prompt, _owl_events, _wait_owl_event
 from tests.test_acp_agent import host_for as _host_fixture
 from tests.test_acp_resume_continuity import _offline as _offline
@@ -319,6 +321,134 @@ def test_a_message_can_hold_a_link_or_speak_of_a_password_and_never_a_real_one(t
     assert len(shown) == 2
 
 
+SIGNED = f"X-Amz-Credential={'AKIA'}ABCDEFGHIJKLMNOP%2F20261229&X-Amz-Signature={'0f' * 32}"
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://files.example.org/Rechnung.pdf?" + SIGNED,
+        "https://x.example/r?access_token=abcdefgh12345678&u=1",
+        "https://store.example/a.zip?sv=2026-01-01&sig=abcDEF123456%2B789%3D&se=2026-12-31",
+        "calendar.example.com/ics?token=abcdefgh12345",
+    ],
+)
+def test_the_card_of_a_message_says_that_it_holds_a_private_link(link):
+    """The person decides about it. An edit takes the warning away with the link, or brings it."""
+    drafts = OwlDrafts()
+    shown = []
+    without = "Γεια σου Μαρία, https://example.org/reports?page=2&view=week"
+
+    def publish(event):
+        if event["stage"] != "draft":
+            return
+        shown.append(event.get("warning"))
+        bodies = {1: without, 2: "Hier ist es: " + link}
+        if body := bodies.get(event["version"]):
+            assert drafts.command(_command(event, "draft.edit", body=body))
+        else:
+            assert drafts.command(_command(event, "draft.send"))
+
+    drafts.begin(publish, private_links=True)
+    args = {"chatId": "42", "body": "这是文件：" + link}
+    result = drafts.wait("x", "Chat", args, delivery=_delivery())
+    assert result is not None and result[1] == {**args, "body": "Hier ist es: " + link}
+    assert shown == ["privateLink", None, "privateLink"]
+
+
+@pytest.mark.parametrize("private_links", [1, None, 2, True])
+def test_only_a_turn_whose_host_can_warn_of_private_links_gets_the_warning(host_for, private_links):
+    link = "https://x.example/r?access_token=abcdefgh12345678"
+    sent = []
+
+    def turn(session, message, token):
+        drafts = session.surface.owl_drafts
+        ready = drafts.wait(
+            "x", "Chat", {"chatId": "42", "body": "Voilà : " + link}, delivery=_delivery()
+        )
+        if ready is not None:
+            assert drafts.begin_dispatch(ready[0])
+            sent.append(ready[1]["body"])
+            drafts.report(ready[0], "sent")
+        # As the tools ask: with what is secret in the values hidden before.
+        arguments = json.dumps(redact_secrets({"to": ["maria@example.test"], "text": link}))
+        session.surface.request_approval(
+            ApprovalRequest(
+                kind="mcp",
+                reason="This tool can reach other people.",
+                preview=f"mcp__email__EMAIL_SEND_MESSAGE\n{arguments}",
+                metadata={"mcp_server_id": "email", "host_mcp_tool": "EMAIL_SEND_MESSAGE"},
+            )
+        )
+        return 0
+
+    host = host_for(turn)
+    initialized = host.call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+    assert initialized["agentCapabilities"]["_meta"]["alysis"]["owlPrivateLinks"] == 1
+    warns = type(private_links) is int and private_links == 1
+    session, prompt = _decision_prompt(host, "links", owl_turn={"privateLinks": private_links})
+    if warns:
+        draft = _wait_owl_event(host, "draft.created")
+        _turn_event_validator().validate(draft)
+        assert draft["warning"] == "privateLink" and draft["body"].endswith(link)
+        command = {
+            "sessionId": session,
+            "turnId": "links",
+            "command": _command(draft, "draft.send"),
+        }
+        assert host.call("_alysis/owls/command", command)["accepted"]
+    card = _wait_owl_event(host, "approval.requested")
+    _turn_event_validator().validate(card)
+    assert card["title"] == "Send this email?"
+    assert card.get("warning") == ("privateLink" if warns else None)
+    assert sent == (["Voilà : " + link] if warns else [])
+    host.send({"method": "session/cancel", "params": {"sessionId": session}})
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+
+
+def test_a_card_outside_the_owls_own_chat_says_that_an_email_holds_a_private_link(host_for):
+    """A room asks with the plain request, which carries what the card would say."""
+
+    def turn(session, message, token):
+        link = "https://x.example/cita?reset_token=abcdefgh12345678"
+        arguments = json.dumps(redact_secrets({"to": ["maria@example.test"], "text": link}))
+        session.surface.request_approval(
+            ApprovalRequest(
+                kind="mcp",
+                reason="This tool can reach other people.",
+                preview=f"mcp__email__EMAIL_SEND_MESSAGE\n{arguments}",
+                metadata={"mcp_server_id": "email", "host_mcp_tool": "EMAIL_SEND_MESSAGE"},
+            )
+        )
+        return 0
+
+    host = host_for(turn)
+    owl_turn = {"decisionCards": 0, "permissions": 1}
+    session, prompt = _decision_prompt(host, "room", owl_turn=owl_turn)
+    asked = host.out.wait_for(lambda m: m.get("method") == "session/request_permission")
+    card = asked["params"]["toolCall"]["_meta"]["alysis"]["card"]
+    assert card["title"] == "Send this email?" and card["warning"] == "privateLink"
+    host.send({"method": "session/cancel", "params": {"sessionId": session}})
+    host.out.wait_for(lambda m: m.get("id") == prompt)
+
+
+def test_a_host_whose_cards_know_no_such_warning_is_asked_as_before():
+    drafts = OwlDrafts()
+    shown = []
+
+    def publish(event):
+        if event["stage"] == "draft":
+            shown.append(event)
+            assert drafts.command(_command(event, "draft.discard"))
+
+    for link in ("?" + SIGNED, "?access_token=abcdefgh12345678", "?token=abcdefgh12345678"):
+        drafts.begin(publish)
+        args = {"chatId": "42", "body": "Schau: https://files.example.org/a.pdf" + link}
+        assert drafts.wait("x", "Chat", args, delivery=_delivery()) is None
+    assert [event["body"][-23:] for event in shown] == ["?token=abcdefgh12345678"]
+    assert "warning" not in shown[0]
+
+
 CONTRACT = Path(__file__).resolve().parents[1] / "contracts/owls-turn-events/contract.mjs"
 
 
@@ -333,6 +463,12 @@ CONTRACT = Path(__file__).resolve().parents[1] / "contracts/owls-turn-events/con
         "新的password: Administratorrechte不需要了。",
         "Pozri https://obchod.example/sk-letne-dovolenky-pri-mori",
         "Μένει: postgres://app:••••••@db/app, Bearer tokens και Password: at least 12.",
+        "Enlace para entrar: https://x.example/#access_token=abcdefgh12345678",
+        "这是链接：x.example/r?access_token=abcdefgh12345678，今天有效",
+        "https://x.example/r?access_token=abcdefgh12345678 et access_token: abcdefgh12345678",
+        f"Το κλειδί είναι {'AKIA'}ABCDEFGHIJKLMNOP",
+        "Mein Zugang: https://x.example/r?access_token=abcdefgh12345678&api_key=abcdefgh12345678",
+        "https://maria:abcdefgh12345678@x.example/r?access_token=abcdefgh12345678",
     ],
 )
 def test_a_message_the_app_would_drop_is_refused_at_once_and_every_other_shows(text):
@@ -359,7 +495,7 @@ def test_a_message_the_app_would_drop_is_refused_at_once_and_every_other_shows(t
         if event["stage"] == "draft":
             assert drafts.command(_command(event, "draft.discard"))
 
-    drafts.begin(publish)
+    drafts.begin(publish, private_links=True)
     drafts.wait("x", "Chat", {"chatId": "42", "body": text}, delivery=_delivery())
     assert run.stdout.strip() == ("shown" if published else "unsafe_text"), run.stderr
 
