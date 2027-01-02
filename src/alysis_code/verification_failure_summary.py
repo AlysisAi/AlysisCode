@@ -17,7 +17,7 @@ _LETTERS = (
     # Hebrew, Arabic, Syriac, Thaana, N'Ko and their neighbours, without their punctuation
     r"\u0591-\u05bd\u05bf\u05c1\u05c2\u05c4\u05c5\u05c7\u0610-\u061a\u064b-\u065f\u0670"
     r"\u06d6-\u06dc\u06df-\u06e8\u06ea-\u06ed\u0711-\u07f3\u07fd\u0816-\u082d\u0859-\u085b"
-    r"\u0898-\u08e1\u08e3-\u08ff"
+    r"\u0897-\u08e1\u08e3-\u08ff"
     # India to Tibet, Burma, Ethiopia, the Philippines, Khmer, Mongolia and South-East Asia
     r"\u0900-\u0fff\u102b-\u1049\u1050-\u109d\u135d-\u135f\u1712-\u1734\u1752-\u17d3\u17dd\u180b-\u180f"
     r"\u1885-\u193b\u1a17-\u1a1b\u1a55-\u1a7f\u1ab0-\u1b44\u1b6b-\u1b73\u1b80-\u1bf3"

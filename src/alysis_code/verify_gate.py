@@ -71,6 +71,7 @@ from .verification_command_analysis import (
     VerificationCommandStatus,
     analyze_verification_command,
     command_status_from_execution,
+    is_posix_shell,
     path_has_known_verification_surface,
     verification_commands_apply_to_paths,
 )
@@ -2177,6 +2178,9 @@ def _usual_python(dialect: ShellDialect) -> str:
 def _in_plain_words(command: str, dialect: ShellDialect) -> str:
     """One program call as the judgement of a check reads it, whatever shell it is spelled for."""
     words = None if dialect == "posix" else _command_words(command, dialect)
+    if words and dialect == "cmd" and "'" in command and is_posix_shell(words[0]):
+        # cmd.exe passes single quotes on as they are, and the shell it starts reads them.
+        return command
     return shlex.join(words) if words else command
 
 

@@ -903,6 +903,10 @@ def _command_head(token: str) -> str:
     return head
 
 
+def is_posix_shell(program: str) -> bool:
+    return _command_head(program) in _SHELL_WRAPPER_HEADS
+
+
 def _non_assertive_rejection_reason(parts: list[str]) -> str:
     if _is_vacuous_success_command(parts):
         return "vacuous_verifier"

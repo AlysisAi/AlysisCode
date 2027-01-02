@@ -393,6 +393,113 @@ def test_a_passed_check_counts_as_passed_however_it_is_spelled(
         assert "*" not in text and not text.startswith(("CI=", "PYTHONPATH="))
 
 
+def _checked_in_cmd(tmp_path, monkeypatch, written, *, exit_code=0, output="3 passed in 0.1s\n"):
+    """The result of one check whose command cmd.exe runs, and the commands that it was given."""
+    from alysis_code import verify_gate
+    from alysis_code.config import AppConfig
+
+    ran = []
+
+    class Runner:
+        def __init__(self, **kwargs):
+            pass
+
+        def run(self, *, root, cwd, cmd, timeout_s, cancel_check=None):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, exit_code, output, "")
+
+    monkeypatch.setattr(verify_gate, "verification_dialect", lambda cfg: "cmd")
+    monkeypatch.setattr(verify_gate, "HostShellRunner", Runner)
+    cfg = AppConfig(model="test")
+    cfg.extra_fields["verify_sandbox"] = {"mode": "off"}
+    result = verify_gate.run_task_verification(
+        root=tmp_path, commands=[written], artifact_path=tmp_path / "out.txt", cfg=cfg
+    )
+    return result, ran
+
+
+_CHECKS_IN_A_POSIX_SHELL = (
+    "bash -lc 'python -m pytest tests/test_cli.py -v'",
+    "sh -c 'npm test'",
+    "bash.exe -c 'pytest -q tests/größe.py'",
+    r"C:\Git\bin\bash.exe -lc 'pytest -q'",
+    "bash -lc 'pytest -q -k \"καλημέρα or x\"'",
+    "bash -lc \"pytest -q -k 'a or b'\"",
+)
+
+
+@pytest.mark.parametrize("written", _CHECKS_IN_A_POSIX_SHELL)
+def test_a_posix_shell_under_cmd_reads_its_single_quotes_itself(tmp_path, monkeypatch, written):
+    result, ran = _checked_in_cmd(tmp_path, monkeypatch, written)
+    assert result.all_passed and result.command_results[0].real_execution is True
+    assert ran == [written]
+    assert result.command_results[0].effective_command == written
+
+
+@pytest.mark.parametrize("exit_code", [1, 2, 127, 255])
+@pytest.mark.parametrize("written", _CHECKS_IN_A_POSIX_SHELL)
+def test_a_failed_check_in_a_posix_shell_is_never_a_pass(tmp_path, monkeypatch, written, exit_code):
+    # Also where its text looks like a pass.
+    result, ran = _checked_in_cmd(tmp_path, monkeypatch, written, exit_code=exit_code)
+    assert result.status == "failed" and not result.all_passed
+    assert not result.command_results[0].ok and ran == [written]
+
+
+@pytest.mark.parametrize(
+    ("written", "output"),
+    [
+        ("bash -lc 'pytest -q'", "no tests ran in 0.1s\n"),
+        ("bash -lc 'ls'", "3 passed\n"),
+        ("bash -lc 'echo 3 passed'", "3 passed\n"),
+        (r"C:\Git\bin\bash.exe -lc 'echo 3 passed'", "3 passed\n"),
+        (r"C:\Git\bin\bash.exe -lc 'ls -la'", "größe.py\n"),
+        # A quote inside a word, one left open, and one that is part of a path.
+        (r"C:\Git\bin\bash.exe -c echo' 3 passed'", "3 passed\n"),
+        (r"C:\Git\bin\bash.exe -c 'echo \'pytest -q'", "3 passed\n"),
+        (r"C:\O'Brien\bash.exe -lc 'echo x'", "3 passed\n"),
+        ("bash -lc 'pytest -q || true'", "1 failed\n"),
+        ("bash -lc 'pytest -q; true'", "1 failed\n"),
+        ("bash -lc 'pytest -q", "3 passed\n"),
+        # Only a program that reads single quotes itself is given them.
+        ("tool -lc 'pytest -q'", "3 passed\n"),
+    ],
+)
+def test_what_proves_nothing_in_a_posix_shell_is_no_pass_under_cmd(
+    tmp_path, monkeypatch, written, output
+):
+    result, _ran = _checked_in_cmd(tmp_path, monkeypatch, written, output=output)
+    assert not result.all_passed
+
+
+@pytest.mark.parametrize(
+    ("written", "allowed", "asks"),
+    [
+        *((written, True, False) for written in _CHECKS_IN_A_POSIX_SHELL),
+        ("bash -lc 'pytest -q && npm install'", True, True),
+        ("bash -lc 'pytest -q; git push'", True, True),
+        ("bash -lc 'mkfs.ext4 x; pytest -q'", False, False),
+    ],
+)
+def test_the_rules_read_a_posix_shell_under_cmd_as_it_is_written(written, allowed, asks):
+    from alysis_code.policy import evaluate_shell_command
+    from alysis_code.windows_verification_command import (
+        readings_for_rules,
+        split_literal_windows_command,
+    )
+
+    assert readings_for_rules(written, dialect="cmd") == (written,)
+    decision = evaluate_shell_command(written, dialect="cmd")
+    assert (decision.allowed, decision.needs_confirm) == (allowed, asks)
+    # cmd.exe's own reading stays what it was: to it a single quote is a letter.
+    if written == "sh -c 'npm test'":
+        assert split_literal_windows_command(written, dialect="cmd") == [
+            "sh",
+            "-c",
+            "'npm",
+            "test'",
+        ]
+
+
 @pytest.mark.parametrize("dialect", ["powershell", "cmd"])
 def test_the_rules_judge_what_runs_as_well_as_what_is_written(dialect):
     from alysis_code.policy import evaluate_shell_command

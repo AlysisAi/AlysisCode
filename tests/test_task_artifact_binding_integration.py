@@ -514,7 +514,7 @@ def _run_scripted(tmp_path, monkeypatch, *, files, steps, ask, reply, one_shot):
             stream=False,
             routing_mode="code_only",
             web_search_mode="off",
-            extra_fields={"shell_sandbox": {"mode": "off"}},
+            extra_fields={"shell_sandbox": {"mode": "off"}, "verify_sandbox": {"mode": "off"}},
         ),
         root=root,
         mode="fullaccess",

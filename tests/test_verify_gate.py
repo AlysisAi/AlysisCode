@@ -699,12 +699,34 @@ def test_verify_gate_handles_missing_shell_without_crashing(tmp_path: Path, monk
     assert "shell not found" in body
 
 
+# A path is written as the shell that runs the check takes it: cmd.exe knows no single quotes.
+_SECOND_TRIES = pytest.mark.parametrize(
+    ("dialect", "python", "fallback_cmd"),
+    [
+        ("posix", "/opt/python/bin/python", "/opt/python/bin/python -m pytest -q"),
+        ("posix", "/home/Μαρία Κ/bin/python", "'/home/Μαρία Κ/bin/python' -m pytest -q"),
+        ("cmd", r"C:\Python312\python.exe", r"C:\Python312\python.exe -m pytest -q"),
+        (
+            "cmd",
+            r"C:\Users\Μαρία Κ\python.exe",
+            r'"C:\Users\Μαρία Κ\python.exe" -m pytest -q',
+        ),
+        (
+            "cmd",
+            r"C:\Program Files (x86)\R&D\python.exe",
+            r'"C:\Program Files (x86)\R&D\python.exe" -m pytest -q',
+        ),
+    ],
+)
+
+
+@_SECOND_TRIES
 def test_verify_gate_retries_pytest_with_interpreter_on_execution_layer_failure(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch, dialect: str, python: str, fallback_cmd: str
 ) -> None:
+    monkeypatch.setattr(verify_gate_mod, "verification_dialect", lambda _cfg: dialect)
+    monkeypatch.setattr(sys, "executable", python)
     calls: list[str] = []
-    fallback_cmd = shlex.join([sys.executable, "-m", "pytest", "-q"])
 
     def fake_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
         text = str(cmd)
@@ -747,12 +769,13 @@ def test_verify_gate_retries_pytest_with_interpreter_on_execution_layer_failure(
     assert "initial output" in body
 
 
+@_SECOND_TRIES
 def test_verify_gate_retries_pytest_with_interpreter_on_entrypoint_import_failure(
-    tmp_path: Path,
-    monkeypatch,
+    tmp_path: Path, monkeypatch, dialect: str, python: str, fallback_cmd: str
 ) -> None:
+    monkeypatch.setattr(verify_gate_mod, "verification_dialect", lambda _cfg: dialect)
+    monkeypatch.setattr(sys, "executable", python)
     calls: list[str] = []
-    fallback_cmd = shlex.join([sys.executable, "-m", "pytest", "-q"])
 
     def fake_run(cmd, **_kwargs):  # type: ignore[no-untyped-def]
         text = str(cmd)

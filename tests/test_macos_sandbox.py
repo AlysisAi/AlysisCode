@@ -380,7 +380,9 @@ def test_scoped_install_reviews_effects_and_turn_folder_grant_expires(scope, mon
     assert result["exit_code"] == 0, result
     assert len(client.calls) == 1
     assert [request.kind for request in surface.requests] == ["shell_run"]
-    assert "can't tell everything this command does" in surface.requests[0].reason
+    # The card names what is known to matter in the command, and only a person can answer it.
+    assert surface.requests[0].reason == "This command needs a check: node package install"
+    assert surface.requests[0].metadata["always_ask_person"] is True
     command = python_command(f"print(open({str(scope['extra'] / 'canary.txt')!r}).read())")
     assert (
         tools["shell_run"].run(
